@@ -7,7 +7,7 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import CATEGORICAL_COLUMNS, MZ_TOLERANCE_PCT, _mz_index, _shortlist
+from main import CATEGORICAL_COLUMNS, MZ_TOLERANCE_PCT, _matchers, _shortlist
 
 GLUCOSE = ("OCC1OC(O)C(O)C(O)C1O", "WQZGKKKJIJFFOK")
 FRUCTOSE = ("O=C(CO)C(O)C(O)C(O)CO", "BJHIKXHVCXFQLS")
@@ -72,7 +72,7 @@ def _shifted(mz, tolerances):
 
 def _shortlisted(train, spectra):
     """SMILES of the train spectra shortlisted for the spectra exactly as main shortlists them"""
-    return train["normalized_smiles"].iloc[_shortlist(_mz_index(train), spectra)].tolist()
+    return train["normalized_smiles"].iloc[_shortlist(_matchers(train), spectra)].tolist()
 
 
 def test_same_adduct_within_tolerance():

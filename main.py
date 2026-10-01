@@ -13,7 +13,7 @@ are compared, so their 400M peaks never sit in memory at once.
 Runs unchanged locally (data in data/raw/) and as a Kaggle notebook, writing
 submission.csv to the working directory.
 """
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 import numpy as np
@@ -85,33 +85,41 @@ def _vectors(peaks: pa.Table) -> sparse.csr_matrix:
 
 # ---- Shortlist ----
 
-def _mz_index(train: pd.DataFrame) -> dict[str, pd.Series]:
-    """Maps each adduct to its train precursor m/z, ascending and indexed by train row."""
-    return {adduct: mz.sort_values() for adduct, mz in train.groupby("adduct", observed=True)["precursor_mz"]}
+Matcher = Callable[[str, float], np.ndarray]  # a test spectrum's adduct and precursor m/z -> the train rows it matches
 
 
-def _matching_rows(mz_index: dict[str, pd.Series], adduct: str, mz: float) -> np.ndarray:
-    """Train rows measured under `adduct` within MZ_TOLERANCE_PCT percent of `mz`."""
-    sorted_mz = mz_index.get(adduct, pd.Series(dtype=float))
-    tolerance = mz * MZ_TOLERANCE_PCT / 100
-    lo = sorted_mz.searchsorted(mz - tolerance, side="left")
-    hi = sorted_mz.searchsorted(mz + tolerance, side="right")
-    return sorted_mz.index.to_numpy()[lo:hi]
+def _within_tolerance(masses: pd.Series, mass: float) -> np.ndarray:
+    """Rows of `masses`, ascending and indexed by train row, within MZ_TOLERANCE_PCT percent of `mass`."""
+    tolerance = mass * MZ_TOLERANCE_PCT / 100
+    lo = masses.searchsorted(mass - tolerance, side="left")
+    hi = masses.searchsorted(mass + tolerance, side="right")
+    return masses.index.to_numpy()[lo:hi]
 
 
-def _shortlist(mz_index: dict[str, pd.Series], spectra: pd.DataFrame) -> np.ndarray:
-    """Shortlists a molecule's train spectra by mass.
+def _precursor_mz_matcher(train: pd.DataFrame) -> Matcher:
+    """Matches a test spectrum to train spectra of its adduct within MZ_TOLERANCE_PCT percent of its precursor m/z."""
+    by_adduct = {adduct: mz.sort_values() for adduct, mz in train.groupby("adduct", observed=True)["precursor_mz"]}
+    return lambda adduct, mz: _within_tolerance(by_adduct.get(adduct, pd.Series(dtype=float)), mz)
+
+
+def _matchers(train: pd.DataFrame) -> list[Matcher]:
+    """Every shortlist condition, indexed on train."""
+    return [_precursor_mz_matcher(train)]
+
+
+def _shortlist(matchers: list[Matcher], spectra: pd.DataFrame) -> np.ndarray:
+    """Shortlists a molecule's train spectra by each condition separately, then merges the lists.
 
     Args:
-        mz_index: _mz_index(train).
+        matchers: _matchers(train).
         spectra: The molecule's test spectra, with "adduct" and "precursor_mz".
 
     Returns:
-        Every train row, ascending, that matches any of the spectra; empty if
-        none does.
+        Every train row, ascending and once, that any condition matches to any
+        of the spectra; empty if none does.
     """
     return np.unique(np.concatenate([
-        _matching_rows(mz_index, adduct, mz) for adduct, mz in zip(spectra["adduct"], spectra["precursor_mz"])
+        matcher(adduct, mz) for matcher in matchers for adduct, mz in zip(spectra["adduct"], spectra["precursor_mz"])
     ]))
 
 
@@ -241,10 +249,10 @@ def main() -> None:
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
 
-    mz_index = _mz_index(train)
+    matchers = _matchers(train)
     by_molecule = test.groupby("molecule_id", sort=False)
     shortlists = {
-        molecule_id: _shortlist(mz_index, spectra)
+        molecule_id: _shortlist(matchers, spectra)
         for molecule_id, spectra in track(by_molecule, description="Shortlisting", console=console)
     }
     train_peaks = pq.ParquetFile(data_dir / "train.parquet")
