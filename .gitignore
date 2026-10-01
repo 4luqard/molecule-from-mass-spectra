@@ -222,3 +222,7 @@ __marimo__/
 
 # Generated submission
 /submission.csv
+
+# Cache module copied from the polymer prediction project, and the cache it writes
+/cache.py
+/cache.csv
