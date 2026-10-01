@@ -301,16 +301,18 @@ def _rank(
 
 def _guesses(
     train: pd.DataFrame,
+    library: pd.DataFrame,
     spectra: pd.DataFrame,
     queries: sparse.csr_matrix,
     row_groups: Iterable[pa.Table],
 ) -> dict[str, list[str]]:
-    """Guesses each molecule's shortlisted train molecules, ranked by spectral cosine similarity.
+    """Guesses each molecule's shortlisted library molecules, ranked by spectral cosine similarity.
 
-    A molecule with an empty shortlist gets TOP_K random train molecules instead.
+    A molecule with an empty shortlist gets TOP_K random library molecules instead.
 
     Args:
         train: Every train spectrum, with TRAIN_COLUMNS.
+        library: The train spectra guesses may come from, indexed by train row.
         spectra: The molecules' spectra, with "molecule_id", "adduct" and "precursor_mz".
         queries: _vectors of `spectra`, row for row.
         row_groups: Train spectra with PEAK_COLUMNS, as consecutive tables in train order.
@@ -318,7 +320,7 @@ def _guesses(
     Returns:
         Each molecule's TOP_K guessed SMILES, best first.
     """
-    matchers = _matchers(train)
+    matchers = _matchers(library)
     by_molecule = spectra.groupby("molecule_id", sort=False)
     shortlists = {
         molecule_id: _shortlist(matchers, molecule_spectra)
@@ -326,7 +328,7 @@ def _guesses(
     }
     ranked = _rank(row_groups, train["inchikey14"].cat.codes.to_numpy(), queries, by_molecule.indices, shortlists)
 
-    molecules = train.drop_duplicates("inchikey14")["normalized_smiles"]
+    molecules = library.drop_duplicates("inchikey14")["normalized_smiles"]
     rng = np.random.default_rng(SEED)
     guesses = {
         molecule_id: train["normalized_smiles"].iloc[rows].tolist() or _random_molecules(molecules, rng)
@@ -358,7 +360,7 @@ def main() -> None:
         train_peaks.read_row_group(group, columns=PEAK_COLUMNS)
         for group in track(range(train_peaks.num_row_groups), description="Ranking", console=console)
     )
-    _submission(_guesses(train, test, queries, row_groups)).to_csv(SUBMISSION_PATH, index=False)
+    _submission(_guesses(train, train, test, queries, row_groups)).to_csv(SUBMISSION_PATH, index=False)
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
 
 
