@@ -10,7 +10,7 @@
 #      completion on Kaggle.
 #   3. That version is submitted, described by main.py's latest commit.
 #
-# Usage: bash scripts/download_data.sh
+# Usage: bash scripts/submit.sh
 # Environment:
 #   DATA_DIR  Target directory (default: <repo>/data/raw).
 
