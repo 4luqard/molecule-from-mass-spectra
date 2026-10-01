@@ -44,6 +44,17 @@ is_up_to_date() {
   done <<< "$1"
 }
 
+#######################################
+# Downloads the competition data and extracts it into DATA_DIR.
+#######################################
+download() {
+  mkdir -p "${DATA_DIR}"
+  kaggle competitions download "${COMPETITION}" --path "${DATA_DIR}"
+  echo "Extracting ${COMPETITION}.zip into ${DATA_DIR}"
+  python3 -m zipfile --extract "${DATA_DIR}/${COMPETITION}.zip" "${DATA_DIR}"
+  rm "${DATA_DIR}/${COMPETITION}.zip"
+}
+
 main() {
   local listing
   listing="$(remote_files)"
@@ -51,11 +62,7 @@ main() {
     echo "Competition data in ${DATA_DIR} is up to date."
     return
   fi
-  mkdir -p "${DATA_DIR}"
-  kaggle competitions download "${COMPETITION}" --path "${DATA_DIR}"
-  echo "Extracting ${COMPETITION}.zip into ${DATA_DIR}"
-  python3 -m zipfile --extract "${DATA_DIR}/${COMPETITION}.zip" "${DATA_DIR}"
-  rm "${DATA_DIR}/${COMPETITION}.zip"
+  download
 }
 
 main "$@"
