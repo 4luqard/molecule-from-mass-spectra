@@ -29,6 +29,7 @@ import pyarrow.parquet as pq
 from rich.console import Console
 from rich.progress import track
 from scipy import sparse
+from scipy.sparse.csgraph import connected_components
 
 SEED = 13
 TOP_K = 25  # most guesses the competition accepts per molecule
@@ -36,6 +37,7 @@ MZ_TOLERANCE_PCT = 0.001  # percent of the m/z or mass matched, i.e. 10 ppm
 BIN_WIDTH = 0.01  # m/z width of the fragment bins spectra are compared in
 N_BINS = round(5_000 / BIN_WIDTH)  # past every train fragment; heavier ones share the last bin
 BATCH_ROWS = 16_384  # train spectra per slice, bounding the memory of a slice
+COPY_COSINE = 0.99  # spectra of a molecule this cosine-similar across libraries are copies of one record
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
 ]
@@ -360,6 +362,57 @@ def _guesses(
 def _submission(guesses: dict[str, list[str]]) -> pd.DataFrame:
     """One row per molecule_id with its guesses joined by semicolons, best first."""
     return pd.DataFrame({"molecule_id": list(guesses), "smiles": [";".join(smiles) for smiles in guesses.values()]})
+
+
+# ---- Validation ----
+
+def _copies(vectors: sparse.csr_matrix, molecules: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Pairs of spectra of one molecule at least COPY_COSINE cosine-similar.
+
+    Args:
+        vectors: _vectors of the spectra.
+        molecules: The molecule of each spectrum.
+
+    Returns:
+        The rows of `vectors` of each pair's first and second spectrum; a
+        pair comes in both orders and every spectrum pairs with itself.
+    """
+    order = np.argsort(molecules, kind="stable")
+    pairs = []
+    for rows in np.split(order, np.flatnonzero(np.diff(molecules[order])) + 1):
+        block = vectors[rows]
+        first, second = ((block @ block.T) >= COPY_COSINE).nonzero()
+        pairs.append((rows[first], rows[second]))
+    return tuple(np.concatenate(side) for side in zip(*pairs))
+
+
+def _sources(molecules: pd.Series, libraries: pd.Series, row_groups: Iterable[pa.Table]) -> np.ndarray:
+    """Numbers each train spectrum by its source, the unit validation splits never cut.
+
+    A source starts as one molecule's spectra from one library. Libraries
+    re-publish each other's records, so two of a molecule's sources merge
+    when a spectrum of one is a copy, at least COPY_COSINE cosine-similar,
+    of a spectrum of the other.
+
+    Args:
+        molecules: InChIKey14 of every train spectrum, categorical.
+        libraries: Library of every train spectrum.
+        row_groups: Train spectra with PEAK_COLUMNS, as consecutive tables in train order.
+
+    Returns:
+        The source of every train spectrum, numbered from 0.
+    """
+    groups = pd.DataFrame({"molecule": molecules, "library": libraries}).groupby(
+        ["molecule", "library"], observed=True, sort=False
+    ).ngroup().to_numpy()
+    codes = molecules.cat.codes.to_numpy()
+    libraries_per_molecule = np.bincount(codes[np.unique(groups, return_index=True)[1]])
+    rows = np.flatnonzero(libraries_per_molecule[codes] > 1)  # only these can have copies in another library
+    first, second = _copies(_row_vectors(row_groups, rows), codes[rows])
+    links = sparse.coo_matrix(
+        (np.ones(len(first), dtype=bool), (groups[rows[first]], groups[rows[second]])), shape=(groups.max() + 1,) * 2
+    )
+    return connected_components(links, directed=False)[1][groups]
 
 
 def main() -> None:
