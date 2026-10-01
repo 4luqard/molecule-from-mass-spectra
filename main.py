@@ -102,6 +102,22 @@ def _vectors(peaks: pa.Table) -> sparse.csr_matrix:
     return vectors
 
 
+def _row_vectors(row_groups: Iterable[pa.Table], rows: np.ndarray) -> sparse.csr_matrix:
+    """_vectors of the given train rows, embedded a slice of train at a time.
+
+    Args:
+        row_groups: Train spectra with PEAK_COLUMNS, as consecutive tables in train order.
+        rows: Train rows, ascending.
+
+    Returns:
+        A len(rows) x N_BINS matrix, one row per spectrum.
+    """
+    return sparse.vstack([
+        _vectors(peaks.take(rows[np.searchsorted(rows, start):np.searchsorted(rows, start + len(peaks))] - start))
+        for start, peaks in _train_slices(row_groups)
+    ], format="csr")
+
+
 # ---- Masses ----
 
 def _formula_mass(formula: str) -> float:
