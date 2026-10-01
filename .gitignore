@@ -219,3 +219,6 @@ __marimo__/
 
 # Kaggle competition data
 /data/
+
+# Generated submission
+/submission.csv
