@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Mass-shortlist baseline for the Enveda CASMI 2026 competition, ranked by spectral cosine similarity (no ML).
 
-Every test molecule is guessed as the TOP_K distinct train molecules, among
-those measured under one of its adducts at a precursor m/z within
-MZ_TOLERANCE_PCT percent of its own, whose spectra are the most
-cosine-similar to its own. A molecule without such a train molecule gets
-TOP_K random train molecules instead.
+Every test molecule is guessed as the TOP_K distinct shortlisted train
+molecules whose spectra are the most cosine-similar to its own. Train
+spectra are shortlisted by each condition separately and the lists merged:
+- measured under one of the molecule's adducts at a precursor m/z within
+  MZ_TOLERANCE_PCT percent of its own;
+- of a molecule, under any adduct, whose formula's mass is within
+  MZ_TOLERANCE_PCT percent of the molecule's total mass, which its adducts
+  and precursor m/z give.
+A molecule with an empty shortlist gets TOP_K random train molecules instead.
 
 Train spectra are streamed a row group at a time and only shortlisted ones
 are compared, so their 400M peaks never sit in memory at once.
@@ -13,6 +17,7 @@ are compared, so their 400M peaks never sit in memory at once.
 Runs unchanged locally (data in data/raw/) and as a Kaggle notebook, writing
 submission.csv to the working directory.
 """
+import re
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
@@ -27,16 +32,30 @@ from scipy import sparse
 
 SEED = 13
 TOP_K = 25  # most guesses the competition accepts per molecule
-MZ_TOLERANCE_PCT = 0.001  # percent of the precursor m/z, i.e. 10 ppm
+MZ_TOLERANCE_PCT = 0.001  # percent of the m/z or mass matched, i.e. 10 ppm
 BIN_WIDTH = 0.01  # m/z width of the fragment bins spectra are compared in
 N_BINS = round(5_000 / BIN_WIDTH)  # past every train fragment; heavier ones share the last bin
 BATCH_ROWS = 16_384  # train spectra per slice, bounding the memory of a slice
-CATEGORICAL_COLUMNS = ["normalized_smiles", "inchikey14", "adduct"]  # row lookups ~20x faster than on Arrow strings
+CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
+    "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
+]
 TRAIN_COLUMNS = [*CATEGORICAL_COLUMNS, "precursor_mz"]
 TEST_COLUMNS = ["molecule_id", "adduct", "precursor_mz"]
 PEAK_COLUMNS = ["ms2_mzs", "ms2_normalized_intensities"]
 KAGGLE_INPUT = Path("/kaggle/input")
 SUBMISSION_PATH = Path("submission.csv")  # working directory, /kaggle/working on Kaggle
+
+ELECTRON_MASS = 0.000548579909  # Da
+MONOISOTOPIC_MASSES = {  # Da, of every element in train's formulas and adducts
+    "H": 1.00782503223, "Li": 7.0160034366, "B": 11.00930536, "C": 12.0, "N": 14.00307400443,
+    "O": 15.99491461957, "F": 18.99840316273, "Na": 22.989769282, "Si": 27.97692653465, "P": 30.97376199842,
+    "S": 31.9720711744, "Cl": 34.968852682, "K": 38.9637064864, "Ca": 39.962590863, "As": 74.92159457,
+    "Br": 78.9183376, "Se": 79.9165218, "Sn": 119.90220163, "I": 126.9044719,
+}
+SIGNS = {"+": 1, "-": -1}
+ELEMENT = re.compile(r"([A-Z][a-z]?)(\d*)")  # an element and its count in a formula, like "Cl", "2" in "C6H4Cl2"
+ADDUCT = re.compile(r"\[(\d*)M((?:[+-]\d*[A-Z][A-Za-z\d]*)*)\](\d*)([+-])")  # like "[2M+Na-2H]-"
+ADDUCT_PART = re.compile(r"([+-])(\d*)([A-Z][A-Za-z\d]*)")  # a part gained or lost, like "-", "2", "H2O" in "-2H2O"
 
 console = Console(log_time_format="[%Y-%m-%d %H:%M:%S]", log_path=False)
 
@@ -83,6 +102,38 @@ def _vectors(peaks: pa.Table) -> sparse.csr_matrix:
     return vectors
 
 
+# ---- Masses ----
+
+def _formula_mass(formula: str) -> float:
+    """Monoisotopic mass of a molecular formula's atoms, e.g. 180.0634 for "C6H12O6".
+
+    A trailing charge, as in "C5H14NO+", is ignored.
+    """
+    return sum(MONOISOTOPIC_MASSES[element] * int(count or 1) for element, count in ELEMENT.findall(formula))
+
+
+def _molecule_mass(adduct: str, mz: float) -> float:
+    """Total mass of the molecule an `adduct` ion of precursor m/z `mz` was made from.
+
+    Undoes the adduct: an [M+Na]+ ion is the molecule plus a sodium atom,
+    less an electron, and a [2M+Na]+ ion holds two molecules.
+
+    Returns:
+        The molecule's mass; NaN for an adduct not of the form [nM±parts]z±,
+        like "[Cat]2+", which then matches nothing.
+    """
+    match = ADDUCT.fullmatch(adduct)
+    if match is None:
+        return np.nan
+    molecules, parts, charges, sign = match.groups()
+    charge = SIGNS[sign] * int(charges or 1)
+    gained = sum(
+        SIGNS[part_sign] * int(count or 1) * _formula_mass(formula)
+        for part_sign, count, formula in ADDUCT_PART.findall(parts)
+    )
+    return (abs(charge) * mz + charge * ELECTRON_MASS - gained) / int(molecules or 1)
+
+
 # ---- Shortlist ----
 
 Matcher = Callable[[str, float], np.ndarray]  # a test spectrum's adduct and precursor m/z -> the train rows it matches
@@ -102,9 +153,22 @@ def _precursor_mz_matcher(train: pd.DataFrame) -> Matcher:
     return lambda adduct, mz: _within_tolerance(by_adduct.get(adduct, pd.Series(dtype=float)), mz)
 
 
+def _molecule_mass_matcher(train: pd.DataFrame) -> Matcher:
+    """Matches a test spectrum to train spectra of any adduct by the total mass of their molecules.
+
+    A train molecule's mass is its formula's and the test molecule's is the
+    one the spectrum's adduct and precursor m/z give; they match within
+    MZ_TOLERANCE_PCT percent.
+    """
+    formulas = train["molecular_formula"]
+    masses = formulas.cat.categories.map(_formula_mass).to_numpy()[formulas.cat.codes.to_numpy()]
+    by_mass = pd.Series(masses, index=train.index).sort_values()
+    return lambda adduct, mz: _within_tolerance(by_mass, _molecule_mass(adduct, mz))
+
+
 def _matchers(train: pd.DataFrame) -> list[Matcher]:
     """Every shortlist condition, indexed on train."""
-    return [_precursor_mz_matcher(train)]
+    return [_precursor_mz_matcher(train), _molecule_mass_matcher(train)]
 
 
 def _shortlist(matchers: list[Matcher], spectra: pd.DataFrame) -> np.ndarray:
