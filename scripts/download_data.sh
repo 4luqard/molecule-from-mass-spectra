@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 #
-# Downloads the Enveda CASMI 2026 competition data into data/raw/.
-#
-# The download is skipped when every file listed on Kaggle already exists
-# locally with the same size and is no older than its Kaggle creation date.
+# Pushes main.py to the Kaggle notebook KERNEL and waits for Kaggle to run it,
+# stopping at the first step that fails:
+#   1. The Enveda CASMI 2026 competition data in data/raw/ must be up to date:
+#      every file listed on Kaggle is there with the same size and no older
+#      than its Kaggle creation date. If not, it is downloaded and the script
+#      stops before pushing, so main.py can be checked on the new data first.
+#   2. main.py is pushed as a new notebook version, which must run to
+#      completion on Kaggle.
 #
 # Usage: bash scripts/download_data.sh
 # Environment:
@@ -12,9 +16,12 @@
 set -euo pipefail
 
 readonly COMPETITION="enveda-CASMI26-molecule-id-mass-spectra"
+readonly KERNEL="turhantas/casmi26-mass-shortlist-baseline"
+readonly POLL_SECONDS=15
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly REPO_ROOT
 readonly DATA_DIR="${DATA_DIR:-${REPO_ROOT}/data/raw}"
+readonly KERNEL_DIR="${REPO_ROOT}/build/kernel"
 
 #######################################
 # Prints a message prefixed with the date and time.
@@ -62,14 +69,79 @@ download() {
   rm "${DATA_DIR}/${COMPETITION}.zip"
 }
 
+#######################################
+# Stages main.py in KERNEL_DIR as the single cell of KERNEL's notebook, with
+# internet off and the competition data attached as Kaggle requires.
+#######################################
+stage_kernel() {
+  mkdir -p "${KERNEL_DIR}"
+  python3 - "${REPO_ROOT}/main.py" > "${KERNEL_DIR}/main.ipynb" <<'PYTHON'
+import json, sys
+source = open(sys.argv[1]).read()
+cell = {"cell_type": "code", "id": "main", "execution_count": None, "metadata": {}, "outputs": [], "source": source}
+kernelspec = {"display_name": "Python 3", "language": "python", "name": "python3"}
+json.dump({"cells": [cell], "metadata": {"kernelspec": kernelspec}, "nbformat": 4, "nbformat_minor": 5}, sys.stdout)
+PYTHON
+  cat > "${KERNEL_DIR}/kernel-metadata.json" <<JSON
+{
+  "id": "${KERNEL}",
+  "title": "${KERNEL#*/}",
+  "code_file": "main.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_internet": false,
+  "competition_sources": ["${COMPETITION}"]
+}
+JSON
+}
+
+#######################################
+# Pushes KERNEL_DIR as a new version of KERNEL, which Kaggle then runs.
+# Outputs:
+#   The new version number; Kaggle's reply goes to stderr.
+# Returns:
+#   1 if Kaggle did not accept the push.
+#######################################
+push_kernel() {
+  local reply pushed='Kernel version ([0-9]+) successfully pushed'
+  reply="$(kaggle kernels push --path "${KERNEL_DIR}")"
+  log "${reply}" >&2
+  [[ "${reply}" =~ ${pushed} ]] && echo "${BASH_REMATCH[1]}"
+}
+
+#######################################
+# Waits for the run of KERNEL's latest version to end, logging its status.
+# Returns:
+#   0 if the run completed, 1 if it failed or was cancelled.
+#######################################
+wait_for_run() {
+  local status
+  while sleep "${POLL_SECONDS}"; do
+    status="$(kaggle kernels status "${KERNEL}")"
+    log "${status}"
+    case "${status}" in
+      *KernelWorkerStatus.QUEUED* | *KernelWorkerStatus.RUNNING*) ;;
+      *KernelWorkerStatus.COMPLETE*) return 0 ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
 main() {
-  local listing
+  local listing version
   listing="$(remote_files)"
-  if is_up_to_date "${listing}"; then
-    log "Competition data in ${DATA_DIR} is up to date."
-    return
+  if ! is_up_to_date "${listing}"; then
+    download
+    log "Stopping before the push: check main.py on the new data, then rerun."
+    return 1
   fi
-  download
+  log "Competition data in ${DATA_DIR} is up to date."
+  stage_kernel
+  version="$(push_kernel)"
+  log "Waiting for version ${version} of ${KERNEL} to run on Kaggle."
+  wait_for_run
 }
 
 main "$@"
