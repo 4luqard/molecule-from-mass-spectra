@@ -96,7 +96,7 @@ def test_never_guesses_outside_the_library():
 
 
 def test_random_guesses_come_from_the_library():
-    """A molecule matching no mass gets 25 random guesses, all from the 30 library flavonoids, none from 5 sugars left out"""
+    """An unmatched molecule gets 25 random guesses from the 30 library flavonoids, none from the 5 sugars left out"""
     train = [(flavonoid, "[M+H]+", 271.0601, FLAVONOID_SPECTRUM) for flavonoid in FLAVONOIDS]
     train += [(sugar, "[M+H]+", mz, SUGAR_SPECTRUM) for sugar, mz in SUGARS]
     guesses = _guessed(train, range(30), [("[M+H]+", 800.4130, DEPSIPEPTIDE_SPECTRUM)])
