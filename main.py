@@ -38,6 +38,8 @@ BIN_WIDTH = 0.01  # m/z width of the fragment bins spectra are compared in
 N_BINS = round(5_000 / BIN_WIDTH)  # past every train fragment; heavier ones share the last bin
 BATCH_ROWS = 16_384  # train spectra per slice, bounding the memory of a slice
 COPY_COSINE = 0.99  # spectra of a molecule this cosine-similar across libraries are copies of one record
+N_FOLDS = 3  # CV folds, run locally only
+VALIDATION_MOLECULES = 400  # molecules held out, and scored in each CV fold; scoring a whole fold takes hours
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
 ]
@@ -413,6 +415,24 @@ def _sources(molecules: pd.Series, libraries: pd.Series, row_groups: Iterable[pa
         (np.ones(len(first), dtype=bool), (groups[rows[first]], groups[rows[second]])), shape=(groups.max() + 1,) * 2
     )
     return connected_components(links, directed=False)[1][groups]
+
+
+def _splits(
+    sources: np.ndarray, rng: np.random.Generator, n_folds: int = N_FOLDS
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Splits the sources at random into a holdout and n_folds CV folds.
+
+    Args:
+        sources: _sources of every train spectrum.
+        rng: Draws the split.
+        n_folds: Number of CV folds.
+
+    Returns:
+        The VALIDATION_MOLECULES held-out sources, and each fold's sources;
+        every source is in exactly one of them.
+    """
+    shuffled = rng.permutation(np.unique(sources))
+    return shuffled[:VALIDATION_MOLECULES], np.array_split(shuffled[VALIDATION_MOLECULES:], n_folds)
 
 
 def main() -> None:
