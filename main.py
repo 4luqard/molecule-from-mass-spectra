@@ -14,8 +14,12 @@ A molecule with an empty shortlist gets TOP_K random train molecules instead.
 Train spectra are streamed a row group at a time and only shortlisted ones
 are compared, so their 400M peaks never sit in memory at once.
 
-Runs unchanged locally (data in data/raw/) and as a Kaggle notebook, writing
-submission.csv to the working directory.
+Runs unchanged as a Kaggle notebook, writing submission.csv to the working
+directory, and locally (data in data/raw/), where it instead scores a
+holdout and N_FOLDS CV folds of train with the competition's metric
+(metric.py). Train is split by source, a molecule's spectra from one library
+merged with those of every library holding a copy of one, so no score sees
+the spectra it guesses.
 """
 import multiprocessing
 import os
@@ -86,6 +90,16 @@ def _data_dir() -> Path:
         if (candidate / "train.parquet").is_file() and (candidate / "test.parquet").is_file():
             return candidate
     raise FileNotFoundError("No directory holds both train.parquet and test.parquet")
+
+
+def _row_groups(data_dir: Path, description: str) -> Iterator[pa.Table]:
+    """Streams train's PEAK_COLUMNS one row group at a time, as iter_batches holds twice the memory.
+
+    Progress is shown as `description`.
+    """
+    train_peaks = pq.ParquetFile(data_dir / "train.parquet")
+    for group in track(range(train_peaks.num_row_groups), description=description, console=console):
+        yield train_peaks.read_row_group(group, columns=PEAK_COLUMNS)
 
 
 # ---- Spectra ----
@@ -371,6 +385,16 @@ def _submission(guesses: dict[str, list[str]]) -> pd.DataFrame:
     return pd.DataFrame({"molecule_id": list(guesses), "smiles": [";".join(smiles) for smiles in guesses.values()]})
 
 
+def _submit(data_dir: Path, train: pd.DataFrame) -> None:
+    """Writes SUBMISSION_PATH with every test molecule's guesses from all of train."""
+    test = pd.read_parquet(data_dir / "test.parquet", columns=TEST_COLUMNS)
+    queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
+    console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
+    guesses = _guesses(train, train, test, queries, _row_groups(data_dir, "Ranking"))
+    _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
+    console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
+
+
 # ---- Validation ----
 
 def _copies(vectors: sparse.csr_matrix, molecules: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -460,22 +484,60 @@ def _score(guesses: dict[str, list[str]], answers: dict[str, str]) -> float:
     return float(np.average(scores, weights=[len(chunk) for chunk in chunks]))
 
 
+def _validation_score(
+    data_dir: Path, train: pd.DataFrame, sources: np.ndarray, held_out: np.ndarray, scored: np.ndarray
+) -> float:
+    """The competition's score of guessing the `scored` sources from the spectra of sources not `held_out`.
+
+    Each scored source is a molecule to guess from its spectra.
+
+    Args:
+        data_dir: _data_dir().
+        train: Every train spectrum, with TRAIN_COLUMNS.
+        sources: _sources of every train spectrum.
+        held_out: Sources guesses may not come from; they include `scored`.
+        scored: Sources to guess.
+    """
+    library = train[~np.isin(sources, held_out)]
+    rows = np.flatnonzero(np.isin(sources, scored))
+    spectra = train.iloc[rows].assign(molecule_id=sources[rows])
+    console.log(f"Guessing {len(scored):,} molecules ({len(rows):,} spectra) from {len(library):,} train spectra")
+    queries = _row_vectors(_row_groups(data_dir, "Embedding"), rows)
+    guesses = _guesses(train, library, spectra, queries, _row_groups(data_dir, "Ranking"))
+    answers = spectra.groupby("molecule_id", sort=False)["normalized_smiles"].first().to_dict()
+    return _score(guesses, answers)
+
+
+def _validate(data_dir: Path, train: pd.DataFrame) -> None:
+    """Logs the competition's score of each CV fold, their mean, and last the holdout's.
+
+    Train is split by _sources, the holdout first. Each fold is guessed from
+    the other folds and the holdout from all of them, so no score sees the
+    spectra it guesses or copies of them.
+    """
+    libraries = pd.read_parquet(data_dir / "train.parquet", columns=["ingest_lib"], read_dictionary=["ingest_lib"])
+    sources = _sources(train["inchikey14"], libraries["ingest_lib"], _row_groups(data_dir, "Finding copies"))
+    holdout, folds = _splits(sources, np.random.default_rng(SEED))
+    console.log(f"Held out {len(holdout):,} of {sources.max() + 1:,} sources; {len(folds)} folds hold the rest")
+
+    scores = []
+    for fold, fold_sources in enumerate(folds, 1):
+        held_out = np.concatenate([holdout, fold_sources])
+        scores.append(_validation_score(data_dir, train, sources, held_out, fold_sources[:VALIDATION_MOLECULES]))
+        console.log(f"Fold {fold}/{len(folds)} MRR@25: {scores[-1]:.4f}")
+    console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
+    console.log(f"Holdout MRR@25: {_validation_score(data_dir, train, sources, holdout, holdout):.4f}")
+
+
 def main() -> None:
-    """Writes SUBMISSION_PATH with every test molecule's guesses."""
+    """Writes SUBMISSION_PATH on Kaggle; locally, scores a holdout and CV folds of train instead."""
     data_dir = _data_dir()
     console.log(f"Reading data from {data_dir}")
     train = pd.read_parquet(data_dir / "train.parquet", columns=TRAIN_COLUMNS, read_dictionary=CATEGORICAL_COLUMNS)
-    test = pd.read_parquet(data_dir / "test.parquet", columns=TEST_COLUMNS)
-    queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
-    console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
-
-    train_peaks = pq.ParquetFile(data_dir / "train.parquet")
-    row_groups = (  # one at a time, as iter_batches holds twice the memory
-        train_peaks.read_row_group(group, columns=PEAK_COLUMNS)
-        for group in track(range(train_peaks.num_row_groups), description="Ranking", console=console)
-    )
-    _submission(_guesses(train, train, test, queries, row_groups)).to_csv(SUBMISSION_PATH, index=False)
-    console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
+    if KAGGLE_INPUT.is_dir():
+        _submit(data_dir, train)
+    else:
+        _validate(data_dir, train)
 
 
 if __name__ == "__main__":
