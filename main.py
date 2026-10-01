@@ -297,6 +297,46 @@ def _rank(
     return {molecule_id: rows for molecule_id, (rows, _) in best.items()}
 
 
+# ---- Guesses ----
+
+def _guesses(
+    train: pd.DataFrame,
+    spectra: pd.DataFrame,
+    queries: sparse.csr_matrix,
+    row_groups: Iterable[pa.Table],
+) -> dict[str, list[str]]:
+    """Guesses each molecule's shortlisted train molecules, ranked by spectral cosine similarity.
+
+    A molecule with an empty shortlist gets TOP_K random train molecules instead.
+
+    Args:
+        train: Every train spectrum, with TRAIN_COLUMNS.
+        spectra: The molecules' spectra, with "molecule_id", "adduct" and "precursor_mz".
+        queries: _vectors of `spectra`, row for row.
+        row_groups: Train spectra with PEAK_COLUMNS, as consecutive tables in train order.
+
+    Returns:
+        Each molecule's TOP_K guessed SMILES, best first.
+    """
+    matchers = _matchers(train)
+    by_molecule = spectra.groupby("molecule_id", sort=False)
+    shortlists = {
+        molecule_id: _shortlist(matchers, molecule_spectra)
+        for molecule_id, molecule_spectra in track(by_molecule, description="Shortlisting", console=console)
+    }
+    ranked = _rank(row_groups, train["inchikey14"].cat.codes.to_numpy(), queries, by_molecule.indices, shortlists)
+
+    molecules = train.drop_duplicates("inchikey14")["normalized_smiles"]
+    rng = np.random.default_rng(SEED)
+    guesses = {
+        molecule_id: train["normalized_smiles"].iloc[rows].tolist() or _random_molecules(molecules, rng)
+        for molecule_id, rows in ranked.items()
+    }
+    fallbacks = sum(not len(rows) for rows in ranked.values())
+    console.log(f"Ranked {len(guesses):,} molecules, {fallbacks:,} of them by random fallback")
+    return guesses
+
+
 # ---- Submission ----
 
 def _submission(guesses: dict[str, list[str]]) -> pd.DataFrame:
@@ -313,29 +353,12 @@ def main() -> None:
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
 
-    matchers = _matchers(train)
-    by_molecule = test.groupby("molecule_id", sort=False)
-    shortlists = {
-        molecule_id: _shortlist(matchers, spectra)
-        for molecule_id, spectra in track(by_molecule, description="Shortlisting", console=console)
-    }
     train_peaks = pq.ParquetFile(data_dir / "train.parquet")
     row_groups = (  # one at a time, as iter_batches holds twice the memory
         train_peaks.read_row_group(group, columns=PEAK_COLUMNS)
         for group in track(range(train_peaks.num_row_groups), description="Ranking", console=console)
     )
-    ranked = _rank(row_groups, train["inchikey14"].cat.codes.to_numpy(), queries, by_molecule.indices, shortlists)
-
-    molecules = train.drop_duplicates("inchikey14")["normalized_smiles"]
-    rng = np.random.default_rng(SEED)
-    guesses = {
-        molecule_id: train["normalized_smiles"].iloc[rows].tolist() or _random_molecules(molecules, rng)
-        for molecule_id, rows in ranked.items()
-    }
-    fallbacks = sum(not len(rows) for rows in ranked.values())
-    console.log(f"Ranked {len(guesses):,} molecules, {fallbacks:,} of them by random fallback")
-
-    _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
+    _submission(_guesses(train, test, queries, row_groups)).to_csv(SUBMISSION_PATH, index=False)
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
 
 
