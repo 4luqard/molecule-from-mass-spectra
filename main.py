@@ -1,27 +1,40 @@
 #!/usr/bin/env python3
-"""Mass-shortlist baseline for the Enveda CASMI 2026 competition (no ML).
+"""Mass-shortlist baseline for the Enveda CASMI 2026 competition, ranked by spectral cosine similarity (no ML).
 
-Every test molecule is guessed as the first TOP_K distinct train molecules, in
-train order, that were measured under one of its adducts at a precursor m/z
-within MZ_TOLERANCE_PCT percent of its own. A molecule without such a train
-molecule gets TOP_K random train molecules instead.
+Every test molecule is guessed as the TOP_K distinct train molecules, among
+those measured under one of its adducts at a precursor m/z within
+MZ_TOLERANCE_PCT percent of its own, whose spectra are the most
+cosine-similar to its own. A molecule without such a train molecule gets
+TOP_K random train molecules instead.
+
+Train spectra are streamed a row group at a time and only shortlisted ones
+are compared, so their 400M peaks never sit in memory at once.
 
 Runs unchanged locally (data in data/raw/) and as a Kaggle notebook, writing
 submission.csv to the working directory.
 """
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 from rich.console import Console
 from rich.progress import track
+from scipy import sparse
 
 SEED = 13
 TOP_K = 25  # most guesses the competition accepts per molecule
 MZ_TOLERANCE_PCT = 0.001  # percent of the precursor m/z, i.e. 10 ppm
+BIN_WIDTH = 0.01  # m/z width of the fragment bins spectra are compared in
+N_BINS = round(5_000 / BIN_WIDTH)  # past every train fragment; heavier ones share the last bin
+BATCH_ROWS = 16_384  # train spectra per slice, bounding the memory of a slice
 CATEGORICAL_COLUMNS = ["normalized_smiles", "inchikey14", "adduct"]  # row lookups ~20x faster than on Arrow strings
 TRAIN_COLUMNS = [*CATEGORICAL_COLUMNS, "precursor_mz"]
 TEST_COLUMNS = ["molecule_id", "adduct", "precursor_mz"]
+PEAK_COLUMNS = ["ms2_mzs", "ms2_normalized_intensities"]
 KAGGLE_INPUT = Path("/kaggle/input")
 SUBMISSION_PATH = Path("submission.csv")  # working directory, /kaggle/working on Kaggle
 
@@ -47,6 +60,29 @@ def _data_dir() -> Path:
     raise FileNotFoundError("No directory holds both train.parquet and test.parquet")
 
 
+# ---- Spectra ----
+
+def _vectors(peaks: pa.Table) -> sparse.csr_matrix:
+    """Embeds spectra so that the dot product of two embeddings is their cosine similarity.
+
+    A spectrum becomes the unit vector of the square roots of its peak
+    intensities, binned by fragment m/z into BIN_WIDTH wide bins.
+
+    Args:
+        peaks: Spectra with PEAK_COLUMNS, one per row.
+
+    Returns:
+        A len(peaks) x N_BINS matrix, one row per spectrum.
+    """
+    mzs, intensities = (pc.list_flatten(peaks[column]).to_numpy() for column in PEAK_COLUMNS)
+    indptr = np.concatenate([[0], np.cumsum(pc.list_value_length(peaks["ms2_mzs"]).to_numpy())])
+    bins = np.minimum(mzs / BIN_WIDTH, N_BINS - 1).astype(np.int32)
+    vectors = sparse.csr_matrix((np.sqrt(intensities, dtype=np.float32), bins, indptr), shape=(len(peaks), N_BINS))
+    vectors.sum_duplicates()  # peaks sharing a bin add up
+    vectors.data /= np.repeat(sparse.linalg.norm(vectors, axis=1), np.diff(vectors.indptr))
+    return vectors
+
+
 # ---- Shortlist ----
 
 def _mz_index(train: pd.DataFrame) -> dict[str, pd.Series]:
@@ -63,27 +99,130 @@ def _matching_rows(mz_index: dict[str, pd.Series], adduct: str, mz: float) -> np
     return sorted_mz.index.to_numpy()[lo:hi]
 
 
-def _shortlist(train: pd.DataFrame, mz_index: dict[str, pd.Series], spectra: pd.DataFrame) -> list[str]:
-    """Guesses a molecule from its mass, without any ranking.
+def _shortlist(mz_index: dict[str, pd.Series], spectra: pd.DataFrame) -> np.ndarray:
+    """Shortlists a molecule's train spectra by mass.
 
     Args:
-        train: Train spectra with TRAIN_COLUMNS, in file order.
         mz_index: _mz_index(train).
         spectra: The molecule's test spectra, with "adduct" and "precursor_mz".
 
     Returns:
-        SMILES of the first TOP_K train molecules, in train order and one per
-        InChIKey14, that match any of the spectra; empty if none does.
+        Every train row, ascending, that matches any of the spectra; empty if
+        none does.
     """
-    rows = np.unique(np.concatenate([
+    return np.unique(np.concatenate([
         _matching_rows(mz_index, adduct, mz) for adduct, mz in zip(spectra["adduct"], spectra["precursor_mz"])
     ]))
-    return train.loc[rows].drop_duplicates("inchikey14").head(TOP_K)["normalized_smiles"].tolist()
 
 
 def _random_molecules(molecules: pd.Series, rng: np.random.Generator) -> list[str]:
     """Draws TOP_K distinct SMILES from `molecules`, the train SMILES one per InChIKey14."""
     return molecules.sample(TOP_K, random_state=rng).tolist()
+
+
+# ---- Ranking ----
+
+def _train_slices(row_groups: Iterable[pa.Table]) -> Iterator[tuple[int, pa.Table]]:
+    """Cuts consecutive train row groups into slices of at most BATCH_ROWS spectra.
+
+    Yields:
+        The train row of a slice's first spectrum, and the slice.
+    """
+    start = 0
+    for row_group in row_groups:
+        for offset in range(0, len(row_group), BATCH_ROWS):
+            yield start + offset, row_group.slice(offset, BATCH_ROWS)
+        start += len(row_group)
+
+
+def _similarities(
+    peaks: pa.Table,
+    start: int,
+    queries: sparse.csr_matrix,
+    spectra: dict[str, np.ndarray],
+    shortlists: dict[str, np.ndarray],
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Scores each molecule's shortlisted train spectra within a slice of train.
+
+    Only shortlisted train spectra are embedded and compared.
+
+    Args:
+        peaks: The slice's train spectra, with PEAK_COLUMNS.
+        start: Train row of the slice's first spectrum.
+        queries: _vectors of the test spectra, transposed.
+        spectra: Each molecule's columns in `queries`.
+        shortlists: Each molecule's shortlisted train rows, ascending.
+
+    Returns:
+        Each molecule's shortlisted train rows within the slice, with the best
+        cosine similarity of each to any of the molecule's spectra.
+    """
+    stop = start + len(peaks)
+    rows = {
+        molecule_id: shortlist[np.searchsorted(shortlist, start):np.searchsorted(shortlist, stop)]
+        for molecule_id, shortlist in shortlists.items()
+    }
+    shortlisted = np.unique(np.concatenate(list(rows.values())))
+    similarity = (_vectors(peaks.take(shortlisted - start)) @ queries).toarray()
+    return {
+        molecule_id: (
+            in_slice,
+            similarity[np.ix_(np.searchsorted(shortlisted, in_slice), spectra[molecule_id])].max(axis=1),
+        )
+        for molecule_id, in_slice in rows.items()
+    }
+
+
+def _best(inchikey14: np.ndarray, rows: np.ndarray, scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Keeps the TOP_K highest-scoring of `rows`, one per InChIKey14.
+
+    Args:
+        inchikey14: InChIKey14 code of every train row.
+        rows: Distinct train rows.
+        scores: The score of each of `rows`.
+
+    Returns:
+        The kept rows and their scores, best first and ties in train order.
+    """
+    order = np.lexsort((rows, -scores))
+    _, first = np.unique(inchikey14[rows[order]], return_index=True)
+    keep = order[np.sort(first)[:TOP_K]]
+    return rows[keep], scores[keep]
+
+
+def _rank(
+    row_groups: Iterable[pa.Table],
+    inchikey14: np.ndarray,
+    queries: sparse.csr_matrix,
+    spectra: dict[str, np.ndarray],
+    shortlists: dict[str, np.ndarray],
+) -> dict[str, np.ndarray]:
+    """Ranks each molecule's shortlisted train molecules by spectral cosine similarity.
+
+    A train molecule scores the best cosine similarity between any of its
+    shortlisted spectra and any of the molecule's spectra. Train is streamed,
+    keeping only each molecule's TOP_K best train molecules between slices.
+
+    Args:
+        row_groups: Train spectra with PEAK_COLUMNS, as consecutive tables in train order.
+        inchikey14: InChIKey14 code of every train row.
+        queries: _vectors of the test spectra.
+        spectra: Each molecule's rows in `queries`.
+        shortlists: Each molecule's shortlisted train rows, ascending.
+
+    Returns:
+        Each molecule's TOP_K best train rows, one per InChIKey14 and best
+        first; empty for an empty shortlist.
+    """
+    queries = queries.T.tocsr()  # multiplied by every slice
+    best = dict.fromkeys(shortlists, (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)))
+    for start, peaks in _train_slices(row_groups):
+        for molecule_id, (rows, scores) in _similarities(peaks, start, queries, spectra, shortlists).items():
+            kept_rows, kept_scores = best[molecule_id]
+            best[molecule_id] = _best(
+                inchikey14, np.concatenate([kept_rows, rows]), np.concatenate([kept_scores, scores])
+            )
+    return {molecule_id: rows for molecule_id, (rows, _) in best.items()}
 
 
 # ---- Submission ----
@@ -99,18 +238,30 @@ def main() -> None:
     console.log(f"Reading data from {data_dir}")
     train = pd.read_parquet(data_dir / "train.parquet", columns=TRAIN_COLUMNS, read_dictionary=CATEGORICAL_COLUMNS)
     test = pd.read_parquet(data_dir / "test.parquet", columns=TEST_COLUMNS)
+    queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
 
     mz_index = _mz_index(train)
+    by_molecule = test.groupby("molecule_id", sort=False)
+    shortlists = {
+        molecule_id: _shortlist(mz_index, spectra)
+        for molecule_id, spectra in track(by_molecule, description="Shortlisting", console=console)
+    }
+    train_peaks = pq.ParquetFile(data_dir / "train.parquet")
+    row_groups = (  # one at a time, as iter_batches holds twice the memory
+        train_peaks.read_row_group(group, columns=PEAK_COLUMNS)
+        for group in track(range(train_peaks.num_row_groups), description="Ranking", console=console)
+    )
+    ranked = _rank(row_groups, train["inchikey14"].cat.codes.to_numpy(), queries, by_molecule.indices, shortlists)
+
     molecules = train.drop_duplicates("inchikey14")["normalized_smiles"]
     rng = np.random.default_rng(SEED)
-    guesses, fallbacks = {}, 0
-    by_molecule = test.groupby("molecule_id", sort=False)
-    for molecule_id, spectra in track(by_molecule, description="Shortlisting", console=console):
-        shortlist = _shortlist(train, mz_index, spectra)
-        fallbacks += not shortlist
-        guesses[molecule_id] = shortlist or _random_molecules(molecules, rng)
-    console.log(f"Shortlisted {len(guesses):,} molecules, {fallbacks:,} of them by random fallback")
+    guesses = {
+        molecule_id: train["normalized_smiles"].iloc[rows].tolist() or _random_molecules(molecules, rng)
+        for molecule_id, rows in ranked.items()
+    }
+    fallbacks = sum(not len(rows) for rows in ranked.values())
+    console.log(f"Ranked {len(guesses):,} molecules, {fallbacks:,} of them by random fallback")
 
     _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")

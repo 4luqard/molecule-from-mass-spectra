@@ -70,63 +70,54 @@ def _shifted(mz, tolerances):
     return mz * (1 + tolerances * MZ_TOLERANCE_PCT / 100)
 
 
-def _guesses(train, spectra):
-    """Shortlist the spectra against train exactly as main does"""
-    return _shortlist(train, _mz_index(train), spectra)
+def _shortlisted(train, spectra):
+    """SMILES of the train spectra shortlisted for the spectra exactly as main shortlists them"""
+    return train["normalized_smiles"].iloc[_shortlist(_mz_index(train), spectra)].tolist()
 
 
 def test_same_adduct_within_tolerance():
     """Glucose [M+H]+ measured half a tolerance away is shortlisted"""
     train = _train([(GLUCOSE, "[M+H]+", _shifted(181.0707, 0.5))])
-    assert _guesses(train, _spectra(("[M+H]+", 181.0707))) == [GLUCOSE[0]]
+    assert _shortlisted(train, _spectra(("[M+H]+", 181.0707))) == [GLUCOSE[0]]
 
 
 def test_outside_tolerance():
     """Glucose [M+H]+ measured two tolerances away is not shortlisted"""
     train = _train([(GLUCOSE, "[M+H]+", _shifted(181.0707, 2))])
-    assert _guesses(train, _spectra(("[M+H]+", 181.0707))) == []
+    assert _shortlisted(train, _spectra(("[M+H]+", 181.0707))) == []
 
 
 def test_other_adduct_at_the_same_mz():
     """Gluconolactone [M+H]+ within tolerance of an [M-H]- spectrum is skipped"""
     train = _train([(GLUCONOLACTONE, "[M+H]+", 179.0550), (INOSITOL, "[M-H]-", 179.0560)])
-    assert _guesses(train, _spectra(("[M-H]-", 179.0560))) == [INOSITOL[0]]
+    assert _shortlisted(train, _spectra(("[M-H]-", 179.0560))) == [INOSITOL[0]]
 
 
 def test_tolerance_is_a_percentage_of_the_mz():
     """The same Da offset is within tolerance at m/z 800 but not at m/z 181"""
     offset = 800.4130 * MZ_TOLERANCE_PCT / 100 / 2
     train = _train([(GLUCOSE, "[M+H]+", 181.0707 + offset), (DEPSIPEPTIDE, "[M+H]+", 800.4130 + offset)])
-    assert _guesses(train, _spectra(("[M+H]+", 800.4130))) == [DEPSIPEPTIDE[0]]
-    assert _guesses(train, _spectra(("[M+H]+", 181.0707))) == []
+    assert _shortlisted(train, _spectra(("[M+H]+", 800.4130))) == [DEPSIPEPTIDE[0]]
+    assert _shortlisted(train, _spectra(("[M+H]+", 181.0707))) == []
 
 
 def test_keeps_train_order():
     """Matches come in train order, not ranked by their m/z error"""
     train = _train([(FRUCTOSE, "[M+H]+", _shifted(181.0707, 0.9)), (GLUCOSE, "[M+H]+", 181.0707)])
-    assert _guesses(train, _spectra(("[M+H]+", 181.0707))) == [FRUCTOSE[0], GLUCOSE[0]]
+    assert _shortlisted(train, _spectra(("[M+H]+", 181.0707))) == [FRUCTOSE[0], GLUCOSE[0]]
 
 
-def test_deduplicates_by_inchikey14():
-    """Creatinine spectra under two tautomeric SMILES give one guess, the first SMILES"""
-    train = _train([
-        (("CN1CC(=O)N=C1N", "DDRJAANPRJIHGJ"), "[M+H]+", 114.0662),
-        (("CN1CC(=O)NC1=N", "DDRJAANPRJIHGJ"), "[M+H]+", 114.0663),
-    ])
-    assert _guesses(train, _spectra(("[M+H]+", 114.0662))) == ["CN1CC(=O)N=C1N"]
-
-
-def test_caps_at_25_guesses():
-    """30 flavonoid isomers at the same m/z give the first 25"""
+def test_finds_every_match():
+    """All 30 flavonoid isomers at the same m/z are shortlisted, not just 25"""
     train = _train([(flavonoid, "[M+H]+", 271.0601) for flavonoid in FLAVONOIDS])
-    assert _guesses(train, _spectra(("[M+H]+", 271.0601))) == [smiles for smiles, _ in FLAVONOIDS[:25]]
+    assert _shortlisted(train, _spectra(("[M+H]+", 271.0601))) == [smiles for smiles, _ in FLAVONOIDS]
 
 
 def test_matches_any_spectrum_of_the_molecule():
     """A molecule measured as [M-H]- and [M+H]+ gets the matches of both, in train order"""
     train = _train([(INOSITOL, "[M+H]+", 181.0707), (FRUCTOSE, "[M-H]-", 179.0560), (GLUCOSE, "[M+Na]+", 203.0526)])
     spectra = _spectra(("[M-H]-", 179.0560), ("[M+H]+", 181.0707))
-    assert _guesses(train, spectra) == [INOSITOL[0], FRUCTOSE[0]]
+    assert _shortlisted(train, spectra) == [INOSITOL[0], FRUCTOSE[0]]
 
 
 if __name__ == "__main__":
