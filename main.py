@@ -17,8 +17,12 @@ are compared, so their 400M peaks never sit in memory at once.
 Runs unchanged locally (data in data/raw/) and as a Kaggle notebook, writing
 submission.csv to the working directory.
 """
+import multiprocessing
+import os
 import re
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ProcessPoolExecutor
+from itertools import repeat
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +44,7 @@ BATCH_ROWS = 16_384  # train spectra per slice, bounding the memory of a slice
 COPY_COSINE = 0.99  # spectra of a molecule this cosine-similar across libraries are copies of one record
 N_FOLDS = 3  # CV folds, run locally only
 VALIDATION_MOLECULES = 400  # molecules held out, and scored in each CV fold; scoring a whole fold takes hours
+N_JOBS = os.cpu_count()  # processes the competition's metric scores molecules in
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
 ]
@@ -433,6 +438,26 @@ def _splits(
     """
     shuffled = rng.permutation(np.unique(sources))
     return shuffled[:VALIDATION_MOLECULES], np.array_split(shuffled[VALIDATION_MOLECULES:], n_folds)
+
+
+def _score(guesses: dict[str, list[str]], answers: dict[str, str]) -> float:
+    """The competition's MRR@25 of each molecule's guesses against its answer SMILES.
+
+    The metric canonicalizes only ~50 SMILES/s, so N_JOBS processes score a
+    chunk of the molecules each; the chunks' scores weighted by their sizes
+    average to the mean over molecules.
+    """
+    from metric import score  # local only: Kaggle runs main.py on its own, without metric.py or RDKit
+
+    chunks = np.array_split(np.array(list(answers), dtype=object), min(N_JOBS, len(answers)))
+    solutions = [
+        pd.DataFrame({"molecule_id": chunk, "smiles": [answers[molecule_id] for molecule_id in chunk]})
+        for chunk in chunks
+    ]
+    submissions = [_submission({molecule_id: guesses[molecule_id] for molecule_id in chunk}) for chunk in chunks]
+    with ProcessPoolExecutor(len(chunks), mp_context=multiprocessing.get_context("spawn")) as pool:
+        scores = list(pool.map(score, solutions, submissions, repeat("molecule_id")))
+    return float(np.average(scores, weights=[len(chunk) for chunk in chunks]))
 
 
 def main() -> None:
