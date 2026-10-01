@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 #
-# Pushes main.py to the Kaggle notebook KERNEL and waits for Kaggle to run it,
-# stopping at the first step that fails:
-#   1. The Enveda CASMI 2026 competition data in data/raw/ must be up to date:
-#      every file listed on Kaggle is there with the same size and no older
-#      than its Kaggle creation date. If not, it is downloaded and the script
-#      stops before pushing, so main.py can be checked on the new data first.
+# Submits main.py to the Enveda CASMI 2026 competition as the Kaggle notebook
+# KERNEL, stopping at the first step that fails:
+#   1. The competition data in data/raw/ must be up to date: every file listed
+#      on Kaggle is there with the same size and no older than its Kaggle
+#      creation date. If not, it is downloaded and the script stops before
+#      pushing, so main.py can be checked on the new data first.
 #   2. main.py is pushed as a new notebook version, which must run to
 #      completion on Kaggle.
+#   3. That version is submitted, described by main.py's latest commit.
 #
 # Usage: bash scripts/download_data.sh
 # Environment:
@@ -141,7 +142,12 @@ main() {
   stage_kernel
   version="$(push_kernel)"
   log "Waiting for version ${version} of ${KERNEL} to run on Kaggle."
-  wait_for_run
+  if ! wait_for_run; then
+    log "Stopping before the submission: version ${version} did not run to completion."
+    return 1
+  fi
+  kaggle competitions submit "${COMPETITION}" --kernel "${KERNEL}" --version "${version}" \
+    --file submission.csv --message "$(git -C "${REPO_ROOT}" log -1 --format='%h %s' -- main.py)"
 }
 
 main "$@"
