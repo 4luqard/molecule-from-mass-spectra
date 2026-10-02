@@ -57,6 +57,7 @@ COPY_COSINE = 0.99  # spectra of a molecule this cosine-similar across libraries
 N_FOLDS = 3  # CV folds, run locally only
 VALIDATION_MOLECULES = 400  # molecules held out, and scored in each CV fold; scoring a whole fold takes hours
 N_JOBS = os.cpu_count()  # processes the competition's metric scores molecules in
+METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
 ]
@@ -582,28 +583,79 @@ def _splits(
     return shuffled[:VALIDATION_MOLECULES], np.array_split(shuffled[VALIDATION_MOLECULES:], n_folds)
 
 
-def _score(guesses: dict[str, list[str]], answers: dict[str, str]) -> float:
+class _Unmemoized(Exception):
+    """A metric call missing from its memo, where computing it was not allowed."""
+
+
+def _memoized_score(
+    solution: pd.DataFrame, submission: pd.DataFrame, memos: dict[str, dict], compute: bool
+) -> tuple[float, dict[str, dict]]:
+    """The competition's score, with the metric's calls named in `memos` looked up there first.
+
+    Args:
+        solution: The molecules' answers, with "molecule_id" and "smiles".
+        submission: _submission of their guesses.
+        memos: Each memoized metric function's results, by argument.
+        compute: Whether a call missing from its memo is computed, else raises _Unmemoized.
+
+    Returns:
+        The score, and the results of each memoized function it computed.
+    """
+    import metric  # local only: Kaggle runs main.py on its own, without metric.py or RDKit
+
+    originals = {name: getattr(metric, name) for name in memos}
+    computed = {name: {} for name in memos}
+
+    def lookup(name: str, argument: str):
+        if argument not in memos[name]:
+            if not compute:
+                raise _Unmemoized(name)
+            memos[name][argument] = computed[name][argument] = originals[name](argument)
+        return memos[name][argument]
+
+    for name in memos:
+        setattr(metric, name, partial(lookup, name))
+    try:
+        return metric.score(solution, submission, "molecule_id"), computed
+    finally:
+        for name, original in originals.items():
+            setattr(metric, name, original)
+
+
+def _score(guesses: dict[str, list[str]], answers: dict[str, str], memos: dict[str, dict]) -> float:
     """The competition's MRR@25 of each molecule's guesses against its answer SMILES.
 
-    The metric canonicalizes only ~50 SMILES/s, so N_JOBS processes score a
-    chunk of the molecules each; the chunks' scores weighted by their sizes
-    average to the mean over molecules.
+    The metric's RDKit calls, METRIC_MEMOS, are looked up in `memos` first,
+    and what they compute is added to it. When a call is missing, as the
+    metric canonicalizes only ~50 SMILES/s, N_JOBS processes score a chunk of
+    the molecules each; otherwise the chunks are scored here. The chunks'
+    scores weighted by their sizes average to the mean over molecules.
     """
-    from metric import score  # local only: Kaggle runs main.py on its own, without metric.py or RDKit
-
     chunks = np.array_split(np.array(list(answers), dtype=object), min(N_JOBS, len(answers)))
     solutions = [
         pd.DataFrame({"molecule_id": chunk, "smiles": [answers[molecule_id] for molecule_id in chunk]})
         for chunk in chunks
     ]
     submissions = [_submission({molecule_id: guesses[molecule_id] for molecule_id in chunk}) for chunk in chunks]
-    with ProcessPoolExecutor(len(chunks), mp_context=multiprocessing.get_context("spawn")) as pool:
-        scores = list(pool.map(score, solutions, submissions, repeat("molecule_id")))
+    try:
+        scores = [_memoized_score(*chunk, memos, compute=False)[0] for chunk in zip(solutions, submissions)]
+    except _Unmemoized:
+        with ProcessPoolExecutor(len(chunks), mp_context=multiprocessing.get_context("spawn")) as pool:
+            results = list(pool.map(_memoized_score, solutions, submissions, repeat(memos), repeat(True)))
+        scores = [score for score, _ in results]
+        for _, computed in results:
+            for name, values in computed.items():
+                memos[name].update(values)
     return float(np.average(scores, weights=[len(chunk) for chunk in chunks]))
 
 
 def _validation_score(
-    train: pd.DataFrame, sources: np.ndarray, held_out: np.ndarray, scored: np.ndarray, row_vectors: RowVectors
+    train: pd.DataFrame,
+    sources: np.ndarray,
+    held_out: np.ndarray,
+    scored: np.ndarray,
+    row_vectors: RowVectors,
+    memos: dict[str, dict],
 ) -> float:
     """The competition's score of guessing the `scored` sources from the spectra of sources not `held_out`.
 
@@ -615,6 +667,7 @@ def _validation_score(
         held_out: Sources guesses may not come from; they include `scored`.
         scored: Sources to guess.
         row_vectors: _vectors of train rows.
+        memos: _score's memos of the metric's RDKit calls.
     """
     library = train[~np.isin(sources, held_out)]
     rows = np.flatnonzero(np.isin(sources, scored))
@@ -622,7 +675,7 @@ def _validation_score(
     console.log(f"Guessing {len(scored):,} molecules ({len(rows):,} spectra) from {len(library):,} train spectra")
     guesses = _guesses(train, library, spectra, row_vectors(rows), row_vectors)
     answers = spectra.groupby("molecule_id", sort=False)["normalized_smiles"].first().to_dict()
-    return _score(guesses, answers)
+    return _score(guesses, answers, memos)
 
 
 def _train_sources(data_dir: Path, train: pd.DataFrame) -> np.ndarray:
@@ -640,12 +693,14 @@ def _validate(data_dir: Path, train: pd.DataFrame) -> None:
 
     Train is split by _sources, the holdout first. Each fold is guessed from
     the other folds and the holdout from all of them, so no score sees the
-    spectra it guesses or copies of them. The sources are kept in cache.csv by
-    GlobalCache; delete it after changing COPY_COSINE or _vectors.
+    spectra it guesses or copies of them. The sources and the metric's RDKit
+    calls are kept in cache.csv by GlobalCache; delete it after changing
+    COPY_COSINE or _vectors.
     """
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
     cache = GlobalCache()
+    memos = {name: cache.cache.setdefault(name, {}) for name in METRIC_MEMOS}
     row_vectors = _train_vectors(data_dir)
     sources = cache("sources")(_train_sources)(data_dir, train)
     holdout, folds = _splits(sources, np.random.default_rng(SEED))
@@ -653,11 +708,12 @@ def _validate(data_dir: Path, train: pd.DataFrame) -> None:
 
     scores = []
     for fold, fold_sources in enumerate(folds, 1):
-        held_out = np.concatenate([holdout, fold_sources])
-        scores.append(_validation_score(train, sources, held_out, fold_sources[:VALIDATION_MOLECULES], row_vectors))
+        held_out, scored = np.concatenate([holdout, fold_sources]), fold_sources[:VALIDATION_MOLECULES]
+        scores.append(_validation_score(train, sources, held_out, scored, row_vectors, memos))
         console.log(f"Fold {fold}/{len(folds)} MRR@25: {scores[-1]:.4f}")
     console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
-    console.log(f"Holdout MRR@25: {_validation_score(train, sources, holdout, holdout, row_vectors):.4f}")
+    console.log(f"Holdout MRR@25: {_validation_score(train, sources, holdout, holdout, row_vectors, memos):.4f}")
+    cache.save()
 
 
 def main() -> None:
