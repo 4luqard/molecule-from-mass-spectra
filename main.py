@@ -273,18 +273,25 @@ def _molecule_mass(adduct: str, mz: float) -> float:
 Matcher = Callable[[str, float], np.ndarray]  # a test spectrum's adduct and precursor m/z -> the train rows it matches
 
 
-def _within_tolerance(masses: pd.Series, mass: float) -> np.ndarray:
-    """Rows of `masses`, ascending and indexed by train row, within MZ_TOLERANCE_PCT percent of `mass`."""
+def _sorted(masses: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+    """`masses` ascending, and the train row of each, as arrays, which search faster than a Series."""
+    masses = masses.sort_values()
+    return masses.to_numpy(), masses.index.to_numpy()
+
+
+def _within_tolerance(masses: np.ndarray, rows: np.ndarray, mass: float) -> np.ndarray:
+    """The `rows` whose `masses`, ascending, are within MZ_TOLERANCE_PCT percent of `mass`."""
     tolerance = mass * MZ_TOLERANCE_PCT / 100
-    lo = masses.searchsorted(mass - tolerance, side="left")
-    hi = masses.searchsorted(mass + tolerance, side="right")
-    return masses.index.to_numpy()[lo:hi]
+    lo = np.searchsorted(masses, mass - tolerance, side="left")
+    hi = np.searchsorted(masses, mass + tolerance, side="right")
+    return rows[lo:hi]
 
 
 def _precursor_mz_matcher(train: pd.DataFrame) -> Matcher:
     """Matches a test spectrum to train spectra of its adduct within MZ_TOLERANCE_PCT percent of its precursor m/z."""
-    by_adduct = {adduct: mz.sort_values() for adduct, mz in train.groupby("adduct", observed=True)["precursor_mz"]}
-    return lambda adduct, mz: _within_tolerance(by_adduct.get(adduct, pd.Series(dtype=float)), mz)
+    by_adduct = {adduct: _sorted(mz) for adduct, mz in train.groupby("adduct", observed=True)["precursor_mz"]}
+    unmatched = (np.empty(0), np.empty(0, dtype=np.int64))
+    return lambda adduct, mz: _within_tolerance(*by_adduct.get(adduct, unmatched), mz)
 
 
 def _molecule_mass_matcher(train: pd.DataFrame) -> Matcher:
@@ -296,8 +303,8 @@ def _molecule_mass_matcher(train: pd.DataFrame) -> Matcher:
     """
     formulas = train["molecular_formula"]
     masses = formulas.cat.categories.map(_formula_mass).to_numpy()[formulas.cat.codes.to_numpy()]
-    by_mass = pd.Series(masses, index=train.index).sort_values()
-    return lambda adduct, mz: _within_tolerance(by_mass, _molecule_mass(adduct, mz))
+    by_mass = _sorted(pd.Series(masses, index=train.index))
+    return lambda adduct, mz: _within_tolerance(*by_mass, _molecule_mass(adduct, mz))
 
 
 def _matchers(train: pd.DataFrame) -> list[Matcher]:
