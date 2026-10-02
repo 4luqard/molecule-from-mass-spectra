@@ -26,6 +26,7 @@ import os
 import re
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from itertools import repeat
 from pathlib import Path
 
@@ -141,6 +142,14 @@ def _row_vectors(row_groups: Iterable[pa.Table], rows: np.ndarray) -> sparse.csr
     ], format="csr")
 
 
+RowVectors = Callable[[np.ndarray], sparse.csr_matrix]  # ascending train rows -> their _vectors, row for row
+
+
+def _streamed_vectors(data_dir: Path, rows: np.ndarray) -> sparse.csr_matrix:
+    """_row_vectors of the given train rows, read from data_dir's train.parquet in one pass."""
+    return _row_vectors(_row_groups(data_dir, "Embedding"), rows)
+
+
 # ---- Masses ----
 
 def _formula_mass(formula: str) -> float:
@@ -247,41 +256,35 @@ def _train_slices(row_groups: Iterable[pa.Table]) -> Iterator[tuple[int, pa.Tabl
 
 
 def _similarities(
-    peaks: pa.Table,
-    start: int,
+    vectors: sparse.csr_matrix,
+    rows: np.ndarray,
     queries: sparse.csr_matrix,
     spectra: dict[str, np.ndarray],
     shortlists: dict[str, np.ndarray],
-) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """Scores each molecule's shortlisted train spectra within a slice of train.
-
-    Only shortlisted train spectra are embedded and compared.
+) -> dict[str, np.ndarray]:
+    """Scores each molecule's shortlisted train spectra by their best cosine similarity to any of its spectra.
 
     Args:
-        peaks: The slice's train spectra, with PEAK_COLUMNS.
-        start: Train row of the slice's first spectrum.
-        queries: _vectors of the test spectra, transposed.
-        spectra: Each molecule's columns in `queries`.
+        vectors: _vectors of `rows`, row for row.
+        rows: Every shortlisted train row, ascending and once.
+        queries: _vectors of the test spectra.
+        spectra: Each molecule's rows in `queries`.
         shortlists: Each molecule's shortlisted train rows, ascending.
 
     Returns:
-        Each molecule's shortlisted train rows within the slice, with the best
-        cosine similarity of each to any of the molecule's spectra.
+        Each molecule's scores, in the order of its shortlist.
     """
-    stop = start + len(peaks)
-    rows = {
-        molecule_id: shortlist[np.searchsorted(shortlist, start):np.searchsorted(shortlist, stop)]
-        for molecule_id, shortlist in shortlists.items()
-    }
-    shortlisted = np.unique(np.concatenate(list(rows.values())))
-    similarity = (_vectors(peaks.take(shortlisted - start)) @ queries).toarray()
-    return {
-        molecule_id: (
-            in_slice,
-            similarity[np.ix_(np.searchsorted(shortlisted, in_slice), spectra[molecule_id])].max(axis=1),
-        )
-        for molecule_id, in_slice in rows.items()
-    }
+    queries = queries.T.tocsr()  # multiplied by every batch
+    scores = {molecule_id: [np.empty(0, dtype=np.float32)] for molecule_id in shortlists}
+    for start in range(0, len(rows), BATCH_ROWS):
+        batch = rows[start:start + BATCH_ROWS]
+        similarity = (vectors[start:start + BATCH_ROWS] @ queries).toarray()
+        for molecule_id, shortlist in shortlists.items():
+            in_batch = shortlist[np.searchsorted(shortlist, batch[0]):np.searchsorted(shortlist, batch[-1], "right")]
+            scores[molecule_id].append(
+                similarity[np.ix_(np.searchsorted(batch, in_batch), spectra[molecule_id])].max(axis=1)
+            )
+    return {molecule_id: np.concatenate(parts) for molecule_id, parts in scores.items()}
 
 
 def _best(inchikey14: np.ndarray, rows: np.ndarray, scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -302,7 +305,7 @@ def _best(inchikey14: np.ndarray, rows: np.ndarray, scores: np.ndarray) -> tuple
 
 
 def _rank(
-    row_groups: Iterable[pa.Table],
+    row_vectors: RowVectors,
     inchikey14: np.ndarray,
     queries: sparse.csr_matrix,
     spectra: dict[str, np.ndarray],
@@ -311,11 +314,11 @@ def _rank(
     """Ranks each molecule's shortlisted train molecules by spectral cosine similarity.
 
     A train molecule scores the best cosine similarity between any of its
-    shortlisted spectra and any of the molecule's spectra. Train is streamed,
-    keeping only each molecule's TOP_K best train molecules between slices.
+    shortlisted spectra and any of the molecule's spectra. Each shortlisted
+    train spectrum is embedded once, however many molecules shortlist it.
 
     Args:
-        row_groups: Train spectra with PEAK_COLUMNS, as consecutive tables in train order.
+        row_vectors: _vectors of train rows.
         inchikey14: InChIKey14 code of every train row.
         queries: _vectors of the test spectra.
         spectra: Each molecule's rows in `queries`.
@@ -325,15 +328,12 @@ def _rank(
         Each molecule's TOP_K best train rows, one per InChIKey14 and best
         first; empty for an empty shortlist.
     """
-    queries = queries.T.tocsr()  # multiplied by every slice
-    best = dict.fromkeys(shortlists, (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)))
-    for start, peaks in _train_slices(row_groups):
-        for molecule_id, (rows, scores) in _similarities(peaks, start, queries, spectra, shortlists).items():
-            kept_rows, kept_scores = best[molecule_id]
-            best[molecule_id] = _best(
-                inchikey14, np.concatenate([kept_rows, rows]), np.concatenate([kept_scores, scores])
-            )
-    return {molecule_id: rows for molecule_id, (rows, _) in best.items()}
+    rows = np.unique(np.concatenate([np.empty(0, dtype=np.int64), *shortlists.values()]))
+    scores = _similarities(row_vectors(rows), rows, queries, spectra, shortlists)
+    return {
+        molecule_id: _best(inchikey14, shortlist, scores[molecule_id])[0]
+        for molecule_id, shortlist in shortlists.items()
+    }
 
 
 # ---- Guesses ----
@@ -343,7 +343,7 @@ def _guesses(
     library: pd.DataFrame,
     spectra: pd.DataFrame,
     queries: sparse.csr_matrix,
-    row_groups: Iterable[pa.Table],
+    row_vectors: RowVectors,
 ) -> dict[str, list[str]]:
     """Guesses each molecule's shortlisted library molecules, ranked by spectral cosine similarity.
 
@@ -354,7 +354,7 @@ def _guesses(
         library: The train spectra guesses may come from, indexed by train row.
         spectra: The molecules' spectra, with "molecule_id", "adduct" and "precursor_mz".
         queries: _vectors of `spectra`, row for row.
-        row_groups: Train spectra with PEAK_COLUMNS, as consecutive tables in train order.
+        row_vectors: _vectors of train rows.
 
     Returns:
         Each molecule's TOP_K guessed SMILES, best first.
@@ -365,7 +365,7 @@ def _guesses(
         molecule_id: _shortlist(matchers, molecule_spectra)
         for molecule_id, molecule_spectra in track(by_molecule, description="Shortlisting", console=console)
     }
-    ranked = _rank(row_groups, train["inchikey14"].cat.codes.to_numpy(), queries, by_molecule.indices, shortlists)
+    ranked = _rank(row_vectors, train["inchikey14"].cat.codes.to_numpy(), queries, by_molecule.indices, shortlists)
 
     molecules = library.drop_duplicates("inchikey14")["normalized_smiles"]
     rng = np.random.default_rng(SEED)
@@ -390,7 +390,7 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     test = pd.read_parquet(data_dir / "test.parquet", columns=TEST_COLUMNS)
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
-    guesses = _guesses(train, train, test, queries, _row_groups(data_dir, "Ranking"))
+    guesses = _guesses(train, train, test, queries, partial(_streamed_vectors, data_dir))
     _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
 
@@ -417,7 +417,7 @@ def _copies(vectors: sparse.csr_matrix, molecules: np.ndarray) -> tuple[np.ndarr
     return tuple(np.concatenate(side) for side in zip(*pairs))
 
 
-def _sources(molecules: pd.Series, libraries: pd.Series, row_groups: Iterable[pa.Table]) -> np.ndarray:
+def _sources(molecules: pd.Series, libraries: pd.Series, row_vectors: RowVectors) -> np.ndarray:
     """Numbers each train spectrum by its source, the unit validation splits never cut.
 
     A source starts as one molecule's spectra from one library. Libraries
@@ -428,7 +428,7 @@ def _sources(molecules: pd.Series, libraries: pd.Series, row_groups: Iterable[pa
     Args:
         molecules: InChIKey14 of every train spectrum, categorical.
         libraries: Library of every train spectrum.
-        row_groups: Train spectra with PEAK_COLUMNS, as consecutive tables in train order.
+        row_vectors: _vectors of train rows.
 
     Returns:
         The source of every train spectrum, numbered from 0.
@@ -439,7 +439,7 @@ def _sources(molecules: pd.Series, libraries: pd.Series, row_groups: Iterable[pa
     codes = molecules.cat.codes.to_numpy()
     libraries_per_molecule = np.bincount(codes[np.unique(groups, return_index=True)[1]])
     rows = np.flatnonzero(libraries_per_molecule[codes] > 1)  # only these can have copies in another library
-    first, second = _copies(_row_vectors(row_groups, rows), codes[rows])
+    first, second = _copies(row_vectors(rows), codes[rows])
     links = sparse.coo_matrix(
         (np.ones(len(first), dtype=bool), (groups[rows[first]], groups[rows[second]])), shape=(groups.max() + 1,) * 2
     )
@@ -485,25 +485,24 @@ def _score(guesses: dict[str, list[str]], answers: dict[str, str]) -> float:
 
 
 def _validation_score(
-    data_dir: Path, train: pd.DataFrame, sources: np.ndarray, held_out: np.ndarray, scored: np.ndarray
+    train: pd.DataFrame, sources: np.ndarray, held_out: np.ndarray, scored: np.ndarray, row_vectors: RowVectors
 ) -> float:
     """The competition's score of guessing the `scored` sources from the spectra of sources not `held_out`.
 
     Each scored source is a molecule to guess from its spectra.
 
     Args:
-        data_dir: _data_dir().
         train: Every train spectrum, with TRAIN_COLUMNS.
         sources: _sources of every train spectrum.
         held_out: Sources guesses may not come from; they include `scored`.
         scored: Sources to guess.
+        row_vectors: _vectors of train rows.
     """
     library = train[~np.isin(sources, held_out)]
     rows = np.flatnonzero(np.isin(sources, scored))
     spectra = train.iloc[rows].assign(molecule_id=sources[rows])
     console.log(f"Guessing {len(scored):,} molecules ({len(rows):,} spectra) from {len(library):,} train spectra")
-    queries = _row_vectors(_row_groups(data_dir, "Embedding"), rows)
-    guesses = _guesses(train, library, spectra, queries, _row_groups(data_dir, "Ranking"))
+    guesses = _guesses(train, library, spectra, row_vectors(rows), row_vectors)
     answers = spectra.groupby("molecule_id", sort=False)["normalized_smiles"].first().to_dict()
     return _score(guesses, answers)
 
@@ -515,18 +514,19 @@ def _validate(data_dir: Path, train: pd.DataFrame) -> None:
     the other folds and the holdout from all of them, so no score sees the
     spectra it guesses or copies of them.
     """
+    row_vectors = partial(_streamed_vectors, data_dir)
     libraries = pd.read_parquet(data_dir / "train.parquet", columns=["ingest_lib"], read_dictionary=["ingest_lib"])
-    sources = _sources(train["inchikey14"], libraries["ingest_lib"], _row_groups(data_dir, "Finding copies"))
+    sources = _sources(train["inchikey14"], libraries["ingest_lib"], row_vectors)
     holdout, folds = _splits(sources, np.random.default_rng(SEED))
     console.log(f"Held out {len(holdout):,} of {sources.max() + 1:,} sources; {len(folds)} folds hold the rest")
 
     scores = []
     for fold, fold_sources in enumerate(folds, 1):
         held_out = np.concatenate([holdout, fold_sources])
-        scores.append(_validation_score(data_dir, train, sources, held_out, fold_sources[:VALIDATION_MOLECULES]))
+        scores.append(_validation_score(train, sources, held_out, fold_sources[:VALIDATION_MOLECULES], row_vectors))
         console.log(f"Fold {fold}/{len(folds)} MRR@25: {scores[-1]:.4f}")
     console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
-    console.log(f"Holdout MRR@25: {_validation_score(data_dir, train, sources, holdout, holdout):.4f}")
+    console.log(f"Holdout MRR@25: {_validation_score(train, sources, holdout, holdout, row_vectors):.4f}")
 
 
 def main() -> None:

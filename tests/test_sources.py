@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import pytest
 import pandas as pd
+from functools import partial
 import pyarrow as pa
 import os
 import sys
@@ -8,7 +9,7 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import _sources
+from main import _row_vectors, _sources
 
 APIGENIN = "KZNIFHPLKGYRTM"
 GENISTEIN = "TZBJGXHYKVUXJN"
@@ -32,7 +33,8 @@ def _sourced(*rows):
     """Sources, exactly as main finds them, of train spectra given as (inchikey14, ingest_lib, spectrum) rows"""
     molecules = pd.Series([molecule for molecule, _, _ in rows], dtype="category")
     libraries = pd.Series([library for _, library, _ in rows], dtype="category")
-    return _sources(molecules, libraries, [_peaks([spectrum for _, _, spectrum in rows])]).tolist()
+    row_vectors = partial(_row_vectors, [_peaks([spectrum for _, _, spectrum in rows])])
+    return _sources(molecules, libraries, row_vectors).tolist()
 
 
 def test_one_library_one_source():

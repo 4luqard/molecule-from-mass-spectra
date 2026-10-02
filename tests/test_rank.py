@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import pytest
 import numpy as np
+from functools import partial
 import pandas as pd
 import pyarrow as pa
 import os
@@ -9,7 +10,7 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import _rank, _vectors
+from main import _rank, _row_vectors, _vectors
 
 APIGENIN = ("O=c1cc(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", "KZNIFHPLKGYRTM")
 GENISTEIN = ("O=c1c(-c2ccc(O)cc2)coc2cc(O)cc(O)c12", "TZBJGXHYKVUXJN")
@@ -81,7 +82,7 @@ def _guesses(row_groups, molecules):
         columns=["molecule_id", "spectrum"],
     )
     ranked = _rank(
-        [_peaks([spectrum for _, spectrum in row_group]) for row_group in row_groups],
+        partial(_row_vectors, [_peaks([spectrum for _, spectrum in row_group]) for row_group in row_groups]),
         pd.Categorical([inchikey14 for _, inchikey14 in train]).codes,
         _vectors(_peaks(test["spectrum"])),
         test.groupby("molecule_id", sort=False).indices,
