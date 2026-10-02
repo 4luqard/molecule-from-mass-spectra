@@ -625,16 +625,29 @@ def _validation_score(
     return _score(guesses, answers)
 
 
+def _train_sources(data_dir: Path, train: pd.DataFrame) -> np.ndarray:
+    """_sources of every train spectrum.
+
+    Takes data_dir rather than a RowVectors so that GlobalCache can hash its
+    arguments; hashing the store's memory-mapped arrays would read them all.
+    """
+    libraries = pd.read_parquet(data_dir / "train.parquet", columns=["ingest_lib"], read_dictionary=["ingest_lib"])
+    return _sources(train["inchikey14"], libraries["ingest_lib"], _train_vectors(data_dir))
+
+
 def _validate(data_dir: Path, train: pd.DataFrame) -> None:
     """Logs the competition's score of each CV fold, their mean, and last the holdout's.
 
     Train is split by _sources, the holdout first. Each fold is guessed from
     the other folds and the holdout from all of them, so no score sees the
-    spectra it guesses or copies of them.
+    spectra it guesses or copies of them. The sources are kept in cache.csv by
+    GlobalCache; delete it after changing COPY_COSINE or _vectors.
     """
+    from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
+
+    cache = GlobalCache()
     row_vectors = _train_vectors(data_dir)
-    libraries = pd.read_parquet(data_dir / "train.parquet", columns=["ingest_lib"], read_dictionary=["ingest_lib"])
-    sources = _sources(train["inchikey14"], libraries["ingest_lib"], row_vectors)
+    sources = cache("sources")(_train_sources)(data_dir, train)
     holdout, folds = _splits(sources, np.random.default_rng(SEED))
     console.log(f"Held out {len(holdout):,} of {sources.max() + 1:,} sources; {len(folds)} folds hold the rest")
 
