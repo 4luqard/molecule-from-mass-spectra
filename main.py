@@ -12,7 +12,9 @@ spectra are shortlisted by each condition separately and the lists merged:
 A molecule with an empty shortlist gets TOP_K random train molecules instead.
 
 Train spectra are streamed a row group at a time and only shortlisted ones
-are compared, so their 400M peaks never sit in memory at once.
+are embedded, so their 400M peaks never sit in memory at once. Locally,
+every train spectrum is embedded once into a memory-mapped store in
+data/cache/, so a run reads only the embedded spectra it needs.
 
 Runs unchanged as a Kaggle notebook, writing submission.csv to the working
 directory, and locally (data in data/raw/), where it instead scores a
@@ -21,6 +23,8 @@ holdout and N_FOLDS CV folds of train with the competition's metric
 merged with those of every library holding a copy of one, so no score sees
 the spectra it guesses.
 """
+import hashlib
+import inspect
 import multiprocessing
 import os
 import re
@@ -163,6 +167,72 @@ RowVectors = Callable[[np.ndarray], sparse.csr_matrix]  # ascending train rows -
 def _streamed_vectors(data_dir: Path, rows: np.ndarray) -> sparse.csr_matrix:
     """_row_vectors of the given train rows, read from data_dir's train.parquet in one pass."""
     return _row_vectors(_row_groups(data_dir, "Embedding"), rows)
+
+
+# ---- Store ----
+
+def _store_key(data_dir: Path) -> str:
+    """What a store of train's _vectors depends on: train.parquet's size and modification time, and _vectors."""
+    train = (data_dir / "train.parquet").stat()
+    return hashlib.sha256(
+        f"{train.st_size} {train.st_mtime_ns} {BIN_WIDTH} {N_BINS} {inspect.getsource(_vectors)}".encode()
+    ).hexdigest()
+
+
+def _build_store(data_dir: Path, directory: Path) -> None:
+    """Writes _vectors of every train spectrum to `directory` as CSR arrays.
+
+    indptr.npy holds each row's int64 offset; indices.int32 and data.float32
+    hold every row's bins and values back to back, as raw binary.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    indptr, nnz = [np.zeros(1, dtype=np.int64)], 0
+    with open(directory / "indices.int32", "wb") as indices, open(directory / "data.float32", "wb") as data:
+        for _, peaks in _train_slices(_row_groups(data_dir, "Storing spectra")):
+            vectors = _vectors(peaks)
+            vectors.indices.astype(np.int32).tofile(indices)
+            vectors.data.tofile(data)
+            indptr.append(vectors.indptr[1:].astype(np.int64) + nnz)
+            nnz += vectors.nnz
+    np.save(directory / "indptr.npy", np.concatenate(indptr))
+
+
+@numba.njit(cache=True, nogil=True)
+def _gather_rows(indptr, indices, data, rows, out_indptr, out_indices, out_data):
+    """Copies the given rows of a CSR matrix's arrays into another's, row for row."""
+    for row in range(len(rows)):
+        start, stop, out = indptr[rows[row]], indptr[rows[row] + 1], out_indptr[row]
+        out_indices[out:out + stop - start] = indices[start:stop]
+        out_data[out:out + stop - start] = data[start:stop]
+
+
+def _stored_vectors(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, rows: np.ndarray) -> sparse.csr_matrix:
+    """The given train rows of a store's CSR arrays, as _row_vectors embeds them."""
+    out_indptr = np.concatenate([[0], np.cumsum(indptr[rows + 1] - indptr[rows])])
+    out_indices = np.empty(out_indptr[-1], dtype=np.int32)
+    out_data = np.empty(out_indptr[-1], dtype=np.float32)
+    _gather_rows(indptr, indices, data, rows, out_indptr, out_indices, out_data)
+    return sparse.csr_matrix((out_data, out_indices, out_indptr), shape=(len(rows), N_BINS))
+
+
+def _train_vectors(data_dir: Path) -> RowVectors:
+    """_row_vectors of train rows, read from a store of every train spectrum's _vectors.
+
+    The store lives in data/cache/ next to data/raw/. It is built on first use
+    and rebuilt whenever _store_key changes, and it is memory-mapped, so a
+    run only reads the rows it asks for.
+    """
+    directory, key = data_dir.parent / "cache" / "train_vectors", _store_key(data_dir)
+    if not (directory / "key").is_file() or (directory / "key").read_text() != key:
+        (directory / "key").unlink(missing_ok=True)  # so an interrupted build never looks finished
+        _build_store(data_dir, directory)
+        (directory / "key").write_text(key)
+    return partial(
+        _stored_vectors,
+        np.load(directory / "indptr.npy"),
+        np.asarray(np.memmap(directory / "indices.int32", dtype=np.int32, mode="r")),
+        np.asarray(np.memmap(directory / "data.float32", dtype=np.float32, mode="r")),
+    )
 
 
 # ---- Masses ----
@@ -562,7 +632,7 @@ def _validate(data_dir: Path, train: pd.DataFrame) -> None:
     the other folds and the holdout from all of them, so no score sees the
     spectra it guesses or copies of them.
     """
-    row_vectors = partial(_streamed_vectors, data_dir)
+    row_vectors = _train_vectors(data_dir)
     libraries = pd.read_parquet(data_dir / "train.parquet", columns=["ingest_lib"], read_dictionary=["ingest_lib"])
     sources = _sources(train["inchikey14"], libraries["ingest_lib"], row_vectors)
     holdout, folds = _splits(sources, np.random.default_rng(SEED))
