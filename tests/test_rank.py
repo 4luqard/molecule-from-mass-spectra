@@ -10,7 +10,7 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import _rank, _row_vectors, _vectors
+from main import _dots, _rank, _row_vectors, _vectors
 
 APIGENIN = ("O=c1cc(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", "KZNIFHPLKGYRTM")
 GENISTEIN = ("O=c1c(-c2ccc(O)cc2)coc2cc(O)cc(O)c12", "TZBJGXHYKVUXJN")
@@ -147,6 +147,14 @@ def test_ranks_each_molecule_by_its_own_spectra():
         "m_0014ef": [APIGENIN[0], GENISTEIN[0]],
         "m_004d06": [GENISTEIN[0], APIGENIN[0]],
     }
+
+
+def test_dot_products_match_the_sparse_product():
+    """Each pair of train and test spectra gets bit for bit the cosine of the sparse matrix product, summed alike"""
+    train = _vectors(_peaks([APIGENIN_SPECTRUM, GENISTEIN_SPECTRUM, BAICALEIN_SPECTRUM, CREATININE_SPECTRUM]))
+    test = _vectors(_peaks([APIGENIN_LOW_ENERGY, GENISTEIN_LOW_ENERGY, CREATININE_LOW_ENERGY]))
+    train_rows, test_rows = np.divmod(np.arange(12), 3)
+    assert np.array_equal(_dots(train, test, train_rows, test_rows), (train @ test.T).toarray().ravel())
 
 
 if __name__ == "__main__":

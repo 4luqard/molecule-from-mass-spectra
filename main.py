@@ -30,6 +30,7 @@ from functools import partial
 from itertools import repeat
 from pathlib import Path
 
+import numba
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -255,6 +256,39 @@ def _train_slices(row_groups: Iterable[pa.Table]) -> Iterator[tuple[int, pa.Tabl
         start += len(row_group)
 
 
+@numba.njit(cache=True, nogil=True, parallel=True)
+def _csr_dots(a_indptr, a_indices, a_data, b_indptr, b_indices, b_data, a_rows, b_rows):
+    """_dots on raw CSR arrays: a merge of each pair's sorted bins, the pairs shared out over threads."""
+    dots = np.zeros(len(a_rows), dtype=np.float32)
+    for pair in numba.prange(len(a_rows)):
+        i, i_end = a_indptr[a_rows[pair]], a_indptr[a_rows[pair] + 1]
+        j, j_end = b_indptr[b_rows[pair]], b_indptr[b_rows[pair] + 1]
+        dot = np.float32(0)
+        while i < i_end and j < j_end:
+            if a_indices[i] == b_indices[j]:
+                dot += a_data[i] * b_data[j]
+                i += 1
+                j += 1
+            elif a_indices[i] < b_indices[j]:
+                i += 1
+            else:
+                j += 1
+        dots[pair] = dot
+    return dots
+
+
+def _dots(a: sparse.csr_matrix, b: sparse.csr_matrix, a_rows: np.ndarray, b_rows: np.ndarray) -> np.ndarray:
+    """The dot product of row a_rows[i] of `a` and row b_rows[i] of `b`, for each i.
+
+    Rows must have sorted, distinct bins, as _vectors makes them. Products
+    are summed in float32 in ascending bin order, exactly as scipy's sparse
+    product sums them, so each dot is bit for bit that product's entry.
+    """
+    return _csr_dots(
+        a.indptr.astype(np.int64), a.indices, a.data, b.indptr.astype(np.int64), b.indices, b.data, a_rows, b_rows
+    )
+
+
 def _similarities(
     vectors: sparse.csr_matrix,
     rows: np.ndarray,
@@ -263,6 +297,9 @@ def _similarities(
     shortlists: dict[str, np.ndarray],
 ) -> dict[str, np.ndarray]:
     """Scores each molecule's shortlisted train spectra by their best cosine similarity to any of its spectra.
+
+    A shortlisted spectrum is only compared to the spectra of the molecules
+    that shortlist it.
 
     Args:
         vectors: _vectors of `rows`, row for row.
@@ -274,17 +311,14 @@ def _similarities(
     Returns:
         Each molecule's scores, in the order of its shortlist.
     """
-    queries = queries.T.tocsr()  # multiplied by every batch
-    scores = {molecule_id: [np.empty(0, dtype=np.float32)] for molecule_id in shortlists}
-    for start in range(0, len(rows), BATCH_ROWS):
-        batch = rows[start:start + BATCH_ROWS]
-        similarity = (vectors[start:start + BATCH_ROWS] @ queries).toarray()
-        for molecule_id, shortlist in shortlists.items():
-            in_batch = shortlist[np.searchsorted(shortlist, batch[0]):np.searchsorted(shortlist, batch[-1], "right")]
-            scores[molecule_id].append(
-                similarity[np.ix_(np.searchsorted(batch, in_batch), spectra[molecule_id])].max(axis=1)
-            )
-    return {molecule_id: np.concatenate(parts) for molecule_id, parts in scores.items()}
+    own_spectra = [spectra[molecule_id] for molecule_id in shortlists]
+    lengths = [len(shortlist) for shortlist in shortlists.values()]
+    widths = np.repeat(np.array([len(own) for own in own_spectra], dtype=np.int64), lengths)  # spectra compared to each
+    shortlisted = np.searchsorted(rows, np.concatenate([np.empty(0, dtype=np.int64), *shortlists.values()]))
+    compared = np.concatenate([np.empty(0, dtype=np.int64), *map(np.tile, own_spectra, lengths)])
+    dots = _dots(vectors, queries, np.repeat(shortlisted, widths), compared)
+    best = np.maximum.reduceat(dots, np.cumsum(widths) - widths) if len(dots) else dots
+    return dict(zip(shortlists, np.split(best, np.cumsum(lengths)[:-1])))
 
 
 def _best(inchikey14: np.ndarray, rows: np.ndarray, scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
