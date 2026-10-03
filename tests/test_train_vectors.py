@@ -17,6 +17,9 @@ APIGENIN_LOW_ENERGY = {153.0182: 0.2, 271.0601: 1.0}
 GENISTEIN_SPECTRUM = {153.0182: 0.35, 215.0703: 1.0, 271.0601: 0.6}
 BAICALEIN_SPECTRUM = {123.0077: 1.0, 253.0495: 0.4, 271.0601: 0.2}
 CREATININE_SPECTRUM = {44.0495: 0.6, 86.0713: 1.0, 114.0662: 0.4}
+APIGENIN_WITH_ISOTOPES = {  # with each fragment's peak of one 13C atom, and the precursor's of two
+    119.0491: 0.45, 120.0525: 0.039, 153.0182: 1.0, 154.0216: 0.076, 271.0601: 0.3, 272.0635: 0.049, 273.0668: 0.006,
+}
 
 
 def _peaks(spectra):
@@ -49,6 +52,14 @@ def test_rebuilds_for_new_train_data(tmp_path):
     new_spectra = [BAICALEIN_SPECTRUM, CREATININE_SPECTRUM, APIGENIN_LOW_ENERGY]
     row_vectors = _train_vectors(_write_train(data_dir, new_spectra))
     assert np.array_equal(row_vectors(np.array([0, 1, 2])).toarray(), _vectors(_peaks(new_spectra)).toarray())
+
+
+def test_stores_spectra_deisotoped(tmp_path):
+    """Rows picked from the store embed as their spectra do without their 13C isotope peaks"""
+    spectra = [GENISTEIN_SPECTRUM, APIGENIN_WITH_ISOTOPES, CREATININE_SPECTRUM]
+    row_vectors = _train_vectors(_write_train(tmp_path / "data" / "raw", spectra))
+    expected = _vectors(_peaks([APIGENIN_SPECTRUM, CREATININE_SPECTRUM]))
+    assert np.array_equal(row_vectors(np.array([1, 2])).toarray(), expected.toarray())
 
 
 if __name__ == "__main__":
