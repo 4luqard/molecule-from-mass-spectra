@@ -686,19 +686,13 @@ def _validation_score(
 
 
 def _train_sources(data_dir: Path, train: pd.DataFrame) -> np.ndarray:
-    """_sources of every train spectrum, found from the spectra as published.
+    """_sources of every train spectrum.
 
-    The spectra are streamed from train.parquet rather than read from the
-    store, which holds them as ranking compares them, so that no change to
-    ranking moves the split. Takes data_dir rather than a RowVectors so that
-    GlobalCache can hash its arguments.
+    Takes data_dir rather than a RowVectors so that GlobalCache can hash its
+    arguments; hashing the store's memory-mapped arrays would read them all.
     """
     libraries = pd.read_parquet(data_dir / "train.parquet", columns=["ingest_lib"], read_dictionary=["ingest_lib"])
-    return _sources(
-        train["inchikey14"],
-        libraries["ingest_lib"],
-        lambda rows: _row_vectors(_row_groups(data_dir, "Finding copies"), rows),
-    )
+    return _sources(train["inchikey14"], libraries["ingest_lib"], _train_vectors(data_dir))
 
 
 def _validate(data_dir: Path, train: pd.DataFrame) -> None:
