@@ -2,9 +2,8 @@
 """Mass-shortlist baseline for the Enveda CASMI 2026 competition, ranked by spectral cosine similarity (no ML).
 
 Every test molecule is guessed as the TOP_K distinct shortlisted train
-molecules whose spectra are the most cosine-similar to its own, the spectra
-compared without their 13C isotope peaks. Train spectra are shortlisted by
-each condition separately and the lists merged:
+molecules whose spectra are the most cosine-similar to its own. Train
+spectra are shortlisted by each condition separately and the lists merged:
 - measured under one of the molecule's adducts at a precursor m/z within
   MZ_TOLERANCE_PCT percent of its own;
 - of a molecule, under any adduct, whose formula's mass is within
@@ -75,8 +74,6 @@ MONOISOTOPIC_MASSES = {  # Da, of every element in train's formulas and adducts
     "S": 31.9720711744, "Cl": 34.968852682, "K": 38.9637064864, "Ca": 39.962590863, "As": 74.92159457,
     "Br": 78.9183376, "Se": 79.9165218, "Sn": 119.90220163, "I": 126.9044719,
 }
-ISOTOPE_SPACING = 1.00335483507  # Da, 13C less 12C: how far apart a singly charged fragment's isotope peaks lie
-ISOTOPE_RATIO_PER_DA = 0.0108 / MONOISOTOPIC_MASSES["C"]  # 13C per 12C atom in nature, by most carbons per Da
 SIGNS = {"+": 1, "-": -1}
 ELEMENT = re.compile(r"([A-Z][a-z]?)(\d*)")  # an element and its count in a formula, like "Cl", "2" in "C6H4Cl2"
 ADDUCT = re.compile(r"\[(\d*)M((?:[+-]\d*[A-Z][A-Za-z\d]*)*)\](\d*)([+-])")  # like "[2M+Na-2H]-"
@@ -128,53 +125,6 @@ def _row_groups(data_dir: Path, description: str) -> Iterator[pa.Table]:
 
 # ---- Spectra ----
 
-def _peak_arrays(peaks: pa.Table) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Every spectrum's fragment m/z and intensities back to back, and the offset each one starts at, then the end."""
-    mzs, intensities = (pc.list_flatten(peaks[column]).to_numpy() for column in PEAK_COLUMNS)
-    return mzs, intensities, np.concatenate([[0], np.cumsum(pc.list_value_length(peaks["ms2_mzs"]).to_numpy())])
-
-
-@numba.njit(cache=True, nogil=True)
-def _isotope_peaks(mzs, intensities, indptr):
-    """Marks the peaks _deisotoped drops, of spectra laid out as _peak_arrays lays them out."""
-    isotope = np.zeros(len(mzs), dtype=np.bool_)
-    for spectrum in range(len(indptr) - 1):
-        lighter = indptr[spectrum]  # first peak that may lie ISOTOPE_SPACING under the current one, never passing it
-        for peak in range(indptr[spectrum], indptr[spectrum + 1]):
-            tolerance = mzs[peak] * MZ_TOLERANCE_PCT / 100
-            while mzs[lighter] < mzs[peak] - ISOTOPE_SPACING - tolerance:
-                lighter += 1
-            other = lighter
-            while not isotope[peak] and mzs[other] <= mzs[peak] - ISOTOPE_SPACING + tolerance:
-                isotope[peak] = intensities[peak] <= intensities[other] * ISOTOPE_RATIO_PER_DA * mzs[other]
-                other += 1
-    return isotope
-
-
-def _deisotoped(peaks: pa.Table) -> pa.Table:
-    """Drops each spectrum's 13C isotope peaks, leaving each fragment its peak without 13C.
-
-    A peak is a 13C isotope peak when a peak ISOTOPE_SPACING lighter, within
-    MZ_TOLERANCE_PCT percent of its m/z, is intense enough to give it: a
-    fragment of m/z mz holds at most mz / 12 carbons, so its peak with one
-    13C more is at most ISOTOPE_RATIO_PER_DA * mz times as intense. A peak
-    with two 13C goes as the isotope peak of the one with one.
-
-    Args:
-        peaks: Spectra with PEAK_COLUMNS, one per row, each in ascending m/z as train's are.
-
-    Returns:
-        The spectra without their isotope peaks, row for row.
-    """
-    mzs, intensities, indptr = _peak_arrays(peaks)
-    keep = ~_isotope_peaks(mzs, intensities, indptr)
-    offsets = pa.array(np.concatenate([[0], np.cumsum(keep)])[indptr], type=pa.int32())
-    return pa.table({
-        column: pa.ListArray.from_arrays(offsets, values[keep])
-        for column, values in zip(PEAK_COLUMNS, (mzs, intensities))
-    })
-
-
 def _vectors(peaks: pa.Table) -> sparse.csr_matrix:
     """Embeds spectra so that the dot product of two embeddings is their cosine similarity.
 
@@ -187,7 +137,8 @@ def _vectors(peaks: pa.Table) -> sparse.csr_matrix:
     Returns:
         A len(peaks) x N_BINS matrix, one row per spectrum.
     """
-    mzs, intensities, indptr = _peak_arrays(peaks)
+    mzs, intensities = (pc.list_flatten(peaks[column]).to_numpy() for column in PEAK_COLUMNS)
+    indptr = np.concatenate([[0], np.cumsum(pc.list_value_length(peaks["ms2_mzs"]).to_numpy())])
     bins = np.minimum(mzs / BIN_WIDTH, N_BINS - 1).astype(np.int32)
     vectors = sparse.csr_matrix((np.sqrt(intensities, dtype=np.float32), bins, indptr), shape=(len(peaks), N_BINS))
     vectors.sum_duplicates()  # peaks sharing a bin add up
@@ -215,22 +166,22 @@ RowVectors = Callable[[np.ndarray], sparse.csr_matrix]  # ascending train rows -
 
 
 def _streamed_vectors(data_dir: Path, rows: np.ndarray) -> sparse.csr_matrix:
-    """_row_vectors of the given train rows, _deisotoped, read from data_dir's train.parquet in one pass."""
-    return _row_vectors(map(_deisotoped, _row_groups(data_dir, "Embedding")), rows)
+    """_row_vectors of the given train rows, read from data_dir's train.parquet in one pass."""
+    return _row_vectors(_row_groups(data_dir, "Embedding"), rows)
 
 
 # ---- Store ----
 
 def _store_key(data_dir: Path) -> str:
-    """What a store of train's vectors depends on: train.parquet's size and modification time, and their code."""
+    """What a store of train's _vectors depends on: train.parquet's size and modification time, and _vectors."""
     train = (data_dir / "train.parquet").stat()
-    constants = BIN_WIDTH, N_BINS, MZ_TOLERANCE_PCT, ISOTOPE_SPACING, ISOTOPE_RATIO_PER_DA
-    code = [inspect.getsource(function) for function in (_peak_arrays, _isotope_peaks, _deisotoped, _vectors)]
-    return hashlib.sha256(f"{train.st_size} {train.st_mtime_ns} {constants} {code}".encode()).hexdigest()
+    return hashlib.sha256(
+        f"{train.st_size} {train.st_mtime_ns} {BIN_WIDTH} {N_BINS} {inspect.getsource(_vectors)}".encode()
+    ).hexdigest()
 
 
 def _build_store(data_dir: Path, directory: Path) -> None:
-    """Writes _vectors of every train spectrum, _deisotoped, to `directory` as CSR arrays.
+    """Writes _vectors of every train spectrum to `directory` as CSR arrays.
 
     indptr.npy holds each row's int64 offset; indices.int32 and data.float32
     hold every row's bins and values back to back, as raw binary.
@@ -238,7 +189,7 @@ def _build_store(data_dir: Path, directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     indptr, nnz = [np.zeros(1, dtype=np.int64)], 0
     with open(directory / "indices.int32", "wb") as indices, open(directory / "data.float32", "wb") as data:
-        for _, peaks in _train_slices(map(_deisotoped, _row_groups(data_dir, "Storing spectra"))):
+        for _, peaks in _train_slices(_row_groups(data_dir, "Storing spectra")):
             vectors = _vectors(peaks)
             vectors.indices.astype(np.int32).tofile(indices)
             vectors.data.tofile(data)
@@ -257,7 +208,7 @@ def _gather_rows(indptr, indices, data, rows, out_indptr, out_indices, out_data)
 
 
 def _stored_vectors(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, rows: np.ndarray) -> sparse.csr_matrix:
-    """The given train rows of a store's CSR arrays, as _streamed_vectors embeds them."""
+    """The given train rows of a store's CSR arrays, as _row_vectors embeds them."""
     out_indptr = np.concatenate([[0], np.cumsum(indptr[rows + 1] - indptr[rows])])
     out_indices = np.empty(out_indptr[-1], dtype=np.int32)
     out_data = np.empty(out_indptr[-1], dtype=np.float32)
@@ -266,7 +217,7 @@ def _stored_vectors(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, r
 
 
 def _train_vectors(data_dir: Path) -> RowVectors:
-    """_streamed_vectors of train rows, read from a store of every train spectrum's.
+    """_row_vectors of train rows, read from a store of every train spectrum's _vectors.
 
     The store lives in data/cache/ next to data/raw/. It is built on first use
     and rebuilt whenever _store_key changes, and it is memory-mapped, so a
@@ -563,7 +514,7 @@ def _submission(guesses: dict[str, list[str]]) -> pd.DataFrame:
 def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     """Writes SUBMISSION_PATH with every test molecule's guesses from all of train."""
     test = pd.read_parquet(data_dir / "test.parquet", columns=TEST_COLUMNS)
-    queries = _vectors(_deisotoped(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS)))
+    queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
     guesses = _guesses(train, train, test, queries, partial(_streamed_vectors, data_dir))
     _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
