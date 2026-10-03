@@ -167,10 +167,10 @@ def _deisotoped(peaks: pa.Table) -> pa.Table:
         The spectra without their isotope peaks, row for row.
     """
     mzs, intensities, indptr = _peak_arrays(peaks)
-    keep = ~_isotope_peaks(mzs, intensities, indptr)
-    offsets = pa.array(np.concatenate([[0], np.cumsum(keep)])[indptr], type=pa.int32())
+    isotopes = np.flatnonzero(_isotope_peaks(mzs, intensities, indptr))
+    offsets = pa.array(indptr - np.searchsorted(isotopes, indptr), type=pa.int32())  # less the isotope peaks before
     return pa.table({
-        column: pa.ListArray.from_arrays(offsets, values[keep])
+        column: pa.ListArray.from_arrays(offsets, np.delete(values, isotopes))
         for column, values in zip(PEAK_COLUMNS, (mzs, intensities))
     })
 
