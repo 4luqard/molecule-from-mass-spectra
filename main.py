@@ -42,6 +42,10 @@ from functools import partial
 from itertools import repeat
 from pathlib import Path
 
+# Bound both numerical kernels and metric workers to the local CPU budget.
+for _thread_variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS"):
+    os.environ[_thread_variable] = str(min(4, int(os.environ.get(_thread_variable, "4"))))
+
 import numba
 import numpy as np
 import pandas as pd
@@ -75,7 +79,7 @@ READ_AHEAD = 1  # row groups decoded in a thread ahead of the one in use; a seco
 COPY_COSINE = 0.99  # spectra of a molecule this cosine-similar across libraries are copies of one record
 N_FOLDS = 3  # CV folds, run locally only
 VALIDATION_MOLECULES = 400  # molecules held out, and scored in each CV fold; scoring a whole fold takes hours
-N_JOBS = os.cpu_count()  # processes the competition's metric scores molecules in
+N_JOBS = min(4, os.cpu_count() or 1)  # leave the same bound locally and on Kaggle
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
