@@ -40,7 +40,7 @@ import sys
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from functools import partial
+from functools import lru_cache, partial
 from itertools import repeat
 from pathlib import Path
 
@@ -287,6 +287,7 @@ def _train_vectors(data_dir: Path) -> RowVectors:
 
 # ---- Masses ----
 
+@lru_cache(maxsize=65_536)
 def _formula_mass(formula: str) -> float:
     """Monoisotopic mass of a molecular formula's atoms, e.g. 180.0634 for "C6H12O6".
 
@@ -322,6 +323,7 @@ def _molecule_mass(adduct: str, mz: float) -> float:
 Modification = tuple[str, int]  # a SUBSTITUENTS name, and +1 if an analog gains that group or -1 if it loses it
 
 
+@lru_cache(maxsize=128)
 def _substituent_mass(smiles: str) -> float:
     """Mass a molecule gains with the substituent `smiles` in place of a hydrogen, e.g. 14.0157 for a methyl, "C".
 
