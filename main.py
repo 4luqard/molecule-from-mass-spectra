@@ -520,7 +520,8 @@ def _dots(a: sparse.csr_matrix, b: sparse.csr_matrix, a_rows: np.ndarray, b_rows
     product sums them, so each dot is bit for bit that product's entry.
     """
     return _csr_dots(
-        a.indptr.astype(np.int64), a.indices, a.data, b.indptr.astype(np.int64), b.indices, b.data, a_rows, b_rows
+        a.indptr.astype(np.int64, copy=False), a.indices, a.data,
+        b.indptr.astype(np.int64, copy=False), b.indices, b.data, a_rows, b_rows
     )
 
 
