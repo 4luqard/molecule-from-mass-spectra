@@ -964,6 +964,59 @@ def _fallback_guesses(
     return guesses
 
 
+def _ranking_code_key() -> str:
+    """Portable provenance shared by local training and the staged offline notebook."""
+    directory = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for name in ("main.py", "reranker.py", "spectral_features.py"):
+        digest.update((directory / name).read_bytes())
+    return digest.hexdigest()
+
+
+def _ranking_policy(data_dir: Path) -> tuple[dict, CandidateRanker | None]:
+    """Load the policy selected out of fold, or use the explicit heuristic baseline."""
+    directory = Path("data/cache/reranker") if KAGGLE_INPUT.is_dir() else data_dir.parent / "cache/reranker"
+    path = Path(os.environ.get("RERANKER_POLICY", directory / "policy.json"))
+    if not path.is_file():
+        if "RERANKER_POLICY" in os.environ:
+            raise FileNotFoundError(f"Requested ranking policy does not exist: {path}")
+        return {}, None
+    policy = json.loads(path.read_text())
+    if policy.get("schema_version") != 1 or policy.get("method") not in ("legacy", "heuristic", "model", "model_tiebreak"):
+        raise ValueError(f"Unsupported ranking policy: {path}; run scripts/train_ranker.py again")
+    if policy.get("code_key") != _ranking_code_key() or policy.get("rdkit_version") != rdkit.__version__:
+        raise ValueError("Ranking policy belongs to another implementation or RDKit release; fit it again")
+    if not KAGGLE_INPUT.is_dir() and policy.get("data_key") != _store_key(data_dir):
+        raise ValueError("Ranking policy belongs to another training data/vector store; fit it again")
+    model = None
+    if policy["method"] in ("model", "model_tiebreak"):
+        model_path = path.parent / policy.get("model_path", "model.json")
+        if hashlib.sha256(model_path.read_bytes()).hexdigest() != policy.get("model_sha256"):
+            raise ValueError("Ranking model does not match the selected policy; fit it again")
+        model = CandidateRanker.load(model_path)
+        retrieval = {name: policy[name] for name in ("parent_limit", "direct_limit", "modified")}
+        if (any(model.metadata.get(name) != policy[name] for name in ("code_key", "data_key"))
+                or model.metadata.get("retrieval") != retrieval):
+            raise ValueError("Ranking model provenance does not match the selected policy; fit it again")
+    console.log(f"Loaded {policy['method']} ranking policy from {path}")
+    return policy, model
+
+
+def _configured_guesses(
+    train: pd.DataFrame, library: pd.DataFrame, spectra: pd.DataFrame, queries: sparse.csr_matrix,
+    row_vectors: RowVectors, policy: dict, model: CandidateRanker | None, chemistry_cache: ChemistryCache,
+) -> dict[str, list[str]]:
+    """Use the frozen configuration evaluated offline, including its retrieval budget."""
+    if policy.get("method") == "legacy":
+        return _legacy_guesses(train, library, spectra, queries, row_vectors)
+    return _guesses(
+        train, library, spectra, queries, row_vectors, model=model,
+        parent_limit=int(policy.get("parent_limit", PARENT_LIMIT)), chemistry_cache=chemistry_cache,
+        modified=bool(policy.get("modified", False)), analog_penalty=float(policy.get("analog_penalty", 0.1)),
+        sibling_penalty=float(policy.get("sibling_penalty", 0.05)), model_tiebreak=policy.get("method") == "model_tiebreak",
+    )
+
+
 # ---- Submission ----
 
 def _submission(guesses: dict[str, list[str]]) -> pd.DataFrame:
@@ -976,9 +1029,11 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     test = pd.read_parquet(data_dir / "test.parquet", columns=TEST_COLUMNS)
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
-    with ChemistryCache(Path("data/cache/reranker/chemistry.sqlite")) as chemistry_cache:
-        guesses = _guesses(train, train, test, queries, partial(_streamed_vectors, data_dir),
-                           chemistry_cache=chemistry_cache)
+    policy, model = _ranking_policy(data_dir)
+    chemistry_directory = Path(os.environ.get("RERANKER_POLICY", "data/cache/reranker/policy.json")).parent
+    with ChemistryCache(chemistry_directory / "chemistry.sqlite") as chemistry_cache:
+        guesses = _configured_guesses(train, train, test, queries, partial(_streamed_vectors, data_dir),
+                                     policy, model, chemistry_cache)
     _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
 
@@ -1152,6 +1207,8 @@ def _validation_score(
     row_vectors: RowVectors,
     memos: dict[str, dict],
     *,
+    policy: dict | None = None,
+    model: CandidateRanker | None = None,
     chemistry_cache: ChemistryCache | None = None,
 ) -> float:
     """The competition's score of guessing the `scored` sources from the spectra of sources not `held_out`.
@@ -1170,7 +1227,11 @@ def _validation_score(
     rows = np.flatnonzero(np.isin(sources, scored))
     spectra = train.iloc[rows].assign(molecule_id=sources[rows])
     console.log(f"Guessing {len(scored):,} molecules ({len(rows):,} spectra) from {len(library):,} train spectra")
-    guesses = _guesses(train, library, spectra, row_vectors(rows), row_vectors, chemistry_cache=chemistry_cache)
+    if chemistry_cache is None:
+        guesses = _guesses(train, library, spectra, row_vectors(rows), row_vectors)
+    else:
+        guesses = _configured_guesses(train, library, spectra, row_vectors(rows), row_vectors,
+                                     policy or {}, model, chemistry_cache)
     answers = spectra.groupby("molecule_id", sort=False)["normalized_smiles"].first().to_dict()
     return _score(guesses, answers, memos, chemistry_cache)
 
@@ -1206,7 +1267,7 @@ def _cached_train_sources(data_dir: Path, train: pd.DataFrame) -> np.ndarray:
 
 
 def _validate(data_dir: Path, train: pd.DataFrame) -> None:
-    """Logs the competition's score of each CV fold, their mean, and last the holdout's.
+    """Validate an unfitted heuristic on CV, or a frozen offline policy on the holdout only.
 
     Train is split by _sources, the holdout first. Each fold is guessed from
     the other folds and the holdout from all of them, so no score sees the
@@ -1221,17 +1282,23 @@ def _validate(data_dir: Path, train: pd.DataFrame) -> None:
     sources = _cached_train_sources(data_dir, train)
     holdout, folds = _splits(sources, np.random.default_rng(SEED))
     console.log(f"Held out {len(holdout):,} of {sources.max() + 1:,} sources; {len(folds)} folds hold the rest")
-
-    with ChemistryCache(data_dir.parent / "cache/reranker/chemistry.sqlite") as chemistry_cache:
-        scores = []
-        for fold, fold_sources in enumerate(folds, 1):
-            held_out, scored = np.concatenate([holdout, fold_sources]), fold_sources[:VALIDATION_MOLECULES]
-            scores.append(_validation_score(train, sources, held_out, scored, row_vectors, memos,
-                                            chemistry_cache=chemistry_cache))
-            console.log(f"Fold {fold}/{len(folds)} MRR@25: {scores[-1]:.4f}")
-        console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
+    policy, model = _ranking_policy(data_dir)
+    policy_path = Path(os.environ.get("RERANKER_POLICY", data_dir.parent / "cache/reranker/policy.json"))
+    with ChemistryCache(policy_path.parent / "chemistry.sqlite") as chemistry_cache:
+        if policy:
+            # The saved model was fitted on development folds; scoring it on those folds would leak labels.
+            console.log(f"Frozen policy; development results are in the offline training report. "
+                        f"Selected CV MRR@25: {policy.get('selected_cv_mrr', 'see report')}")
+        else:
+            scores = []
+            for fold, fold_sources in enumerate(folds, 1):
+                held_out, scored = np.concatenate([holdout, fold_sources]), fold_sources[:VALIDATION_MOLECULES]
+                scores.append(_validation_score(train, sources, held_out, scored, row_vectors, memos,
+                                                chemistry_cache=chemistry_cache))
+                console.log(f"Fold {fold}/{len(folds)} MRR@25: {scores[-1]:.4f}")
+            console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
         score = _validation_score(train, sources, holdout, holdout, row_vectors, memos,
-                                  chemistry_cache=chemistry_cache)
+                                  policy=policy, model=model, chemistry_cache=chemistry_cache)
         console.log(f"Holdout MRR@25: {score:.4f}")
     cache.save()
 
