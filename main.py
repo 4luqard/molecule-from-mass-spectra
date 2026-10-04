@@ -24,10 +24,13 @@ merged with those of every library holding a copy of one, so no score sees
 the spectra it guesses.
 """
 import hashlib
+import importlib
 import inspect
 import multiprocessing
 import os
 import re
+import subprocess
+import sys
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -45,6 +48,15 @@ from rich.console import Console
 from rich.progress import track
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
+
+try:
+    import rdkit
+except ImportError:  # Kaggle's image lacks RDKit: install the metric's pinned wheel from the dataset the notebook attaches
+    subprocess.run([
+        sys.executable, "-m", "pip", "install", "--no-deps", "--no-index",
+        f"--find-links={next(Path('/kaggle/input').rglob('rdkit-*.whl')).parent}", "rdkit==2026.3.3",
+    ], check=True)
+    importlib.invalidate_caches()
 
 SEED = 13
 TOP_K = 25  # most guesses the competition accepts per molecule

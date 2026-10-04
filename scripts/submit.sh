@@ -18,6 +18,7 @@ set -euo pipefail
 
 readonly COMPETITION="enveda-CASMI26-molecule-id-mass-spectra"
 readonly KERNEL="turhantas/casmi26-mass-shortlist-baseline"
+readonly RDKIT_WHEELS="metric/rdkit-2026-3-3-wheel"  # the competition metric's RDKit, for Kaggle's image lacks it
 readonly POLL_SECONDS=15
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly REPO_ROOT
@@ -72,7 +73,8 @@ download() {
 
 #######################################
 # Stages main.py in KERNEL_DIR as the single cell of KERNEL's notebook, with
-# internet off and the competition data attached as Kaggle requires.
+# internet off and the competition data attached as Kaggle requires, and the
+# RDKIT_WHEELS dataset attached for main.py to install RDKit from.
 #######################################
 stage_kernel() {
   mkdir -p "${KERNEL_DIR}"
@@ -93,6 +95,7 @@ PYTHON
   "is_private": true,
   "enable_gpu": false,
   "enable_internet": false,
+  "dataset_sources": ["${RDKIT_WHEELS}"],
   "competition_sources": ["${COMPETITION}"]
 }
 JSON
