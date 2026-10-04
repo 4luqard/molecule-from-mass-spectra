@@ -85,6 +85,7 @@ BIN_WIDTH = 0.01  # m/z width of the fragment bins spectra are compared in
 N_BINS = round(5_000 / BIN_WIDTH)  # past every train fragment; heavier ones share the last bin
 BATCH_ROWS = 16_384  # train spectra per slice, bounding the memory of a slice
 RANK_ROWS = 1_000_000  # most shortlisted train rows ranked at once, bounding the memory ranking takes
+SIMILARITY_PAIRS = 250_000  # bound pair-index arrays even when a query has many replicate spectra
 READ_AHEAD = 1  # row groups decoded in a thread ahead of the one in use; a second one costs 0.7 GB, saving no time
 COPY_COSINE = 0.99  # spectra of a molecule this cosine-similar across libraries are copies of one record
 N_FOLDS = 3  # CV folds, run locally only
@@ -547,14 +548,18 @@ def _similarities(
     Returns:
         Each molecule's scores, in the order of its shortlist.
     """
-    own_spectra = [spectra[molecule_id] for molecule_id in shortlists]
-    lengths = [len(shortlist) for shortlist in shortlists.values()]
-    widths = np.repeat(np.array([len(own) for own in own_spectra], dtype=np.int64), lengths)  # spectra compared to each
-    shortlisted = np.searchsorted(rows, np.concatenate([np.empty(0, dtype=np.int64), *shortlists.values()]))
-    compared = np.concatenate([np.empty(0, dtype=np.int64), *map(np.tile, own_spectra, lengths)])
-    dots = _dots(vectors, queries, np.repeat(shortlisted, widths), compared)
-    best = np.maximum.reduceat(dots, np.cumsum(widths) - widths) if len(dots) else dots
-    return dict(zip(shortlists, np.split(best, np.cumsum(lengths)[:-1])))
+    scores = {}
+    for molecule_id, shortlist in shortlists.items():
+        own = spectra[molecule_id]
+        selected = np.searchsorted(rows, shortlist)
+        best = np.empty(len(selected), dtype=np.float32)
+        block_size = max(1, SIMILARITY_PAIRS // max(1, len(own)))
+        for start in range(0, len(selected), block_size):
+            block = selected[start:start + block_size]
+            dots = _dots(vectors, queries, np.repeat(block, len(own)), np.tile(own, len(block)))
+            best[start:start + len(block)] = dots.reshape(len(block), len(own)).max(axis=1)
+        scores[molecule_id] = best
+    return scores
 
 
 def _best(inchikey14: np.ndarray, rows: np.ndarray, scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
