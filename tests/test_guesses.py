@@ -3,16 +3,23 @@ import pytest
 import pandas as pd
 from functools import partial
 import pyarrow as pa
+from rdkit import Chem
+from rdkit.Chem import rdMolDescriptors
 import os
 import sys
 
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import CATEGORICAL_COLUMNS, _guesses, _row_vectors, _vectors
+from main import CATEGORICAL_COLUMNS, _analogs, _guesses, _row_vectors, _vectors
 
 APIGENIN = ("O=c1cc(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", "KZNIFHPLKGYRTM", "C15H10O5")
 GENISTEIN = ("O=c1c(-c2ccc(O)cc2)coc2cc(O)cc(O)c12", "TZBJGXHYKVUXJN", "C15H10O5")
+ACACETIN = ("COc1ccc(-c2cc(=O)c3c(O)cc(O)cc3o2)cc1", "DANYIYRPLHHOCZ", "C16H12O5")  # apigenin 4'-methyl ether
+BIOCHANIN_A = ("COc1ccc(-c2coc3cc(O)cc(O)c3c2=O)cc1", "WUADCCWRTIWANL", "C16H12O5")  # genistein 4'-methyl ether
+LUTEOLIN = ("O=c1cc(-c2ccc(O)c(O)c2)oc2cc(O)cc(O)c12", "IQPNAANSBPBGFQ", "C15H10O6")  # 3'-hydroxyapigenin
+PYRIDINE = ("c1ccncc1", "JUJWROOIHBZHMG", "C5H5N")
+PYRIDONE = ("O=c1cccc[nH]1", "UBQKCCHYAOITMY", "C5H5NO")  # 2-pyridone, a tautomer of 2-hydroxypyridine
 FLAVONOIDS = [  # 30 C15H10O5 train molecules seen as [M+H]+ at m/z 271.06
     ("O=c1cc(-c2ccccc2)oc2cc(O)c(O)c(O)c12", "FXNFHKRTJBSTCS", "C15H10O5"),
     ("O=c1cc(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", "KZNIFHPLKGYRTM", "C15H10O5"),
@@ -59,6 +66,11 @@ GENISTEIN_SPECTRUM = {153.0182: 0.35, 215.0703: 1.0, 271.0601: 0.6}
 FLAVONOID_SPECTRUM = {119.0491: 0.45, 153.0182: 1.0}
 SUGAR_SPECTRUM = {85.0284: 0.6, 127.0390: 1.0, 145.0495: 0.4}
 DEPSIPEPTIDE_SPECTRUM = {72.0808: 0.3, 134.0964: 1.0, 800.4130: 0.15}
+ACACETIN_SPECTRUM = {133.0648: 0.4, 153.0182: 1.0, 285.0757: 0.3}  # apigenin's A ring, and its B ring with a methyl
+BIOCHANIN_A_SPECTRUM = {152.0110: 0.3, 253.0495: 0.5, 270.0522: 1.0}
+LUTEOLIN_SPECTRUM = {135.0440: 0.4, 153.0182: 1.0, 287.0550: 0.3}  # apigenin's A ring, and its B ring with an oxygen
+PYRIDINE_SPECTRUM = {52.0182: 0.6, 53.0386: 0.4, 80.0495: 1.0}
+PYRIDONE_SPECTRUM = {68.0495: 1.0, 78.0338: 0.5, 96.0444: 0.7}
 
 
 def _peaks(spectra):
@@ -67,6 +79,16 @@ def _peaks(spectra):
         "ms2_mzs": [list(spectrum) for spectrum in spectra],
         "ms2_normalized_intensities": [list(spectrum.values()) for spectrum in spectra],
     })
+
+
+def _formula(smiles):
+    """Molecular formula of a SMILES"""
+    return rdMolDescriptors.CalcMolFormula(Chem.MolFromSmiles(smiles))
+
+
+def _analog_smiles(smiles, modification):
+    """SMILES of the molecule's analogs exactly as main makes them"""
+    return [analog for analog, _ in _analogs(smiles, modification)]
 
 
 def _guessed(train, library, spectra):
@@ -103,6 +125,45 @@ def test_random_guesses_come_from_the_library():
     guesses = _guessed(train, range(30), [("[M+H]+", 800.4130, DEPSIPEPTIDE_SPECTRUM)])
     assert len(guesses) == 25
     assert set(guesses) <= {smiles for smiles, _, _ in FLAVONOIDS}
+
+
+def test_the_mass_difference_picks_the_substituent():
+    """Luteolin, an oxygen heavier than apigenin, its only library match, is guessed among apigenin's hydroxy analogs"""
+    train = [(APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
+    guesses = _guessed(train, [0], [("[M+H]+", 287.0550, LUTEOLIN_SPECTRUM)])
+    assert Chem.CanonSmiles(LUTEOLIN[0]) in guesses
+    assert {_formula(guess) for guess in guesses} == {"C15H10O6"}
+
+
+def test_analogs_can_lose_a_substituent():
+    """Apigenin, one methyl lighter than acacetin, its only library match, is guessed as acacetin without its methyl"""
+    train = [(ACACETIN, "[M+H]+", 285.0757, ACACETIN_SPECTRUM)]
+    assert _guessed(train, [0], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)]) == [Chem.CanonSmiles(APIGENIN[0])]
+
+
+def test_analogs_rank_by_their_parents_spectrum():
+    """Acacetin's spectrum is most like apigenin's, so apigenin's methyl analogs come before biochanin A,
+    an isomer of acacetin with an unlike spectrum"""
+    train = [(APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM), (BIOCHANIN_A, "[M+H]+", 285.0757, BIOCHANIN_A_SPECTRUM)]
+    guesses = _guessed(train, [0, 1], [("[M+H]+", 285.0757, ACACETIN_SPECTRUM)])
+    assert guesses == _analog_smiles(APIGENIN[0], ("methyl", 1)) + [BIOCHANIN_A[0]]
+    assert Chem.CanonSmiles(ACACETIN[0]) in guesses
+
+
+def test_guesses_at_most_25_analogs():
+    """Thirty flavonoids an oxygen lighter than luteolin give 25 guesses, though they have many more hydroxy analogs"""
+    train = [(flavonoid, "[M+H]+", 271.0601, FLAVONOID_SPECTRUM) for flavonoid in FLAVONOIDS]
+    guesses = _guessed(train, range(30), [("[M+H]+", 287.0550, LUTEOLIN_SPECTRUM)])
+    assert len(guesses) == 25
+    assert {_formula(guess) for guess in guesses} == {"C15H10O6"}
+
+
+def test_a_library_match_is_not_guessed_again_as_an_analog():
+    """2-Pyridone in the library comes first for its own spectrum, and 2-hydroxypyridine, its tautomer among
+    pyridine's hydroxy analogs, is not guessed again, leaving 4- and 3-hydroxypyridine"""
+    train = [(PYRIDINE, "[M+H]+", 80.0495, PYRIDINE_SPECTRUM), (PYRIDONE, "[M+H]+", 96.0444, PYRIDONE_SPECTRUM)]
+    guesses = _guessed(train, [0, 1], [("[M+H]+", 96.0444, PYRIDONE_SPECTRUM)])
+    assert guesses == [PYRIDONE[0], Chem.CanonSmiles("Oc1ccncc1"), Chem.CanonSmiles("Oc1cccnc1")]
 
 
 if __name__ == "__main__":

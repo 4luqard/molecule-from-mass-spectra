@@ -83,8 +83,8 @@ def _shifted(mz, tolerances):
 
 
 def _shortlisted(train, spectra):
-    """SMILES of the train spectra shortlisted for the spectra exactly as main shortlists them"""
-    return train["normalized_smiles"].iloc[_shortlist(_matchers(train), spectra)].tolist()
+    """SMILES of the train spectra shortlisted, as they are, for the spectra exactly as main shortlists them"""
+    return train["normalized_smiles"].iloc[_shortlist(_matchers(train)[None], spectra)].tolist()
 
 
 def test_same_adduct_within_tolerance():

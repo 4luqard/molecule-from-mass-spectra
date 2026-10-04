@@ -2,13 +2,17 @@
 """Mass-shortlist baseline for the Enveda CASMI 2026 competition, ranked by spectral cosine similarity (no ML).
 
 Every test molecule is guessed as the TOP_K distinct shortlisted train
-molecules whose spectra are the most cosine-similar to its own. Train
-spectra are shortlisted by each condition separately and the lists merged:
+molecules, or analogs of them, whose spectra are the most cosine-similar to
+its own. Train spectra are shortlisted by each condition separately and the
+lists merged:
 - measured under one of the molecule's adducts at a precursor m/z within
   MZ_TOLERANCE_PCT percent of its own;
 - of a molecule, under any adduct, whose formula's mass is within
   MZ_TOLERANCE_PCT percent of the molecule's total mass, which its adducts
-  and precursor m/z give.
+  and precursor m/z give;
+- of a molecule that would have that mass with one of the SUBSTITUENTS
+  gained or lost in place of a hydrogen; it is guessed as each such analog,
+  ranked by its own spectra.
 A molecule with an empty shortlist gets TOP_K random train molecules instead.
 
 Train spectra are streamed a row group at a time and only shortlisted ones
@@ -390,29 +394,47 @@ def _precursor_mz_matcher(train: pd.DataFrame) -> Matcher:
     return lambda adduct, mz: _within_tolerance(*by_adduct.get(adduct, unmatched), mz)
 
 
-def _molecule_mass_matcher(train: pd.DataFrame) -> Matcher:
-    """Matches a test spectrum to train spectra of any adduct by the total mass of their molecules.
+def _molecule_masses(train: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """The formula mass of each train spectrum's molecule, _sorted."""
+    formulas = train["molecular_formula"]
+    masses = formulas.cat.categories.map(_formula_mass).to_numpy()[formulas.cat.codes.to_numpy()]
+    return _sorted(pd.Series(masses, index=train.index))
+
+
+def _molecule_mass_matcher(masses: tuple[np.ndarray, np.ndarray], shift: float = 0.0) -> Matcher:
+    """Matches a test spectrum to train spectra of any adduct by the total mass of their molecules, plus `shift`.
 
     A train molecule's mass is its formula's and the test molecule's is the
     one the spectrum's adduct and precursor m/z give; they match within
     MZ_TOLERANCE_PCT percent.
+
+    Args:
+        masses: _molecule_masses(train).
+        shift: Mass added to each train molecule's before it is matched.
     """
-    formulas = train["molecular_formula"]
-    masses = formulas.cat.categories.map(_formula_mass).to_numpy()[formulas.cat.codes.to_numpy()]
-    by_mass = _sorted(pd.Series(masses, index=train.index))
-    return lambda adduct, mz: _within_tolerance(*by_mass, _molecule_mass(adduct, mz))
+    return lambda adduct, mz: _within_tolerance(*masses, _molecule_mass(adduct, mz) - shift)
 
 
-def _matchers(train: pd.DataFrame) -> list[Matcher]:
-    """Every shortlist condition, indexed on train."""
-    return [_precursor_mz_matcher(train), _molecule_mass_matcher(train)]
+def _matchers(train: pd.DataFrame) -> dict[Modification | None, list[Matcher]]:
+    """Every shortlist condition, indexed on train, by the modification that makes a match the test molecule.
+
+    A train molecule matches as it is (None) by its precursor m/z or its total
+    mass, and as the parent of analogs by its total mass shifted by the mass
+    of the substituent they gain or lose.
+    """
+    masses = _molecule_masses(train)
+    matchers = {None: [_precursor_mz_matcher(train), _molecule_mass_matcher(masses)]}
+    for name, smiles in SUBSTITUENTS.items():
+        for sign in (1, -1):
+            matchers[name, sign] = [_molecule_mass_matcher(masses, sign * _substituent_mass(smiles))]
+    return matchers
 
 
 def _shortlist(matchers: list[Matcher], spectra: pd.DataFrame) -> np.ndarray:
     """Shortlists a molecule's train spectra by each condition separately, then merges the lists.
 
     Args:
-        matchers: _matchers(train).
+        matchers: The conditions of one modification in _matchers(train).
         spectra: The molecule's test spectra, with "adduct" and "precursor_mz".
 
     Returns:
@@ -580,6 +602,48 @@ def _rank(
 
 # ---- Guesses ----
 
+def _holds(rows: np.ndarray, row: int) -> bool:
+    """Whether the ascending `rows` hold `row`."""
+    position = np.searchsorted(rows, row)
+    return position < len(rows) and rows[position] == row
+
+
+def _candidates(smiles: str, inchikey14: str, modification: Modification | None) -> Iterator[tuple[str, str]]:
+    """A shortlisted molecule as it is, for no modification, or else its analogs, as SMILES and InChIKey14."""
+    if modification is None:
+        yield smiles, inchikey14
+    else:
+        yield from _analogs(smiles, modification)
+
+
+def _expanded(train: pd.DataFrame, rows: np.ndarray, shortlists: dict[Modification | None, np.ndarray]) -> list[str]:
+    """A molecule's guesses from its ranked train rows, each as it is or as analogs, as the shortlists holding it say.
+
+    Args:
+        train: Every train spectrum, with TRAIN_COLUMNS.
+        rows: The molecule's ranked train rows, best first.
+        shortlists: The molecule's shortlisted train rows, ascending, by modification.
+
+    Returns:
+        At most TOP_K SMILES, one per InChIKey14, best first; the analogs of a
+        row come in the order _analogs makes them. Analogs are only made
+        until TOP_K are guessed.
+    """
+    smiles, inchikey14 = train["normalized_smiles"], train["inchikey14"]
+    candidates = (
+        candidate
+        for row in rows
+        for modification, shortlist in shortlists.items() if _holds(shortlist, row)
+        for candidate in _candidates(smiles.iat[row], inchikey14.iat[row], modification)
+    )
+    guesses = {}  # the first SMILES of each InChIKey14
+    for guess, key in candidates:
+        guesses.setdefault(key, guess)
+        if len(guesses) == TOP_K:
+            break
+    return list(guesses.values())
+
+
 def _guesses(
     train: pd.DataFrame,
     library: pd.DataFrame,
@@ -587,9 +651,12 @@ def _guesses(
     queries: sparse.csr_matrix,
     row_vectors: RowVectors,
 ) -> dict[str, list[str]]:
-    """Guesses each molecule's shortlisted library molecules, ranked by spectral cosine similarity.
+    """Guesses each molecule's shortlisted library molecules, or their analogs, ranked by spectral cosine similarity.
 
-    A molecule with an empty shortlist gets TOP_K random library molecules instead.
+    A library molecule is shortlisted as it is, or as the parent of analogs,
+    gaining or losing one of the SUBSTITUENTS, that would match; its analogs
+    take its rank. A molecule with no guess from its shortlist gets TOP_K
+    random library molecules instead.
 
     Args:
         train: Every train spectrum, with TRAIN_COLUMNS.
@@ -604,19 +671,27 @@ def _guesses(
     matchers = _matchers(library)
     by_molecule = spectra.groupby("molecule_id", sort=False)
     shortlists = {
-        molecule_id: _shortlist(matchers, molecule_spectra)
+        molecule_id: {
+            modification: _shortlist(conditions, molecule_spectra) for modification, conditions in matchers.items()
+        }
         for molecule_id, molecule_spectra in track(by_molecule, description="Shortlisting", console=console)
     }
-    ranked = _rank(row_vectors, train["inchikey14"].cat.codes.to_numpy(), queries, by_molecule.indices, shortlists)
+    merged = {molecule_id: np.unique(np.concatenate(list(lists.values()))) for molecule_id, lists in shortlists.items()}
+    ranked = _rank(row_vectors, train["inchikey14"].cat.codes.to_numpy(), queries, by_molecule.indices, merged)
+    expanded = {
+        molecule_id: _expanded(train, rows, shortlists[molecule_id])
+        for molecule_id, rows in track(ranked.items(), description="Expanding", console=console)
+    }
 
     molecules = library.drop_duplicates("inchikey14")["normalized_smiles"]
     rng = np.random.default_rng(SEED)
-    guesses = {
-        molecule_id: train["normalized_smiles"].iloc[rows].tolist() or _random_molecules(molecules, rng)
-        for molecule_id, rows in ranked.items()
-    }
-    fallbacks = sum(not len(rows) for rows in ranked.values())
-    console.log(f"Ranked {len(guesses):,} molecules, {fallbacks:,} of them by random fallback")
+    guesses = {molecule_id: guesses or _random_molecules(molecules, rng) for molecule_id, guesses in expanded.items()}
+    fallbacks = sum(not guesses for guesses in expanded.values())
+    library_smiles = set(library["normalized_smiles"].unique())
+    analogs = sum(guess not in library_smiles for guesses in expanded.values() for guess in guesses)
+    console.log(
+        f"Ranked {len(guesses):,} molecules, {fallbacks:,} of them by random fallback; {analogs:,} guesses are analogs"
+    )
     return guesses
 
 
