@@ -6,6 +6,7 @@ import sys
 from functools import partial
 
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 from rdkit import Chem
 from rdkit.Chem import rdMolDescriptors
@@ -13,7 +14,9 @@ from rdkit.Chem import rdMolDescriptors
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import CATEGORICAL_COLUMNS, _analog_records, _candidate_pools, _guesses, _row_vectors, _vectors
+from main import (
+    CATEGORICAL_COLUMNS, _analog_records, _candidate_pools, _guesses, _row_vectors, _streamed_vectors, _vectors,
+)
 from reranker import ChemistryCache, canonical_key, rank_candidates
 from test_guesses import (
     ACACETIN, ACACETIN_SPECTRUM, APIGENIN, APIGENIN_SPECTRUM, FLAVONOIDS, FLAVONOID_SPECTRUM,
@@ -164,6 +167,19 @@ def test_shifted_matching_excludes_multimers_and_multiple_charges(chemistry_cach
     candidate = next(candidate for candidate in pool if candidate.key == canonical_key(ACACETIN[0]))
     assert candidate.evidence
     assert all(entry.adduct_match and not entry.modified_available for entry in candidate.evidence)
+
+
+def test_train_streamed_from_parquet_ranks_as_in_memory(tmp_path, chemistry_cache):
+    """Train streamed from train.parquet's row groups, as the Kaggle run reads it, guesses as train held in memory"""
+    train = [(molecule, "[M+H]+", 271.0601, FLAVONOID_SPECTRUM) for molecule in FLAVONOIDS[:5]]
+    train += [(APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
+    frame, library, spectra, queries, row_vectors = _inputs(
+        train, {"apigenin": [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)]},
+    )
+    pq.write_table(_peaks([spectrum for *_, spectrum in train]), tmp_path / "train.parquet", row_group_size=2)
+    streamed = partial(_streamed_vectors, tmp_path)
+    expected = _guesses(frame, library, spectra, queries, row_vectors, chemistry_cache=chemistry_cache)
+    assert _guesses(frame, library, spectra, queries, streamed, chemistry_cache=chemistry_cache) == expected
 
 
 if __name__ == "__main__":

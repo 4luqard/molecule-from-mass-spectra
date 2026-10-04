@@ -905,8 +905,7 @@ def _candidate_pools(
     merged = {molecule_id: np.unique(np.concatenate(list(lists.values())))
               for molecule_id, lists in shortlists.items()}
     pools = {}
-    for chunk in track(list(_chunks(merged, chunk_rows)), description="Ranking candidates", console=console,
-                       auto_refresh=console.is_terminal):
+    for chunk in _chunks(merged, chunk_rows):  # no progress bar: streamed row_vectors show their own
         rows = np.unique(np.concatenate([np.empty(0, dtype=np.int64), *chunk.values()]))
         if not len(rows):
             pools.update({molecule_id: [] for molecule_id in chunk})
