@@ -31,6 +31,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import inspect
+import mmap
 import multiprocessing
 import os
 import re
@@ -252,6 +253,15 @@ def _stored_vectors(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, r
     out_indices = np.empty(out_indptr[-1], dtype=np.int32)
     out_data = np.empty(out_indptr[-1], dtype=np.float32)
     _gather_rows(indptr, indices, data, rows, out_indptr, out_indices, out_data)
+    # The selected rows now own their arrays. Keep the file cache reusable without retaining
+    # every previously visited mapped page in this process alongside later ranking batches.
+    for array in (indices, data):
+        mapping = getattr(getattr(array, "base", None), "_mmap", None)
+        if mapping is not None and hasattr(mapping, "madvise"):
+            try:
+                mapping.madvise(mmap.MADV_DONTNEED)
+            except OSError:
+                pass  # an optional residency hint; array contents and disk caches are unchanged
     return sparse.csr_matrix((out_data, out_indices, out_indptr), shape=(len(rows), N_BINS))
 
 
