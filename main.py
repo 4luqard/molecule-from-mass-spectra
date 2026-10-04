@@ -29,6 +29,7 @@ the spectra it guesses.
 """
 import hashlib
 import importlib
+import importlib.metadata
 import inspect
 import multiprocessing
 import os
@@ -58,13 +59,21 @@ from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 
 try:
-    import rdkit
-except ImportError:  # Kaggle's image lacks RDKit: install the metric's pinned wheel from the notebook's dataset
+    _rdkit_version = importlib.metadata.version("rdkit")
+except importlib.metadata.PackageNotFoundError:
+    _rdkit_version = None
+if _rdkit_version not in ("2026.3.3", "2026.03.3"):
+    if not Path("/kaggle/input").is_dir():
+        raise ImportError("Install requirements.txt: ranking requires the metric's rdkit==2026.3.3")
+    # Install before importing RDKit; an incompatible preinstalled wheel also needs replacing.
     subprocess.run([
-        sys.executable, "-m", "pip", "install", "--no-deps", "--no-index",
+        sys.executable, "-m", "pip", "install", "--no-deps", "--no-index", "--force-reinstall",
         f"--find-links={next(Path('/kaggle/input').rglob('rdkit-*.whl')).parent}", "rdkit==2026.3.3",
     ], check=True)
     importlib.invalidate_caches()
+import rdkit
+if rdkit.__version__ != "2026.03.3":
+    raise RuntimeError("RDKit is already imported with another version; restart with rdkit==2026.3.3")
 from rdkit import Chem, RDLogger
 from rdkit.Chem import rdMolDescriptors
 
