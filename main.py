@@ -146,7 +146,7 @@ def _row_groups(data_dir: Path, description: str) -> Iterator[pa.Table]:
     n_groups = pq.ParquetFile(path).num_row_groups
     with ThreadPoolExecutor(READ_AHEAD) as pool:
         ahead = deque(pool.submit(_read_peaks, path, group) for group in range(min(READ_AHEAD, n_groups)))
-        for group in track(range(n_groups), description=description, console=console):
+        for group in track(range(n_groups), description=description, console=console, auto_refresh=console.is_terminal):
             peaks = ahead.popleft().result()
             if group + READ_AHEAD < n_groups:
                 ahead.append(pool.submit(_read_peaks, path, group + READ_AHEAD))
@@ -678,13 +678,15 @@ def _guesses(
         molecule_id: {
             modification: _shortlist(conditions, molecule_spectra) for modification, conditions in matchers.items()
         }
-        for molecule_id, molecule_spectra in track(by_molecule, description="Shortlisting", console=console)
+        for molecule_id, molecule_spectra in track(by_molecule, description="Shortlisting", console=console,
+                                                  auto_refresh=console.is_terminal)
     }
     merged = {molecule_id: np.unique(np.concatenate(list(lists.values()))) for molecule_id, lists in shortlists.items()}
     ranked = _rank(row_vectors, train["inchikey14"].cat.codes.to_numpy(), queries, by_molecule.indices, merged)
     expanded = {
         molecule_id: _expanded(train, rows, shortlists[molecule_id])
-        for molecule_id, rows in track(ranked.items(), description="Expanding", console=console)
+        for molecule_id, rows in track(ranked.items(), description="Expanding", console=console,
+                                       auto_refresh=console.is_terminal)
     }
 
     molecules = library.drop_duplicates("inchikey14")["normalized_smiles"]
