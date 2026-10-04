@@ -1,0 +1,8 @@
+numpy
+pandas
+scipy
+pyarrow
+numba
+rich
+rdkit==2026.3.3
+dill
