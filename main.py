@@ -789,9 +789,21 @@ def _sources(molecules: pd.Series, libraries: pd.Series, row_vectors: RowVectors
     codes = molecules.cat.codes.to_numpy()
     libraries_per_molecule = np.bincount(codes[np.unique(groups, return_index=True)[1]])
     rows = np.flatnonzero(libraries_per_molecule[codes] > 1)  # only these can have copies in another library
-    first, second = _copies(row_vectors(rows), codes[rows])
+    # Keep all spectra of a molecule together, but never gather the complete cross-library store at once.
+    ordered = rows[np.argsort(codes[rows], kind="stable")]
+    molecules_rows = np.split(ordered, np.flatnonzero(np.diff(codes[ordered])) + 1)
+    edges = []
+    for chunk in _chunks(dict(enumerate(molecules_rows)), 100_000):
+        selected = np.sort(np.concatenate(list(chunk.values())))
+        if not len(selected):
+            continue
+        first, second = _copies(row_vectors(selected), codes[selected])
+        source_pairs = np.column_stack([groups[selected[first]], groups[selected[second]]])
+        source_pairs = source_pairs[source_pairs[:, 0] != source_pairs[:, 1]]
+        edges.append(np.unique(source_pairs, axis=0))
+    pairs = np.concatenate(edges) if edges else np.empty((0, 2), dtype=np.int64)
     links = sparse.coo_matrix(
-        (np.ones(len(first), dtype=bool), (groups[rows[first]], groups[rows[second]])), shape=(groups.max() + 1,) * 2
+        (np.ones(len(pairs), dtype=bool), (pairs[:, 0], pairs[:, 1])), shape=(groups.max() + 1,) * 2
     )
     return connected_components(links, directed=False)[1][groups]
 
