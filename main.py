@@ -57,6 +57,8 @@ except ImportError:  # Kaggle's image lacks RDKit: install the metric's pinned w
         f"--find-links={next(Path('/kaggle/input').rglob('rdkit-*.whl')).parent}", "rdkit==2026.3.3",
     ], check=True)
     importlib.invalidate_caches()
+from rdkit import Chem, RDLogger
+from rdkit.Chem import rdMolDescriptors
 
 SEED = 13
 TOP_K = 25  # most guesses the competition accepts per molecule
@@ -87,12 +89,19 @@ MONOISOTOPIC_MASSES = {  # Da, of every element in train's formulas and adducts
     "S": 31.9720711744, "Cl": 34.968852682, "K": 38.9637064864, "Ca": 39.962590863, "As": 74.92159457,
     "Br": 78.9183376, "Se": 79.9165218, "Sn": 119.90220163, "I": 126.9044719,
 }
+SUBSTITUENTS = {  # groups an analog gains or loses in place of a hydrogen, as SMILES bonded through their first atom
+    "methyl": "C", "hydroxy": "O", "amino": "N", "methoxy": "OC", "acetyl": "C(C)=O", "carboxy": "C(=O)O",
+    "formyl": "C=O", "ethyl": "CC", "prenyl": "CC=C(C)C", "chloro": "Cl", "bromo": "Br", "fluoro": "F",
+    "sulfo": "S(=O)(=O)O", "phospho": "P(=O)(O)O", "hexosyl": "C1OC(CO)C(O)C(O)C1O", "sulfanyl": "S",
+    "nitro": "[N+](=O)[O-]", "cyano": "C#N",
+}
 SIGNS = {"+": 1, "-": -1}
 ELEMENT = re.compile(r"([A-Z][a-z]?)(\d*)")  # an element and its count in a formula, like "Cl", "2" in "C6H4Cl2"
 ADDUCT = re.compile(r"\[(\d*)M((?:[+-]\d*[A-Z][A-Za-z\d]*)*)\](\d*)([+-])")  # like "[2M+Na-2H]-"
 ADDUCT_PART = re.compile(r"([+-])(\d*)([A-Z][A-Za-z\d]*)")  # a part gained or lost, like "-", "2", "H2O" in "-2H2O"
 
 console = Console(log_time_format="[%Y-%m-%d %H:%M:%S]", log_path=False)
+RDLogger.DisableLog("rdApp.*")  # analogs that fail to sanitize are skipped, without RDKit printing why
 
 
 # ---- Data ----
@@ -279,6 +288,80 @@ def _molecule_mass(adduct: str, mz: float) -> float:
         for part_sign, count, formula in ADDUCT_PART.findall(parts)
     )
     return (abs(charge) * mz + charge * ELECTRON_MASS - gained) / int(molecules or 1)
+
+
+# ---- Analogs ----
+
+Modification = tuple[str, int]  # a SUBSTITUENTS name, and +1 if an analog gains that group or -1 if it loses it
+
+
+def _substituent_mass(smiles: str) -> float:
+    """Mass a molecule gains with the substituent `smiles` in place of a hydrogen, e.g. 14.0157 for a methyl, "C".
+
+    The substituent is weighed capped with a hydrogen, as a bracket atom like
+    nitro's "[N+]" holds no implicit one.
+    """
+    capped = rdMolDescriptors.CalcMolFormula(Chem.MolFromSmiles("[H]" + smiles))
+    return _formula_mass(capped) - 2 * MONOISOTOPIC_MASSES["H"]
+
+
+def _gained(parent: Chem.Mol, group: Chem.Mol) -> Iterator[Chem.RWMol]:
+    """`parent` with `group`, bonded through its first atom, in place of a hydrogen at each atom holding one.
+
+    The analogs are left unsanitized.
+    """
+    for atom in parent.GetAtoms():
+        if not atom.GetTotalNumHs():
+            continue
+        analog = Chem.RWMol(Chem.CombineMols(parent, group))
+        analog.AddBond(atom.GetIdx(), parent.GetNumAtoms(), Chem.BondType.SINGLE)
+        site = analog.GetAtomWithIdx(atom.GetIdx())
+        site.SetNumExplicitHs(max(site.GetNumExplicitHs() - 1, 0))  # the hydrogen of an [nH] or an [NH3+] goes
+        yield analog
+
+
+def _lost(parent: Chem.Mol, group: Chem.Mol) -> Iterator[Chem.RWMol]:
+    """`parent` with a hydrogen in place of `group`, at each place `group` hangs off it by its first atom.
+
+    The group hangs when only its first atom is bonded to the rest of the
+    parent, by one single bond. The analogs are left unsanitized.
+    """
+    for match in parent.GetSubstructMatches(group, uniquify=False):
+        degrees = (parent.GetAtomWithIdx(atom).GetDegree() for atom in match)
+        if any(degree != group.GetAtomWithIdx(i).GetDegree() + (i == 0) for i, degree in enumerate(degrees)):
+            continue
+        neighbors = parent.GetAtomWithIdx(match[0]).GetNeighbors()
+        (site,) = (atom.GetIdx() for atom in neighbors if atom.GetIdx() not in match)
+        if parent.GetBondBetweenAtoms(match[0], site).GetBondType() != Chem.BondType.SINGLE:
+            continue
+        analog = Chem.RWMol(parent)
+        analog.GetAtomWithIdx(site).SetNumExplicitHs(analog.GetAtomWithIdx(site).GetNumExplicitHs() + 1)
+        for atom in sorted(match, reverse=True):
+            analog.RemoveAtom(atom)
+        yield analog
+
+
+def _analogs(smiles: str, modification: Modification) -> Iterator[tuple[str, str]]:
+    """Every analog of a molecule that gains, or loses, a SUBSTITUENTS group in place of a hydrogen, wherever it can.
+
+    Yields:
+        Each distinct analog's canonical SMILES and InChIKey14, in the order of
+        the atoms it is modified at; none for SMILES RDKit cannot parse.
+    """
+    name, sign = modification
+    parent, group = Chem.MolFromSmiles(smiles), Chem.MolFromSmiles(SUBSTITUENTS[name])
+    if parent is None:
+        return
+    seen = set()
+    for analog in (_gained if sign > 0 else _lost)(parent, group):
+        try:
+            Chem.SanitizeMol(analog)
+        except Chem.rdchem.MolSanitizeException:  # like a group bonded to an aromatic atom it cannot kekulize with
+            continue
+        analog_smiles = Chem.MolToSmiles(analog)
+        if analog_smiles not in seen:
+            seen.add(analog_smiles)
+            yield analog_smiles, Chem.MolToInchiKey(analog)[:14]
 
 
 # ---- Shortlist ----
