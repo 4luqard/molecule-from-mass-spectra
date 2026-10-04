@@ -31,6 +31,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import inspect
+import json
 import mmap
 import multiprocessing
 import os
@@ -78,6 +79,9 @@ if rdkit.__version__ != "2026.03.3":
 from rdkit import Chem, RDLogger
 from rdkit.Chem import rdMolDescriptors
 
+from reranker import Candidate, CandidateRanker, ChemistryCache, Evidence, canonical_key, rank_candidates
+from spectral_features import modified_cosines
+
 SEED = 13
 TOP_K = 25  # most guesses the competition accepts per molecule
 MZ_TOLERANCE_PCT = 0.001  # percent of the m/z or mass matched, i.e. 10 ppm
@@ -91,6 +95,7 @@ COPY_COSINE = 0.99  # spectra of a molecule this cosine-similar across libraries
 N_FOLDS = 3  # CV folds, run locally only
 VALIDATION_MOLECULES = 400  # molecules held out, and scored in each CV fold; scoring a whole fold takes hours
 N_JOBS = min(4, os.cpu_count() or 1)  # leave the same bound locally and on Kaggle
+PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candidate ranking
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
@@ -563,20 +568,23 @@ def _similarities(
     return scores
 
 
-def _best(inchikey14: np.ndarray, rows: np.ndarray, scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Keeps the TOP_K highest-scoring of `rows`, one per InChIKey14.
+def _best(
+    inchikey14: np.ndarray, rows: np.ndarray, scores: np.ndarray, limit: int = TOP_K
+) -> tuple[np.ndarray, np.ndarray]:
+    """Keeps the `limit` highest-scoring rows, one per InChIKey14.
 
     Args:
         inchikey14: InChIKey14 code of every train row.
         rows: Distinct train rows.
         scores: The score of each of `rows`.
+        limit: Retrieval budget; defaults to the submission limit for the legacy ranker.
 
     Returns:
         The kept rows and their scores, best first and ties in train order.
     """
     order = np.lexsort((rows, -scores))
     _, first = np.unique(inchikey14[rows[order]], return_index=True)
-    keep = order[np.sort(first)[:TOP_K]]
+    keep = order[np.sort(first)[:limit]]
     return rows[keep], scores[keep]
 
 
@@ -676,7 +684,7 @@ def _expanded(train: pd.DataFrame, rows: np.ndarray, shortlists: dict[Modificati
     return list(guesses.values())
 
 
-def _guesses(
+def _legacy_guesses(
     train: pd.DataFrame,
     library: pd.DataFrame,
     spectra: pd.DataFrame,
@@ -726,6 +734,233 @@ def _guesses(
     console.log(
         f"Ranked {len(guesses):,} molecules, {fallbacks:,} of them by random fallback; {analogs:,} guesses are analogs"
     )
+    return guesses
+
+
+def _canonical_identity(smiles: str, cache: ChemistryCache | None = None) -> str | None:
+    """The scorer's tautomer-canonical identity, optionally persisted between runs."""
+    stored = cache.get("identity", smiles) if cache is not None else None
+    if stored is not None:
+        return stored or None
+    key = canonical_key(smiles)
+    if cache is not None:
+        cache.put("identity", smiles, key or "")
+    return key
+
+
+@lru_cache(maxsize=1)
+def _analog_code_key() -> str:
+    """Invalidate cached products and site descriptors when their generation changes."""
+    return hashlib.sha256((inspect.getsource(_gained) + inspect.getsource(_lost)
+                           + inspect.getsource(_analog_records)).encode()).hexdigest()
+
+
+def _analog_records(smiles: str, modification: Modification, cache: ChemistryCache | None = None) -> list:
+    """Distinct scoring identities and their edit environments, cached by parent and transformation.
+
+    Each record is (SMILES, key, site element, aromaticity, degree, hetero-neighbor count).
+    Equivalent products use a deterministic representative, independent of atom enumeration.
+    """
+    token = json.dumps([smiles, *modification, SUBSTITUENTS[modification[0]], _analog_code_key()])
+    stored = cache.get("analogs-v1", token) if cache is not None else None
+    if stored is not None:
+        return stored
+    name, sign = modification
+    parent, group = Chem.MolFromSmiles(smiles), Chem.MolFromSmiles(SUBSTITUENTS[name])
+    if parent is None:
+        return []
+    products = {}
+    for analog, site in (_gained if sign > 0 else _lost)(parent, group):
+        try:
+            Chem.SanitizeMol(analog)
+        except Chem.rdchem.MolSanitizeException:
+            continue
+        product = Chem.MolToSmiles(analog)
+        key = _canonical_identity(product, cache)
+        if key is None:
+            continue
+        atom = parent.GetAtomWithIdx(site)
+        record = [product, key, atom.GetAtomicNum(), atom.GetIsAromatic(), atom.GetDegree(),
+                  sum(neighbor.GetAtomicNum() not in (1, 6) for neighbor in atom.GetNeighbors())]
+        if key not in products or tuple(record) < tuple(products[key]):
+            products[key] = record
+    records = [products[key] for key in sorted(products)]
+    if cache is not None:
+        cache.put("analogs-v1", token, records)
+    return records
+
+
+def _parent_paths(
+    train: pd.DataFrame, merged: np.ndarray, scores: np.ndarray,
+    shortlists: dict[Modification | None, np.ndarray], parent_limit: int, direct_limit: int,
+) -> list[tuple[int, float, Modification | None]]:
+    """Separate direct and analog retrieval budgets; no candidate consumes an output slot yet."""
+    codes = train["inchikey14"].cat.codes.to_numpy()
+    direct, analog = [], []
+    for modification, rows in shortlists.items():
+        kept, values = _best(codes, rows, scores[np.searchsorted(merged, rows)],
+                             direct_limit if modification is None else parent_limit)
+        paths = [(int(row), float(value), modification) for row, value in zip(kept, values)]
+        (direct if modification is None else analog).extend(paths)
+    keys = train["inchikey14"]
+    analog.sort(key=lambda path: (-path[1], keys.iat[path[0]], path[2], path[0]))
+    return direct + analog[:parent_limit]
+
+
+@lru_cache(maxsize=128)
+def _shift_adduct(adduct: str) -> bool:
+    """Precursor differences describe singly charged fragment shifts only for monomer ions here."""
+    match = ADDUCT.fullmatch(adduct)
+    return bool(match and int(match.group(1) or 1) == 1 and int(match.group(3) or 1) == 1)
+
+
+def _pool_for_molecule(
+    train: pd.DataFrame, spectra: pd.DataFrame, query_rows: np.ndarray, queries: sparse.csr_matrix,
+    vectors: sparse.csr_matrix, vector_rows: np.ndarray, paths: list[tuple[int, float, Modification | None]],
+    chemistry_cache: ChemistryCache | None, modified: bool,
+) -> list[Candidate]:
+    """Expand retrieved paths and merge their evidence by the competition's molecular identity."""
+    if not paths:
+        return []
+    selected = np.unique([row for row, _, _ in paths])
+    local = np.searchsorted(vector_rows, selected)
+    reference_rows = np.repeat(local, len(query_rows))
+    compared = np.tile(query_rows, len(selected))
+    dots = _dots(vectors, queries, reference_rows, compared).reshape(len(selected), -1)
+    train_adducts = train["adduct"].iloc[selected].astype(str).to_numpy()
+    query_adducts = spectra["adduct"].iloc[query_rows].astype(str).to_numpy()
+    compatible = train_adducts[:, None] == query_adducts[None, :]
+    modified_values = np.zeros_like(dots)
+    if modified:
+        # The store holds 0.01-Da bins, so this is a binned approximation, not raw-peak modified cosine.
+        query_mz = spectra["precursor_mz"].iloc[query_rows].to_numpy()
+        train_mz = train["precursor_mz"].iloc[selected].to_numpy()
+        shifts = (query_mz[None, :] - train_mz[:, None]).ravel()
+        shift_compatible = compatible & np.array([_shift_adduct(adduct) for adduct in train_adducts])[:, None]
+        allowed = shift_compatible.ravel()
+        modified_values.ravel()[allowed] = modified_cosines(
+            vectors, queries, reference_rows[allowed], compared[allowed], shifts[allowed], BIN_WIDTH,
+        )
+    target_masses = np.array([
+        _molecule_mass(adduct, mz) for adduct, mz in
+        zip(query_adducts, spectra["precursor_mz"].iloc[query_rows])
+    ])
+    target_masses = target_masses[np.isfinite(target_masses) & (target_masses > 0)]
+    candidates = {}
+    for row, score, modification in paths:
+        position = np.searchsorted(selected, row)
+        parent_smiles = str(train["normalized_smiles"].iat[row])
+        parent_key = _canonical_identity(parent_smiles, chemistry_cache)
+        if parent_key is None:
+            continue
+        direct = modification is None
+        records = ([[parent_smiles, parent_key, 0, False, 0, 0]] if direct else
+                   _analog_records(parent_smiles, modification, chemistry_cache))
+        if not records:
+            continue
+        mass = _formula_mass(str(train["molecular_formula"].iat[row]))
+        if not direct:
+            mass += modification[1] * _substituent_mass(SUBSTITUENTS[modification[0]])
+        error = float(np.min(np.abs(mass - target_masses) / target_masses) * 1e6) if len(target_masses) else np.nan
+        best_query = int(np.argmax(dots[position]))
+        for smiles, key, element, aromatic, degree, hetero in records:
+            evidence = Evidence(
+                parent_key=parent_key, score=score, direct=direct,
+                modification="none" if direct else modification[0], sign=0 if direct else modification[1],
+                sibling_count=len(records), site_atomic_num=element, site_aromatic=aromatic,
+                site_degree=degree, site_hetero_neighbors=hetero, mass_error_ppm=error,
+                adduct_match=bool(compatible[position, best_query]), mean_score=float(dots[position].mean()),
+                modified_score=float(modified_values[position].max()),
+                modified_available=bool(modified and _shift_adduct(train_adducts[position])
+                                        and compatible[position].any()),
+            )
+            if key not in candidates:
+                candidates[key] = Candidate(smiles=smiles, key=key, evidence=[])
+            candidate = candidates[key]
+            candidate.evidence.append(evidence)
+            candidate.smiles = min(candidate.smiles, smiles)
+    return [candidates[key] for key in sorted(candidates)]
+
+
+def _candidate_pools(
+    train: pd.DataFrame, library: pd.DataFrame, spectra: pd.DataFrame,
+    queries: sparse.csr_matrix, row_vectors: RowVectors, *, parent_limit: int = PARENT_LIMIT,
+    direct_limit: int = TOP_K, chemistry_cache: ChemistryCache | None = None, modified: bool = False,
+    chunk_rows: int = RANK_ROWS,
+) -> dict[str, list[Candidate]]:
+    """Retrieve a bounded set of parents, then expose all their unique products to the reranker.
+
+    Query rows refer only to spectra/queries; reference rows retain the original train indexing.
+    The library is the sole source of parent structures and spectral evidence.
+    """
+    if parent_limit < 0 or direct_limit < 0:
+        raise ValueError("Retrieval budgets must be nonnegative")
+    matchers = _matchers(library)
+    by_molecule = spectra.groupby("molecule_id", sort=False)
+    shortlists = {
+        molecule_id: {modification: _shortlist(conditions, molecule_spectra)
+                      for modification, conditions in matchers.items()}
+        for molecule_id, molecule_spectra in track(by_molecule, description="Shortlisting", console=console,
+                                                  auto_refresh=console.is_terminal)
+    }
+    merged = {molecule_id: np.unique(np.concatenate(list(lists.values())))
+              for molecule_id, lists in shortlists.items()}
+    pools = {}
+    for chunk in track(list(_chunks(merged, chunk_rows)), description="Ranking candidates", console=console,
+                       auto_refresh=console.is_terminal):
+        rows = np.unique(np.concatenate([np.empty(0, dtype=np.int64), *chunk.values()]))
+        if not len(rows):
+            pools.update({molecule_id: [] for molecule_id in chunk})
+            continue
+        vectors = row_vectors(rows)
+        scores = _similarities(vectors, rows, queries, by_molecule.indices, chunk)
+        for molecule_id, shortlist in chunk.items():
+            paths = _parent_paths(train, shortlist, scores[molecule_id], shortlists[molecule_id],
+                                  parent_limit, direct_limit)
+            pools[molecule_id] = _pool_for_molecule(
+                train, spectra, by_molecule.indices[molecule_id], queries, vectors, rows, paths,
+                chemistry_cache, modified,
+            )
+    return pools
+
+
+def _guesses(
+    train: pd.DataFrame, library: pd.DataFrame, spectra: pd.DataFrame, queries: sparse.csr_matrix,
+    row_vectors: RowVectors, *, model: CandidateRanker | None = None, parent_limit: int = PARENT_LIMIT,
+    chemistry_cache: ChemistryCache | None = None, modified: bool = False,
+    analog_penalty: float = 0.1, sibling_penalty: float = 0.05,
+    model_tiebreak: bool = False,
+) -> dict[str, list[str]]:
+    """Rank final structures globally, retaining all independent supporting parent evidence."""
+    pools = _candidate_pools(train, library, spectra, queries, row_vectors, parent_limit=parent_limit,
+                             chemistry_cache=chemistry_cache, modified=modified)
+    guesses = {}
+    for molecule_id, candidates in pools.items():
+        ranked = rank_candidates(candidates, model=model, limit=TOP_K, analog_penalty=analog_penalty,
+                                 sibling_penalty=sibling_penalty, modified=modified, model_tiebreak=model_tiebreak)
+        if ranked:
+            guesses[molecule_id] = [candidate.smiles for candidate in ranked]
+    guesses.update(_fallback_guesses(library, [key for key, pool in pools.items() if not pool], chemistry_cache))
+    console.log(f"Ranked {len(guesses):,} molecules from {sum(map(len, pools.values())):,} unique candidates")
+    return guesses
+
+
+def _fallback_guesses(
+    library: pd.DataFrame, molecule_ids: Iterable, chemistry_cache: ChemistryCache | None = None,
+) -> dict[str, list[str]]:
+    """Seeded random fallback, counting only distinct scoring identities toward 25 slots."""
+    rng = np.random.default_rng(SEED)
+    molecules = library.drop_duplicates("inchikey14")["normalized_smiles"]
+    guesses = {}
+    for molecule_id in molecule_ids:
+        fallback = {}
+        for smiles in molecules.sample(frac=1, random_state=rng):
+            key = _canonical_identity(smiles, chemistry_cache)
+            if key:
+                fallback.setdefault(key, str(smiles))
+            if len(fallback) == TOP_K:
+                break
+        guesses[molecule_id] = list(fallback.values())
     return guesses
 
 

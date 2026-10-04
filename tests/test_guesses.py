@@ -12,6 +12,7 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
 from main import CATEGORICAL_COLUMNS, _analogs, _guesses, _row_vectors, _vectors
+from reranker import canonical_key
 
 APIGENIN = ("O=c1cc(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", "KZNIFHPLKGYRTM", "C15H10O5")
 GENISTEIN = ("O=c1c(-c2ccc(O)cc2)coc2cc(O)cc(O)c12", "TZBJGXHYKVUXJN", "C15H10O5")
@@ -141,12 +142,15 @@ def test_analogs_can_lose_a_substituent():
     assert _guessed(train, [0], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)]) == [Chem.CanonSmiles(APIGENIN[0])]
 
 
-def test_analogs_rank_by_their_parents_spectrum():
+def test_strong_analog_evidence_can_beat_an_unlike_direct_match():
     """Acacetin's spectrum is most like apigenin's, so apigenin's methyl analogs come before biochanin A,
     an isomer of acacetin with an unlike spectrum"""
     train = [(APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM), (BIOCHANIN_A, "[M+H]+", 285.0757, BIOCHANIN_A_SPECTRUM)]
     guesses = _guessed(train, [0, 1], [("[M+H]+", 285.0757, ACACETIN_SPECTRUM)])
-    assert guesses == _analog_smiles(APIGENIN[0], ("methyl", 1)) + [BIOCHANIN_A[0]]
+    analogs = _analog_smiles(APIGENIN[0], ("methyl", 1))
+    assert set(guesses[:-1]) == set(analogs)
+    assert guesses[-1] == BIOCHANIN_A[0]
+    assert [canonical_key(smiles) for smiles in guesses[:-1]] == sorted(canonical_key(smiles) for smiles in analogs)
     assert Chem.CanonSmiles(ACACETIN[0]) in guesses
 
 
