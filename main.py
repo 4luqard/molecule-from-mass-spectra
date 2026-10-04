@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""Mass-shortlist baseline for the Enveda CASMI 2026 competition, ranked by spectral cosine similarity (no ML).
+"""Mass retrieval and candidate-level ranking for the Enveda CASMI 2026 competition.
 
-Every test molecule is guessed as the TOP_K distinct shortlisted train
-molecules, or analogs of them, whose spectra are the most cosine-similar to
-its own. Train spectra are shortlisted by each condition separately and the
-lists merged:
-- measured under one of the molecule's adducts at a precursor m/z within
-  MZ_TOLERANCE_PCT percent of its own;
-- of a molecule, under any adduct, whose formula's mass is within
-  MZ_TOLERANCE_PCT percent of the molecule's total mass, which its adducts
-  and precursor m/z give;
-- of a molecule that would have that mass with one of the SUBSTITUENTS
-  gained or lost in place of a hydrogen; it is guessed as each such analog,
-  ranked by its own spectra.
-A molecule with an empty shortlist gets TOP_K random train molecules instead.
+Mass-compatible library spectra and parents a substituent away are retrieved
+by spectral cosine. Direct candidates and a separately bounded pool of analog
+parents are expanded before structures are deduplicated by the official
+tautomer-canonical identity. Their evidence is scored globally, using either
+analog/sibling penalties or a small, offline-fitted CPU model (also evaluated
+as a tie breaker that preserves cosine ordering). Only then are
+the best 25 structures selected. Empty pools use seeded library guesses.
+
+Train and compare policies with ``python3 scripts/train_ranker.py``. The
+versioned policy in data/cache/reranker/ is loaded automatically; without one,
+the explicit heuristic defaults apply. Optional modified-cosine evidence is
+a binned approximation restricted to matching singly charged monomer adducts.
 
 Train spectra are streamed a row group at a time and only shortlisted ones
 are embedded, so their 400M peaks never sit in memory at once. Locally,
@@ -22,7 +21,7 @@ data/cache/, so a run reads only the embedded spectra it needs.
 
 Runs unchanged as a Kaggle notebook, writing submission.csv to the working
 directory, and locally (data in data/raw/), where it instead scores a
-holdout and N_FOLDS CV folds of train with the competition's metric
+holdout and, before a policy is fitted, N_FOLDS CV folds with the competition's metric
 (metric.py). Train is split by source, a molecule's spectra from one library
 merged with those of every library holding a copy of one, so no score sees
 the spectra it guesses.
