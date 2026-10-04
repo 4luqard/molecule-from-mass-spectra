@@ -976,7 +976,9 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     test = pd.read_parquet(data_dir / "test.parquet", columns=TEST_COLUMNS)
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
-    guesses = _guesses(train, train, test, queries, partial(_streamed_vectors, data_dir))
+    with ChemistryCache(Path("data/cache/reranker/chemistry.sqlite")) as chemistry_cache:
+        guesses = _guesses(train, train, test, queries, partial(_streamed_vectors, data_dir),
+                           chemistry_cache=chemistry_cache)
     _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
 
@@ -1101,7 +1103,10 @@ def _memoized_score(
             setattr(metric, name, original)
 
 
-def _score(guesses: dict[str, list[str]], answers: dict[str, str], memos: dict[str, dict]) -> float:
+def _score(
+    guesses: dict[str, list[str]], answers: dict[str, str], memos: dict[str, dict],
+    chemistry_cache: ChemistryCache | None = None,
+) -> float:
     """The competition's MRR@25 of each molecule's guesses against its answer SMILES.
 
     The metric's RDKit calls, METRIC_MEMOS, are looked up in `memos` first,
@@ -1110,6 +1115,17 @@ def _score(guesses: dict[str, list[str]], answers: dict[str, str], memos: dict[s
     the molecules each; otherwise the chunks are scored here. The chunks'
     scores weighted by their sizes average to the mean over molecules.
     """
+    if chemistry_cache is not None:
+        # Candidate generation already computed these identities. Reuse them rather than spawning
+        # four RDKit workers alongside the resident spectral store for the official metric.
+        import metric
+        metric.install_dependencies()
+        structures = set(answers.values()) | {smiles for candidates in guesses.values() for smiles in candidates}
+        for smiles in structures:
+            if smiles not in memos["canonicalize_smiles_to_ik14"]:
+                memos["canonicalize_smiles_to_ik14"][smiles] = _canonical_identity(smiles, chemistry_cache)
+            if smiles not in memos["heavy_atom_composition"]:
+                memos["heavy_atom_composition"][smiles] = metric.heavy_atom_composition(smiles)
     chunks = np.array_split(np.array(list(answers), dtype=object), min(N_JOBS, len(answers)))
     solutions = [
         pd.DataFrame({"molecule_id": chunk, "smiles": [answers[molecule_id] for molecule_id in chunk]})
@@ -1135,6 +1151,8 @@ def _validation_score(
     scored: np.ndarray,
     row_vectors: RowVectors,
     memos: dict[str, dict],
+    *,
+    chemistry_cache: ChemistryCache | None = None,
 ) -> float:
     """The competition's score of guessing the `scored` sources from the spectra of sources not `held_out`.
 
@@ -1152,9 +1170,9 @@ def _validation_score(
     rows = np.flatnonzero(np.isin(sources, scored))
     spectra = train.iloc[rows].assign(molecule_id=sources[rows])
     console.log(f"Guessing {len(scored):,} molecules ({len(rows):,} spectra) from {len(library):,} train spectra")
-    guesses = _guesses(train, library, spectra, row_vectors(rows), row_vectors)
+    guesses = _guesses(train, library, spectra, row_vectors(rows), row_vectors, chemistry_cache=chemistry_cache)
     answers = spectra.groupby("molecule_id", sort=False)["normalized_smiles"].first().to_dict()
-    return _score(guesses, answers, memos)
+    return _score(guesses, answers, memos, chemistry_cache)
 
 
 def _train_sources(data_dir: Path, train: pd.DataFrame) -> np.ndarray:
@@ -1204,13 +1222,17 @@ def _validate(data_dir: Path, train: pd.DataFrame) -> None:
     holdout, folds = _splits(sources, np.random.default_rng(SEED))
     console.log(f"Held out {len(holdout):,} of {sources.max() + 1:,} sources; {len(folds)} folds hold the rest")
 
-    scores = []
-    for fold, fold_sources in enumerate(folds, 1):
-        held_out, scored = np.concatenate([holdout, fold_sources]), fold_sources[:VALIDATION_MOLECULES]
-        scores.append(_validation_score(train, sources, held_out, scored, row_vectors, memos))
-        console.log(f"Fold {fold}/{len(folds)} MRR@25: {scores[-1]:.4f}")
-    console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
-    console.log(f"Holdout MRR@25: {_validation_score(train, sources, holdout, holdout, row_vectors, memos):.4f}")
+    with ChemistryCache(data_dir.parent / "cache/reranker/chemistry.sqlite") as chemistry_cache:
+        scores = []
+        for fold, fold_sources in enumerate(folds, 1):
+            held_out, scored = np.concatenate([holdout, fold_sources]), fold_sources[:VALIDATION_MOLECULES]
+            scores.append(_validation_score(train, sources, held_out, scored, row_vectors, memos,
+                                            chemistry_cache=chemistry_cache))
+            console.log(f"Fold {fold}/{len(folds)} MRR@25: {scores[-1]:.4f}")
+        console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
+        score = _validation_score(train, sources, holdout, holdout, row_vectors, memos,
+                                  chemistry_cache=chemistry_cache)
+        console.log(f"Holdout MRR@25: {score:.4f}")
     cache.save()
 
 
