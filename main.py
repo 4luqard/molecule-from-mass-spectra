@@ -51,7 +51,7 @@ from scipy.sparse.csgraph import connected_components
 
 try:
     import rdkit
-except ImportError:  # Kaggle's image lacks RDKit: install the metric's pinned wheel from the dataset the notebook attaches
+except ImportError:  # Kaggle's image lacks RDKit: install the metric's pinned wheel from the notebook's dataset
     subprocess.run([
         sys.executable, "-m", "pip", "install", "--no-deps", "--no-index",
         f"--find-links={next(Path('/kaggle/input').rglob('rdkit-*.whl')).parent}", "rdkit==2026.3.3",
@@ -66,7 +66,7 @@ MZ_TOLERANCE_PCT = 0.001  # percent of the m/z or mass matched, i.e. 10 ppm
 BIN_WIDTH = 0.01  # m/z width of the fragment bins spectra are compared in
 N_BINS = round(5_000 / BIN_WIDTH)  # past every train fragment; heavier ones share the last bin
 BATCH_ROWS = 16_384  # train spectra per slice, bounding the memory of a slice
-RANK_ROWS = 2_000_000  # most shortlisted train rows ranked at once, bounding the memory of their vectors and dot products
+RANK_ROWS = 2_000_000  # most shortlisted train rows ranked at once, bounding the memory ranking takes
 READ_AHEAD = 2  # row groups decoded in threads ahead of the one in use, cutting a full pass from 30 s to 20 s
 COPY_COSINE = 0.99  # spectra of a molecule this cosine-similar across libraries are copies of one record
 N_FOLDS = 3  # CV folds, run locally only
@@ -572,7 +572,8 @@ def _rank(
         rows = np.unique(np.concatenate([np.empty(0, dtype=np.int64), *chunk.values()]))
         scores = _similarities(row_vectors(rows), rows, queries, spectra, chunk)
         ranked.update({
-            molecule_id: _best(inchikey14, shortlist, scores[molecule_id])[0] for molecule_id, shortlist in chunk.items()
+            molecule_id: _best(inchikey14, shortlist, scores[molecule_id])[0]
+            for molecule_id, shortlist in chunk.items()
         })
     return ranked
 
