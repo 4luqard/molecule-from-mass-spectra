@@ -335,10 +335,10 @@ def _substituent_mass(smiles: str) -> float:
     return _formula_mass(capped) - 2 * MONOISOTOPIC_MASSES["H"]
 
 
-def _gained(parent: Chem.Mol, group: Chem.Mol) -> Iterator[Chem.RWMol]:
+def _gained(parent: Chem.Mol, group: Chem.Mol) -> Iterator[tuple[Chem.RWMol, int]]:
     """`parent` with `group`, bonded through its first atom, in place of a hydrogen at each atom holding one.
 
-    The analogs are left unsanitized.
+    Yields each unsanitized analog and the attachment atom's index in the parent.
     """
     for atom in parent.GetAtoms():
         if not atom.GetTotalNumHs():
@@ -347,14 +347,15 @@ def _gained(parent: Chem.Mol, group: Chem.Mol) -> Iterator[Chem.RWMol]:
         analog.AddBond(atom.GetIdx(), parent.GetNumAtoms(), Chem.BondType.SINGLE)
         site = analog.GetAtomWithIdx(atom.GetIdx())
         site.SetNumExplicitHs(max(site.GetNumExplicitHs() - 1, 0))  # the hydrogen of an [nH] or an [NH3+] goes
-        yield analog
+        yield analog, atom.GetIdx()
 
 
-def _lost(parent: Chem.Mol, group: Chem.Mol) -> Iterator[Chem.RWMol]:
+def _lost(parent: Chem.Mol, group: Chem.Mol) -> Iterator[tuple[Chem.RWMol, int]]:
     """`parent` with a hydrogen in place of `group`, at each place `group` hangs off it by its first atom.
 
     The group hangs when only its first atom is bonded to the rest of the
-    parent, by one single bond. The analogs are left unsanitized.
+    parent, by one single bond. Yields the unsanitized analog and the attachment
+    atom's original index in the parent.
     """
     for match in parent.GetSubstructMatches(group, uniquify=False):
         degrees = (parent.GetAtomWithIdx(atom).GetDegree() for atom in match)
@@ -368,7 +369,7 @@ def _lost(parent: Chem.Mol, group: Chem.Mol) -> Iterator[Chem.RWMol]:
         analog.GetAtomWithIdx(site).SetNumExplicitHs(analog.GetAtomWithIdx(site).GetNumExplicitHs() + 1)
         for atom in sorted(match, reverse=True):
             analog.RemoveAtom(atom)
-        yield analog
+        yield analog, site
 
 
 def _analogs(smiles: str, modification: Modification) -> Iterator[tuple[str, str]]:
@@ -383,7 +384,7 @@ def _analogs(smiles: str, modification: Modification) -> Iterator[tuple[str, str
     if parent is None:
         return
     seen = set()
-    for analog in (_gained if sign > 0 else _lost)(parent, group):
+    for analog, _ in (_gained if sign > 0 else _lost)(parent, group):
         try:
             Chem.SanitizeMol(analog)
         except Chem.rdchem.MolSanitizeException:  # like a group bonded to an aromatic atom it cannot kekulize with
