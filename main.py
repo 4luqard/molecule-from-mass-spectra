@@ -931,21 +931,40 @@ def _train_sources(data_dir: Path, train: pd.DataFrame) -> np.ndarray:
     return _sources(train["inchikey14"], libraries["ingest_lib"], _train_vectors(data_dir))
 
 
+def _cached_train_sources(data_dir: Path, train: pd.DataFrame) -> np.ndarray:
+    """Version copy groups by their actual data, vectors, threshold and grouping implementation."""
+    key = hashlib.sha256((
+        _store_key(data_dir) + str(COPY_COSINE) + inspect.getsource(_sources) + inspect.getsource(_copies)
+    ).encode()).hexdigest()
+    directory = data_dir.parent / "cache/train_sources"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{key}.npy"
+    if path.is_file():
+        sources = np.load(path)
+        if len(sources) == len(train):
+            return sources
+    console.log("Building source/copy groups in bounded batches")
+    sources = _train_sources(data_dir, train)
+    temporary = path.with_suffix(".tmp.npy")
+    np.save(temporary, sources)
+    temporary.replace(path)
+    return sources
+
+
 def _validate(data_dir: Path, train: pd.DataFrame) -> None:
     """Logs the competition's score of each CV fold, their mean, and last the holdout's.
 
     Train is split by _sources, the holdout first. Each fold is guessed from
     the other folds and the holdout from all of them, so no score sees the
-    spectra it guesses or copies of them. The sources and the metric's RDKit
-    calls are kept in cache.csv by GlobalCache; delete it after changing
-    COPY_COSINE or _vectors.
+    spectra it guesses or copies of them. Copy groups have a versioned array
+    cache; the metric's RDKit calls are memoized in cache.csv.
     """
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
     cache = GlobalCache()
     memos = {name: cache.cache.setdefault(name, {}) for name in METRIC_MEMOS}
     row_vectors = _train_vectors(data_dir)
-    sources = cache("sources")(_train_sources)(data_dir, train)
+    sources = _cached_train_sources(data_dir, train)
     holdout, folds = _splits(sources, np.random.default_rng(SEED))
     console.log(f"Held out {len(holdout):,} of {sources.max() + 1:,} sources; {len(folds)} folds hold the rest")
 
