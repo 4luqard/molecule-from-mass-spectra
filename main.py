@@ -52,6 +52,7 @@ MZ_TOLERANCE_PCT = 0.001  # percent of the m/z or mass matched, i.e. 10 ppm
 BIN_WIDTH = 0.01  # m/z width of the fragment bins spectra are compared in
 N_BINS = round(5_000 / BIN_WIDTH)  # past every train fragment; heavier ones share the last bin
 BATCH_ROWS = 16_384  # train spectra per slice, bounding the memory of a slice
+RANK_ROWS = 2_000_000  # most shortlisted train rows ranked at once, bounding the memory of their vectors and dot products
 READ_AHEAD = 2  # row groups decoded in threads ahead of the one in use, cutting a full pass from 30 s to 20 s
 COPY_COSINE = 0.99  # spectra of a molecule this cosine-similar across libraries are copies of one record
 N_FOLDS = 3  # CV folds, run locally only
@@ -430,18 +431,34 @@ def _best(inchikey14: np.ndarray, rows: np.ndarray, scores: np.ndarray) -> tuple
     return rows[keep], scores[keep]
 
 
+def _chunks(shortlists: dict[str, np.ndarray], size: int) -> Iterator[dict[str, np.ndarray]]:
+    """Cuts the molecules' shortlists, in order, into chunks holding at most `size` rows, or one longer shortlist."""
+    chunk, rows = {}, 0
+    for molecule_id, shortlist in shortlists.items():
+        if chunk and rows + len(shortlist) > size:
+            yield chunk
+            chunk, rows = {}, 0
+        chunk[molecule_id] = shortlist
+        rows += len(shortlist)
+    if chunk:
+        yield chunk
+
+
 def _rank(
     row_vectors: RowVectors,
     inchikey14: np.ndarray,
     queries: sparse.csr_matrix,
     spectra: dict[str, np.ndarray],
     shortlists: dict[str, np.ndarray],
+    chunk_rows: int = RANK_ROWS,
 ) -> dict[str, np.ndarray]:
     """Ranks each molecule's shortlisted train molecules by spectral cosine similarity.
 
     A train molecule scores the best cosine similarity between any of its
-    shortlisted spectra and any of the molecule's spectra. Each shortlisted
-    train spectrum is embedded once, however many molecules shortlist it.
+    shortlisted spectra and any of the molecule's spectra. Molecules are
+    ranked a chunk of at most `chunk_rows` shortlisted rows at a time, and
+    each shortlisted train spectrum is embedded once per chunk, however many
+    of its molecules shortlist it.
 
     Args:
         row_vectors: _vectors of train rows.
@@ -449,17 +466,20 @@ def _rank(
         queries: _vectors of the test spectra.
         spectra: Each molecule's rows in `queries`.
         shortlists: Each molecule's shortlisted train rows, ascending.
+        chunk_rows: Most shortlisted rows ranked at once.
 
     Returns:
         Each molecule's TOP_K best train rows, one per InChIKey14 and best
         first; empty for an empty shortlist.
     """
-    rows = np.unique(np.concatenate([np.empty(0, dtype=np.int64), *shortlists.values()]))
-    scores = _similarities(row_vectors(rows), rows, queries, spectra, shortlists)
-    return {
-        molecule_id: _best(inchikey14, shortlist, scores[molecule_id])[0]
-        for molecule_id, shortlist in shortlists.items()
-    }
+    ranked = {}
+    for chunk in _chunks(shortlists, chunk_rows):
+        rows = np.unique(np.concatenate([np.empty(0, dtype=np.int64), *chunk.values()]))
+        scores = _similarities(row_vectors(rows), rows, queries, spectra, chunk)
+        ranked.update({
+            molecule_id: _best(inchikey14, shortlist, scores[molecule_id])[0] for molecule_id, shortlist in chunk.items()
+        })
+    return ranked
 
 
 # ---- Guesses ----

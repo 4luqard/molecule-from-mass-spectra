@@ -73,9 +73,9 @@ def _peaks(spectra):
     })
 
 
-def _guesses(row_groups, molecules):
-    """Each molecule's SMILES ranked exactly as main ranks them, from train row groups of
-    ((normalized_smiles, inchikey14), spectrum) rows and {molecule_id: (spectra, shortlisted train rows)}"""
+def _guesses(row_groups, molecules, **options):
+    """Each molecule's SMILES ranked exactly as main ranks them, with any of _rank's options, from train row groups
+    of ((normalized_smiles, inchikey14), spectrum) rows and {molecule_id: (spectra, shortlisted train rows)}"""
     train = [molecule for row_group in row_groups for molecule, _ in row_group]
     test = pd.DataFrame(
         [(molecule_id, spectrum) for molecule_id, (spectra, _) in molecules.items() for spectrum in spectra],
@@ -87,6 +87,7 @@ def _guesses(row_groups, molecules):
         _vectors(_peaks(test["spectrum"])),
         test.groupby("molecule_id", sort=False).indices,
         {molecule_id: np.array(shortlist, dtype=int) for molecule_id, (_, shortlist) in molecules.items()},
+        **options,
     )
     return {molecule_id: [train[row][0] for row in rows] for molecule_id, rows in ranked.items()}
 
@@ -146,6 +147,21 @@ def test_ranks_each_molecule_by_its_own_spectra():
     assert _guesses([train], molecules) == {
         "m_0014ef": [APIGENIN[0], GENISTEIN[0]],
         "m_004d06": [GENISTEIN[0], APIGENIN[0]],
+    }
+
+
+def test_ranks_a_chunk_of_molecules_at_a_time():
+    """Three molecules ranked two shortlisted rows at a time each come first for their own spectrum"""
+    train = [(GENISTEIN, GENISTEIN_SPECTRUM), (APIGENIN, APIGENIN_SPECTRUM), (BAICALEIN, BAICALEIN_SPECTRUM)]
+    molecules = {
+        "m_0014ef": ([APIGENIN_SPECTRUM], [0, 1]),
+        "m_004d06": ([GENISTEIN_SPECTRUM], [0, 1]),
+        "m_005e53": ([BAICALEIN_SPECTRUM], [0, 2]),
+    }
+    assert _guesses([train], molecules, chunk_rows=2) == {
+        "m_0014ef": [APIGENIN[0], GENISTEIN[0]],
+        "m_004d06": [GENISTEIN[0], APIGENIN[0]],
+        "m_005e53": [BAICALEIN[0], GENISTEIN[0]],
     }
 
 
