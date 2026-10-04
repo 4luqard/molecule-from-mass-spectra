@@ -10,9 +10,12 @@
 #      completion on Kaggle.
 #   3. That version is submitted, described by main.py's latest commit.
 #
-# Usage: bash scripts/submit.sh
+# Usage: bash scripts/submit.sh [--stage-only]
 # Environment:
 #   DATA_DIR  Target directory (default: <repo>/data/raw).
+#   KERNEL_DIR  Staged notebook directory (default: <repo>/build/kernel).
+#   RANKER_DIR  Selected policy/model directory (default: DATA_DIR/../cache/reranker).
+# --stage-only builds the offline notebook without downloading or submitting.
 
 set -euo pipefail
 
@@ -23,7 +26,8 @@ readonly POLL_SECONDS=15
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly REPO_ROOT
 readonly DATA_DIR="${DATA_DIR:-${REPO_ROOT}/data/raw}"
-readonly KERNEL_DIR="${REPO_ROOT}/build/kernel"
+readonly KERNEL_DIR="${KERNEL_DIR:-${REPO_ROOT}/build/kernel}"
+readonly RANKER_DIR="${RANKER_DIR:-${DATA_DIR}/../cache/reranker}"
 
 #######################################
 # Prints a message prefixed with the date and time.
@@ -72,18 +76,57 @@ download() {
 }
 
 #######################################
-# Stages main.py in KERNEL_DIR as the single cell of KERNEL's notebook, with
-# internet off and the competition data attached as Kaggle requires, and the
-# RDKIT_WHEELS dataset attached for main.py to install RDKit from.
+# Stages main.py and its local modules as an offline notebook, with the
+# selected policy and (only when selected) model embedded byte for byte.
+# The first cell restores files into Kaggle's working directory; the next
+# runs main.py, whose RDKit installation precedes local module imports.
 #######################################
 stage_kernel() {
   mkdir -p "${KERNEL_DIR}"
-  python3 - "${REPO_ROOT}/main.py" > "${KERNEL_DIR}/main.ipynb" <<'PYTHON'
-import json, sys
-source = open(sys.argv[1]).read()
-cell = {"cell_type": "code", "id": "main", "execution_count": None, "metadata": {}, "outputs": [], "source": source}
+  python3 - "${REPO_ROOT}" "${RANKER_DIR}" > "${KERNEL_DIR}/main.ipynb" <<'PYTHON'
+import base64
+import json
+from pathlib import Path
+import sys
+
+root, ranker_dir = map(Path, sys.argv[1:])
+files = {name: (root / name).read_bytes() for name in ("main.py", "reranker.py", "spectral_features.py")}
+policy_path = ranker_dir / "policy.json"
+if policy_path.exists():
+    policy_bytes = policy_path.read_bytes()
+    policy = json.loads(policy_bytes)
+    files["data/cache/reranker/policy.json"] = policy_bytes
+    if policy.get("method") in ("model", "model_tiebreak"):
+        model_path = ranker_dir / "model.json"
+        if not model_path.is_file():
+            raise SystemExit(f"Selected model policy requires {model_path}; fit the ranker before staging")
+        files["data/cache/reranker/model.json"] = model_path.read_bytes()
+
+payload = {name: base64.b64encode(content).decode("ascii") for name, content in files.items()}
+bootstrap = '''# Restore the exact local sources and selected ranking artifacts for offline execution.
+import base64
+from pathlib import Path
+import sys
+
+_packaged_files = PAYLOAD
+for _name, _content in _packaged_files.items():
+    _path = Path(_name)
+    _path.parent.mkdir(parents=True, exist_ok=True)
+    _path.write_bytes(base64.b64decode(_content))
+for _name in ("data/cache/reranker/policy.json", "data/cache/reranker/model.json"):
+    if _name not in _packaged_files:
+        Path(_name).unlink(missing_ok=True)
+sys.path.insert(0, str(Path.cwd()))
+__file__ = str(Path("main.py").resolve())
+'''.replace("PAYLOAD", repr(payload))
+
+def cell(identifier, source):
+    return {"cell_type": "code", "id": identifier, "execution_count": None,
+            "metadata": {}, "outputs": [], "source": source}
+
+cells = [cell("offline-files", bootstrap), cell("main", files["main.py"].decode("utf-8"))]
 kernelspec = {"display_name": "Python 3", "language": "python", "name": "python3"}
-json.dump({"cells": [cell], "metadata": {"kernelspec": kernelspec}, "nbformat": 4, "nbformat_minor": 5}, sys.stdout)
+json.dump({"cells": cells, "metadata": {"kernelspec": kernelspec}, "nbformat": 4, "nbformat_minor": 5}, sys.stdout)
 PYTHON
   cat > "${KERNEL_DIR}/kernel-metadata.json" <<JSON
 {
@@ -135,6 +178,15 @@ wait_for_run() {
 
 main() {
   local listing version
+  if [[ "${1:-}" == "--stage-only" && "$#" == 1 ]]; then
+    stage_kernel
+    log "Staged offline notebook in ${KERNEL_DIR}."
+    return 0
+  fi
+  if (( $# )); then
+    log "Usage: bash scripts/submit.sh [--stage-only]" >&2
+    return 2
+  fi
   listing="$(remote_files)"
   if ! is_up_to_date "${listing}"; then
     download
@@ -153,4 +205,6 @@ main() {
     --file submission.csv --message "$(git -C "${REPO_ROOT}" log -1 --format='%h %s' -- main.py)"
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
