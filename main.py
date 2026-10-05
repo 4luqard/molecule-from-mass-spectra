@@ -133,6 +133,13 @@ console = Console(log_time_format="[%Y-%m-%d %H:%M:%S]", log_path=False)
 RDLogger.DisableLog("rdApp.*")  # analogs that fail to sanitize are skipped, without RDKit printing why
 
 
+# ---- Progress ----
+
+def _progress(sequence: Iterable, description: str) -> Iterable:
+    """`sequence`, shown on the console as a progress bar labeled `description`."""
+    return track(sequence, description=description, console=console, auto_refresh=console.is_terminal)
+
+
 # ---- Data ----
 
 def _data_dir() -> Path:
@@ -167,7 +174,7 @@ def _row_groups(data_dir: Path, description: str) -> Iterator[pa.Table]:
     n_groups = pq.ParquetFile(path).num_row_groups
     with ThreadPoolExecutor(READ_AHEAD) as pool:
         ahead = deque(pool.submit(_read_peaks, path, group) for group in range(min(READ_AHEAD, n_groups)))
-        for group in track(range(n_groups), description=description, console=console, auto_refresh=console.is_terminal):
+        for group in _progress(range(n_groups), description):
             peaks = ahead.popleft().result()
             if group + READ_AHEAD < n_groups:
                 ahead.append(pool.submit(_read_peaks, path, group + READ_AHEAD))
@@ -726,8 +733,7 @@ def _legacy_guesses(
         molecule_id: {
             modification: _shortlist(conditions, molecule_spectra) for modification, conditions in matchers.items()
         }
-        for molecule_id, molecule_spectra in track(by_molecule, description="Shortlisting", console=console,
-                                                  auto_refresh=console.is_terminal)
+        for molecule_id, molecule_spectra in _progress(by_molecule, "Shortlisting")
     }
     analog_lists = {
         molecule_id: {modification: rows for modification, rows in lists.items() if modification is not None}
@@ -746,8 +752,7 @@ def _legacy_guesses(
             _expanded(train, rows, {None: shortlists[molecule_id][None]}),
             _expanded(train, parents.get(molecule_id, []), analog_lists[molecule_id]),
         ))
-        for molecule_id, rows in track(ranked.items(), description="Expanding", console=console,
-                                       auto_refresh=console.is_terminal)
+        for molecule_id, rows in _progress(ranked.items(), "Expanding")
     }
 
     molecules = library.drop_duplicates("inchikey14")["normalized_smiles"]
@@ -925,8 +930,7 @@ def _candidate_pools(
     shortlists = {
         molecule_id: {modification: _shortlist(conditions, molecule_spectra)
                       for modification, conditions in matchers.items()}
-        for molecule_id, molecule_spectra in track(by_molecule, description="Shortlisting", console=console,
-                                                  auto_refresh=console.is_terminal)
+        for molecule_id, molecule_spectra in _progress(by_molecule, "Shortlisting")
     }
     merged = {molecule_id: np.unique(np.concatenate(list(lists.values())))
               for molecule_id, lists in shortlists.items()}
