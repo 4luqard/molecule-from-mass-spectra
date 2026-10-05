@@ -662,8 +662,10 @@ def _candidates(smiles: str, inchikey14: str, modification: Modification | None)
         yield from _analogs(smiles, modification)
 
 
-def _expanded(train: pd.DataFrame, rows: np.ndarray, shortlists: dict[Modification | None, np.ndarray]) -> list[str]:
-    """A molecule's guesses from its ranked train rows, each as it is or as analogs, as the shortlists holding it say.
+def _expanded(
+    train: pd.DataFrame, rows: np.ndarray, shortlists: dict[Modification | None, np.ndarray]
+) -> Iterator[tuple[str, str]]:
+    """A molecule's candidates from its ranked rows, each as it is or as analogs, as the shortlists holding it say.
 
     Args:
         train: Every train spectrum, with TRAIN_COLUMNS.
@@ -671,17 +673,21 @@ def _expanded(train: pd.DataFrame, rows: np.ndarray, shortlists: dict[Modificati
         shortlists: The molecule's shortlisted train rows, ascending, by modification.
 
     Returns:
-        At most TOP_K SMILES, one per InChIKey14, best first; the analogs of a
-        row come in the order _analogs makes them. Analogs are only made
-        until TOP_K are guessed.
+        Each candidate's SMILES and InChIKey14, best first; the analogs of a
+        row come in the order _analogs makes them, and are only made as they
+        are drawn.
     """
     smiles, inchikey14 = train["normalized_smiles"], train["inchikey14"]
-    candidates = (
+    return (
         candidate
         for row in rows
         for modification, shortlist in shortlists.items() if _holds(shortlist, row)
         for candidate in _candidates(smiles.iat[row], inchikey14.iat[row], modification)
     )
+
+
+def _distinct(candidates: Iterable[tuple[str, str]]) -> list[str]:
+    """The SMILES of the first TOP_K candidates, one per InChIKey14; candidates are drawn only until TOP_K are."""
     guesses = {}  # the first SMILES of each InChIKey14
     for guess, key in candidates:
         guesses.setdefault(key, guess)
@@ -726,7 +732,7 @@ def _legacy_guesses(
     merged = {molecule_id: np.unique(np.concatenate(list(lists.values()))) for molecule_id, lists in shortlists.items()}
     ranked = _rank(row_vectors, train["inchikey14"].cat.codes.to_numpy(), queries, by_molecule.indices, merged)
     expanded = {
-        molecule_id: _expanded(train, rows, shortlists[molecule_id])
+        molecule_id: _distinct(_expanded(train, rows, shortlists[molecule_id]))
         for molecule_id, rows in track(ranked.items(), description="Expanding", console=console,
                                        auto_refresh=console.is_terminal)
     }
