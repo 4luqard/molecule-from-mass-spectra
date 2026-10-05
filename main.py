@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Mass retrieval and candidate-level ranking for the Enveda CASMI 2026 competition.
+"""Mass-shortlist baseline for the Enveda CASMI 2026 competition, ranked by spectral cosine similarity (no ML).
 
-Mass-compatible library spectra and parents a substituent away are retrieved
-by spectral cosine. Direct candidates and a separately bounded pool of analog
-parents are expanded before structures are deduplicated by the official
-tautomer-canonical identity. Their evidence is scored globally, using either
-analog/sibling penalties or a small, offline-fitted CPU model (also evaluated
-as a tie breaker that preserves cosine ordering). Only then are
-the best 25 structures selected. Empty pools use seeded library guesses.
+Every test molecule is guessed as the TOP_K distinct shortlisted train
+molecules, or analogs of them, whose spectra are the most cosine-similar to
+its own. Train spectra are shortlisted by each condition separately and the
+lists merged:
+- measured under one of the molecule's adducts at a precursor m/z within
+  MZ_TOLERANCE_PCT percent of its own;
+- of a molecule, under any adduct, whose formula's mass is within
+  MZ_TOLERANCE_PCT percent of the molecule's total mass, which its adducts
+  and precursor m/z give;
+- of a molecule that would have that mass with one of the SUBSTITUENTS
+  gained or lost in place of a hydrogen; it is guessed as each such analog,
+  ranked by its own spectra.
+A molecule with an empty shortlist gets TOP_K random train molecules instead.
 
-Train and compare policies with ``python3 scripts/train_ranker.py``. The
-versioned policy in data/cache/reranker/ is loaded automatically; without one,
-the explicit heuristic defaults apply. Optional modified-cosine evidence is
-a binned approximation restricted to matching singly charged monomer adducts.
+With FITTED_RANKER, the candidates are instead merged by the competition's
+identity and ranked by the policy scripts/train_ranker.py fits offline
+(reranker.py), loaded from data/cache/reranker/.
 
 Train spectra are streamed a row group at a time and only shortlisted ones
 are embedded, so their 400M peaks never sit in memory at once. Locally,
@@ -21,7 +26,7 @@ data/cache/, so a run reads only the embedded spectra it needs.
 
 Runs unchanged as a Kaggle notebook, writing submission.csv to the working
 directory, and locally (data in data/raw/), where it instead scores a
-holdout and, before a policy is fitted, N_FOLDS CV folds with the competition's metric
+holdout and N_FOLDS CV folds of train with the competition's metric
 (metric.py). Train is split by source, a molecule's spectra from one library
 merged with those of every library holding a copy of one, so no score sees
 the spectra it guesses.
@@ -40,6 +45,7 @@ import sys
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import lru_cache, partial
 from itertools import repeat
 from pathlib import Path
@@ -95,6 +101,7 @@ N_FOLDS = 3  # CV folds, run locally only
 VALIDATION_MOLECULES = 400  # molecules held out, and scored in each CV fold; scoring a whole fold takes hours
 N_JOBS = min(4, os.cpu_count() or 1)  # leave the same bound locally and on Kaggle
 PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candidate ranking
+FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
@@ -1027,11 +1034,14 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     test = pd.read_parquet(data_dir / "test.parquet", columns=TEST_COLUMNS)
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
-    policy, model = _ranking_policy(data_dir)
-    chemistry_directory = Path(os.environ.get("RERANKER_POLICY", "data/cache/reranker/policy.json")).parent
-    with ChemistryCache(chemistry_directory / "chemistry.sqlite") as chemistry_cache:
-        guesses = _configured_guesses(train, train, test, queries, partial(_streamed_vectors, data_dir),
-                                     policy, model, chemistry_cache)
+    row_vectors = partial(_streamed_vectors, data_dir)
+    if FITTED_RANKER:
+        policy, model = _ranking_policy(data_dir)
+        chemistry_directory = Path(os.environ.get("RERANKER_POLICY", "data/cache/reranker/policy.json")).parent
+        with ChemistryCache(chemistry_directory / "chemistry.sqlite") as chemistry_cache:
+            guesses = _configured_guesses(train, train, test, queries, row_vectors, policy, model, chemistry_cache)
+    else:
+        guesses = _legacy_guesses(train, train, test, queries, row_vectors)
     _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
 
@@ -1226,7 +1236,7 @@ def _validation_score(
     spectra = train.iloc[rows].assign(molecule_id=sources[rows])
     console.log(f"Guessing {len(scored):,} molecules ({len(rows):,} spectra) from {len(library):,} train spectra")
     if chemistry_cache is None:
-        guesses = _guesses(train, library, spectra, row_vectors(rows), row_vectors)
+        guesses = _legacy_guesses(train, library, spectra, row_vectors(rows), row_vectors)
     else:
         guesses = _configured_guesses(train, library, spectra, row_vectors(rows), row_vectors,
                                      policy or {}, model, chemistry_cache)
@@ -1265,12 +1275,13 @@ def _cached_train_sources(data_dir: Path, train: pd.DataFrame) -> np.ndarray:
 
 
 def _validate(data_dir: Path, train: pd.DataFrame) -> None:
-    """Validate an unfitted heuristic on CV, or a frozen offline policy on the holdout only.
+    """Logs the competition's score of each CV fold, their mean, and last the holdout's.
 
     Train is split by _sources, the holdout first. Each fold is guessed from
     the other folds and the holdout from all of them, so no score sees the
     spectra it guesses or copies of them. Copy groups have a versioned array
-    cache; the metric's RDKit calls are memoized in cache.csv.
+    cache; the metric's RDKit calls are memoized in cache.csv. With
+    FITTED_RANKER, a frozen offline policy is scored on the holdout only.
     """
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
@@ -1280,9 +1291,9 @@ def _validate(data_dir: Path, train: pd.DataFrame) -> None:
     sources = _cached_train_sources(data_dir, train)
     holdout, folds = _splits(sources, np.random.default_rng(SEED))
     console.log(f"Held out {len(holdout):,} of {sources.max() + 1:,} sources; {len(folds)} folds hold the rest")
-    policy, model = _ranking_policy(data_dir)
+    policy, model = _ranking_policy(data_dir) if FITTED_RANKER else ({}, None)
     policy_path = Path(os.environ.get("RERANKER_POLICY", data_dir.parent / "cache/reranker/policy.json"))
-    with ChemistryCache(policy_path.parent / "chemistry.sqlite") as chemistry_cache:
+    with ChemistryCache(policy_path.parent / "chemistry.sqlite") if FITTED_RANKER else nullcontext() as chemistry_cache:
         if policy:
             # The saved model was fitted on development folds; scoring it on those folds would leak labels.
             console.log(f"Frozen policy; development results are in the offline training report. "
