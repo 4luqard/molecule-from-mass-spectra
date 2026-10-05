@@ -141,13 +141,22 @@ def test_analogs_can_lose_a_substituent():
     assert _guessed(train, [0], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)]) == [Chem.CanonSmiles(APIGENIN[0])]
 
 
-def test_analogs_rank_by_their_parents_spectrum():
-    """Acacetin's spectrum is most like apigenin's, so apigenin's methyl analogs come before biochanin A,
-    an isomer of acacetin with an unlike spectrum"""
+def test_analogs_follow_the_library_matches():
+    """Biochanin A, an isomer of acacetin, comes before apigenin's methyl analogs, though acacetin's spectrum is most
+    like apigenin's"""
     train = [(APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM), (BIOCHANIN_A, "[M+H]+", 285.0757, BIOCHANIN_A_SPECTRUM)]
     guesses = _guessed(train, [0, 1], [("[M+H]+", 285.0757, ACACETIN_SPECTRUM)])
-    assert guesses == _analog_smiles(APIGENIN[0], ("methyl", 1)) + [BIOCHANIN_A[0]]
+    assert guesses == [BIOCHANIN_A[0]] + _analog_smiles(APIGENIN[0], ("methyl", 1))
     assert Chem.CanonSmiles(ACACETIN[0]) in guesses
+
+
+def test_analogs_never_displace_library_matches():
+    """Thirty flavonoids of apigenin's mass fill its 25 guesses, though luteolin, an oxygen heavier, has a spectrum
+    more like apigenin's"""
+    train = [(flavonoid, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM) for flavonoid in FLAVONOIDS]
+    train += [(LUTEOLIN, "[M+H]+", 287.0550, LUTEOLIN_SPECTRUM)]
+    guesses = _guessed(train, range(31), [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)])
+    assert guesses == [smiles for smiles, _, _ in FLAVONOIDS[:25]]
 
 
 def test_guesses_at_most_25_analogs():

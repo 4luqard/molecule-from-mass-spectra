@@ -2,18 +2,17 @@
 """Mass-shortlist baseline for the Enveda CASMI 2026 competition, ranked by spectral cosine similarity (no ML).
 
 Every test molecule is guessed as the TOP_K distinct shortlisted train
-molecules, or analogs of them, whose spectra are the most cosine-similar to
-its own. Train spectra are shortlisted by each condition separately and the
-lists merged:
+molecules whose spectra are the most cosine-similar to its own. Train spectra
+are shortlisted by each condition separately and the lists merged:
 - measured under one of the molecule's adducts at a precursor m/z within
   MZ_TOLERANCE_PCT percent of its own;
 - of a molecule, under any adduct, whose formula's mass is within
   MZ_TOLERANCE_PCT percent of the molecule's total mass, which its adducts
-  and precursor m/z give;
-- of a molecule that would have that mass with one of the SUBSTITUENTS
-  gained or lost in place of a hydrogen; it is guessed as each such analog,
-  ranked by its own spectra.
-A molecule with an empty shortlist gets TOP_K random train molecules instead.
+  and precursor m/z give.
+The guesses they leave go to analogs of train molecules that would have that
+mass with one of the SUBSTITUENTS gained or lost in place of a hydrogen,
+ranked by those molecules' own spectra. A molecule with no guess gets TOP_K
+random train molecules instead.
 
 With FITTED_RANKER, the candidates are instead merged by the competition's
 identity and ranked by the policy scripts/train_ranker.py fits offline
@@ -47,7 +46,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import lru_cache, partial
-from itertools import repeat
+from itertools import chain, repeat
 from pathlib import Path
 
 # Bound both numerical kernels and metric workers to the local CPU budget.
@@ -703,11 +702,12 @@ def _legacy_guesses(
     queries: sparse.csr_matrix,
     row_vectors: RowVectors,
 ) -> dict[str, list[str]]:
-    """Guesses each molecule's shortlisted library molecules, or their analogs, ranked by spectral cosine similarity.
+    """Guesses each molecule's shortlisted library molecules ranked by spectral cosine similarity, then their analogs.
 
     A library molecule is shortlisted as it is, or as the parent of analogs,
-    gaining or losing one of the SUBSTITUENTS, that would match; its analogs
-    take its rank. A molecule with no guess from its shortlist gets TOP_K
+    gaining or losing one of the SUBSTITUENTS, that would match. Analogs only
+    fill the guesses the molecules shortlisted as they are leave, in the rank
+    of their parents among the parents. A molecule with no guess gets TOP_K
     random library molecules instead.
 
     Args:
@@ -729,10 +729,23 @@ def _legacy_guesses(
         for molecule_id, molecule_spectra in track(by_molecule, description="Shortlisting", console=console,
                                                   auto_refresh=console.is_terminal)
     }
-    merged = {molecule_id: np.unique(np.concatenate(list(lists.values()))) for molecule_id, lists in shortlists.items()}
-    ranked = _rank(row_vectors, train["inchikey14"].cat.codes.to_numpy(), queries, by_molecule.indices, merged)
+    analog_lists = {
+        molecule_id: {modification: rows for modification, rows in lists.items() if modification is not None}
+        for molecule_id, lists in shortlists.items()
+    }
+    inchikey14 = train["inchikey14"].cat.codes.to_numpy()
+    ranked = _rank(row_vectors, inchikey14, queries, by_molecule.indices, {
+        molecule_id: lists[None] for molecule_id, lists in shortlists.items()
+    })
+    parents = _rank(row_vectors, inchikey14, queries, by_molecule.indices, {  # only where guesses are left to fill
+        molecule_id: np.unique(np.concatenate(list(analog_lists[molecule_id].values())))
+        for molecule_id, rows in ranked.items() if len(rows) < TOP_K
+    })
     expanded = {
-        molecule_id: _distinct(_expanded(train, rows, shortlists[molecule_id]))
+        molecule_id: _distinct(chain(
+            _expanded(train, rows, {None: shortlists[molecule_id][None]}),
+            _expanded(train, parents.get(molecule_id, []), analog_lists[molecule_id]),
+        ))
         for molecule_id, rows in track(ranked.items(), description="Expanding", console=console,
                                        auto_refresh=console.is_terminal)
     }
