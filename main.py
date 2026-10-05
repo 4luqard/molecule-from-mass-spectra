@@ -136,8 +136,12 @@ RDLogger.DisableLog("rdApp.*")  # analogs that fail to sanitize are skipped, wit
 # ---- Progress ----
 
 def _progress(sequence: Iterable, description: str) -> Iterable:
-    """`sequence`, shown on the console as a progress bar labeled `description`."""
-    return track(sequence, description=description, console=console, auto_refresh=console.is_terminal)
+    """`sequence`, shown on the console as a progress bar labeled `description`.
+
+    The bar refreshes on its own thread: refreshed at every step instead,
+    a fast loop like Expanding's hangs Kaggle's notebook.
+    """
+    return track(sequence, description=description, console=console)
 
 
 # ---- Data ----
