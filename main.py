@@ -356,6 +356,14 @@ def _substituent_mass(smiles: str) -> float:
     return _formula_mass(capped) - 2 * MONOISOTOPIC_MASSES["H"]
 
 
+def _mass_shift(modification: Modification | None) -> float:
+    """Mass a molecule gains by a modification, e.g. -14.0157 for losing a methyl; 0 for none."""
+    if modification is None:
+        return 0.0
+    name, sign = modification
+    return sign * _substituent_mass(SUBSTITUENTS[name])
+
+
 def _gained(parent: Chem.Mol, group: Chem.Mol) -> Iterator[tuple[Chem.RWMol, int]]:
     """`parent` with `group`, bonded through its first atom, in place of a hydrogen at each atom holding one.
 
@@ -472,9 +480,9 @@ def _matchers(train: pd.DataFrame) -> dict[Modification | None, list[Matcher]]:
     """
     masses = _molecule_masses(train)
     matchers = {None: [_precursor_mz_matcher(train), _molecule_mass_matcher(masses)]}
-    for name, smiles in SUBSTITUENTS.items():
+    for name in SUBSTITUENTS:
         for sign in (1, -1):
-            matchers[name, sign] = [_molecule_mass_matcher(masses, sign * _substituent_mass(smiles))]
+            matchers[name, sign] = [_molecule_mass_matcher(masses, _mass_shift((name, sign)))]
     return matchers
 
 
