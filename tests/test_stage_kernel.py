@@ -33,7 +33,8 @@ def _stage(tmp_path, policy=None, ranker=None):
     notebook = json.loads((stage_dir / "main.ipynb").read_text())
     working_dir = tmp_path / "working"
     working_dir.mkdir()
-    subprocess.run([sys.executable, "-c", notebook["cells"][0]["source"]], cwd=working_dir, check=True)
+    subprocess.run([sys.executable, "-"], input=notebook["cells"][0]["source"], text=True,
+                   cwd=working_dir, check=True)
     return result, stage_dir, ranker_dir, working_dir
 
 
