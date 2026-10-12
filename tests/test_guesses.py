@@ -141,22 +141,25 @@ def test_analogs_can_lose_a_substituent():
     assert _guessed(train, [0], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)]) == [Chem.CanonSmiles(APIGENIN[0])]
 
 
-def test_analogs_follow_the_library_matches():
-    """Biochanin A, an isomer of acacetin, comes before apigenin's methyl analogs, though acacetin's spectrum is most
-    like apigenin's"""
+def test_analogs_rank_with_the_library_matches():
+    """Apigenin's methyl analogs, acacetin among them, come before biochanin A, an isomer of acacetin whose spectrum
+    shares no peak with acacetin's, as apigenin's spectrum moved a methyl up shares three"""
     train = [(APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM), (BIOCHANIN_A, "[M+H]+", 285.0757, BIOCHANIN_A_SPECTRUM)]
     guesses = _guessed(train, [0, 1], [("[M+H]+", 285.0757, ACACETIN_SPECTRUM)])
-    assert guesses == [BIOCHANIN_A[0]] + _analog_smiles(APIGENIN[0], ("methyl", 1))
+    assert guesses == _analog_smiles(APIGENIN[0], ("methyl", 1)) + [BIOCHANIN_A[0]]
     assert Chem.CanonSmiles(ACACETIN[0]) in guesses
 
 
-def test_analogs_never_displace_library_matches():
-    """Thirty flavonoids of apigenin's mass fill its 25 guesses, though luteolin, an oxygen heavier, has a spectrum
-    more like apigenin's"""
+def test_analogs_displace_library_matches_less_like_the_molecule():
+    """Luteolin's analogs an oxygen lighter, apigenin among them, come before thirty flavonoids of apigenin's mass,
+    as luteolin's spectrum moved an oxygen down is more like apigenin's than theirs are"""
     train = [(flavonoid, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM) for flavonoid in FLAVONOIDS]
     train += [(LUTEOLIN, "[M+H]+", 287.0550, LUTEOLIN_SPECTRUM)]
     guesses = _guessed(train, range(31), [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)])
-    assert guesses == [smiles for smiles, _, _ in FLAVONOIDS[:25]]
+    analogs = dict(_analogs(LUTEOLIN[0], ("hydroxy", -1)))
+    flavonoids = [smiles for smiles, inchikey14, _ in FLAVONOIDS if inchikey14 not in analogs.values()]
+    assert guesses == list(analogs) + flavonoids[:25 - len(analogs)]
+    assert Chem.CanonSmiles(APIGENIN[0]) in guesses
 
 
 def test_guesses_at_most_25_analogs():

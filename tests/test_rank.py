@@ -57,6 +57,7 @@ APIGENIN_HIGH_ENERGY = {65.0386: 0.5, 91.0542: 1.0, 119.0491: 0.3}
 GENISTEIN_SPECTRUM = {153.0182: 0.35, 215.0703: 1.0, 271.0601: 0.6}
 GENISTEIN_LOW_ENERGY = {153.0182: 0.1, 215.0703: 0.15, 271.0601: 1.0}
 BAICALEIN_SPECTRUM = {123.0077: 1.0, 253.0495: 0.4, 271.0601: 0.2}
+ACACETIN_SPECTRUM = {133.0648: 0.4, 153.0182: 1.0, 285.0757: 0.3}  # apigenin's A ring, and its B ring with a methyl
 CREATININE_SPECTRUM = {44.0495: 0.6, 86.0713: 1.0, 114.0662: 0.4}
 CREATININE_LOW_ENERGY = {86.0713: 0.2, 114.0662: 1.0}
 FLAVONOID_FRAGMENTS = {119.0491: 0.45, 153.0182: 1.0}
@@ -75,7 +76,8 @@ def _peaks(spectra):
 
 def _guesses(row_groups, molecules, **options):
     """Each molecule's SMILES ranked exactly as main ranks them, with any of _rank's options, from train row groups
-    of ((normalized_smiles, inchikey14), spectrum) rows and {molecule_id: (spectra, shortlisted train rows)}"""
+    of ((normalized_smiles, inchikey14), spectrum) rows and {molecule_id: (spectra, train rows shortlisted as they
+    are)}"""
     train = [molecule for row_group in row_groups for molecule, _ in row_group]
     test = pd.DataFrame(
         [(molecule_id, spectrum) for molecule_id, (spectra, _) in molecules.items() for spectrum in spectra],
@@ -86,10 +88,10 @@ def _guesses(row_groups, molecules, **options):
         pd.Categorical([inchikey14 for _, inchikey14 in train]).codes,
         _vectors(_peaks(test["spectrum"])),
         test.groupby("molecule_id", sort=False).indices,
-        {molecule_id: np.array(shortlist, dtype=int) for molecule_id, (_, shortlist) in molecules.items()},
+        {molecule_id: {None: np.array(shortlist, dtype=int)} for molecule_id, (_, shortlist) in molecules.items()},
         **options,
     )
-    return {molecule_id: [train[row][0] for row in rows] for molecule_id, rows in ranked.items()}
+    return {molecule_id: [train[row][0] for row, _ in pairs] for molecule_id, pairs in ranked.items()}
 
 
 def _ranked(train, spectra, shortlist):
@@ -163,6 +165,19 @@ def test_ranks_a_chunk_of_molecules_at_a_time():
         "m_004d06": [GENISTEIN[0], APIGENIN[0]],
         "m_005e53": [BAICALEIN[0], GENISTEIN[0]],
     }
+
+
+def test_ranks_a_parent_by_its_spectrum_moved_by_the_modification():
+    """Apigenin ranks higher for acacetin's spectrum as the parent of methyl analogs than as it is, its spectrum moved
+    a methyl up being more like that of acacetin, its 4'-methyl ether"""
+    ranked = _rank(
+        partial(_row_vectors, [_peaks([APIGENIN_SPECTRUM])]),
+        np.array([0]),
+        _vectors(_peaks([ACACETIN_SPECTRUM])),
+        {"m_0014ef": np.array([0])},
+        {"m_0014ef": {None: np.array([0]), ("methyl", 1): np.array([0])}},
+    )
+    assert ranked == {"m_0014ef": [(0, ("methyl", 1)), (0, None)]}
 
 
 def test_dot_products_match_the_sparse_product():

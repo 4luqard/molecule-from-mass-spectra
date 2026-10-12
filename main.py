@@ -9,10 +9,11 @@ are shortlisted by each condition separately and the lists merged:
 - of a molecule, under any adduct, whose formula's mass is within
   MZ_TOLERANCE_PCT percent of the molecule's total mass, which its adducts
   and precursor m/z give.
-The guesses they leave go to analogs of train molecules that would have that
-mass with one of the SUBSTITUENTS gained or lost in place of a hydrogen,
-ranked by those molecules' own spectra. A molecule with no guess gets TOP_K
-random train molecules instead.
+Analogs of train molecules that would have that mass with one of the
+SUBSTITUENTS gained or lost in place of a hydrogen rank among them, by spectra
+predicted from those molecules' by fixed transfer, half of each peak moved by
+the substituent's mass. A molecule with no guess gets TOP_K random train
+molecules instead.
 
 With FITTED_RANKER, the candidates are instead merged by the competition's
 identity and ranked by the policy scripts/train_ranker.py fits offline
@@ -46,7 +47,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import lru_cache, partial
-from itertools import chain, repeat
+from itertools import repeat
 from pathlib import Path
 
 # Bound both numerical kernels and metric workers to the local CPU budget.
@@ -714,52 +715,85 @@ def _chunks(shortlists: dict[str, np.ndarray], size: int) -> Iterator[dict[str, 
         yield chunk
 
 
+Ranking = list[tuple[int, Modification | None]]  # train rows, best first, and the modification shortlisting each
+
+
+def _molecule_ranking(
+    vectors: sparse.csr_matrix,
+    rows: np.ndarray,
+    inchikey14: np.ndarray,
+    queries: sparse.csr_matrix,
+    spectra: dict[str, np.ndarray],
+    molecule_id: str,
+    shortlists: dict[Modification | None, np.ndarray],
+) -> Ranking:
+    """Ranks one molecule's shortlisted train molecules, as they are and as parents of analogs, by spectral cosine.
+
+    A train molecule scores the best cosine similarity between any of its
+    shortlisted spectra, _transferred by the mass the modification
+    shortlisting it shifts, and any of the molecule's spectra. Each
+    modification keeps its TOP_K best train molecules, one per InChIKey14,
+    and they all rank together, ties going in the order of `shortlists`.
+
+    Args:
+        vectors: _vectors of `rows`, row for row.
+        rows: Every shortlisted train row ranked with the molecule, ascending and once.
+        inchikey14: InChIKey14 code of every train row.
+        queries: _vectors of the test spectra.
+        spectra: Each molecule's rows in `queries`.
+        molecule_id: The molecule ranked.
+        shortlists: The molecule's shortlisted train rows, ascending, by modification.
+    """
+    scored = []
+    for modification, shortlist in shortlists.items():
+        candidates = _transferred(vectors[np.searchsorted(rows, shortlist)], _mass_shift(modification))
+        scores = _similarities(candidates, shortlist, queries, spectra, {molecule_id: shortlist})[molecule_id]
+        scored += zip(*_best(inchikey14, shortlist, scores), repeat(modification))
+    return [(row, modification) for row, _, modification in sorted(scored, key=lambda pair: -pair[1])]
+
+
 def _rank(
     row_vectors: RowVectors,
     inchikey14: np.ndarray,
     queries: sparse.csr_matrix,
     spectra: dict[str, np.ndarray],
-    shortlists: dict[str, np.ndarray],
+    shortlists: dict[str, dict[Modification | None, np.ndarray]],
     chunk_rows: int = RANK_ROWS,
-) -> dict[str, np.ndarray]:
-    """Ranks each molecule's shortlisted train molecules by spectral cosine similarity.
+) -> dict[str, Ranking]:
+    """Ranks each molecule's shortlisted train molecules, as they are and as parents of analogs, by spectral cosine.
 
-    A train molecule scores the best cosine similarity between any of its
-    shortlisted spectra and any of the molecule's spectra. Molecules are
-    ranked a chunk of at most `chunk_rows` shortlisted rows at a time, and
-    each shortlisted train spectrum is embedded once per chunk, however many
-    of its molecules shortlist it.
+    Each molecule is ranked by _molecule_ranking. Molecules are ranked a
+    chunk of at most `chunk_rows` shortlisted rows at a time, and each
+    shortlisted train spectrum is embedded once per chunk, however many of
+    its molecules shortlist it.
 
     Args:
         row_vectors: _vectors of train rows.
         inchikey14: InChIKey14 code of every train row.
         queries: _vectors of the test spectra.
         spectra: Each molecule's rows in `queries`.
-        shortlists: Each molecule's shortlisted train rows, ascending.
+        shortlists: Each molecule's shortlisted train rows, ascending, by modification.
         chunk_rows: Most shortlisted rows ranked at once.
 
     Returns:
-        Each molecule's TOP_K best train rows, one per InChIKey14 and best
-        first; empty for an empty shortlist.
+        Each molecule's Ranking; empty for empty shortlists.
     """
+    merged = {
+        molecule_id: np.unique(np.concatenate([np.empty(0, dtype=np.int64), *lists.values()]))
+        for molecule_id, lists in shortlists.items()
+    }
     ranked = {}
-    for chunk in _chunks(shortlists, chunk_rows):
+    for chunk in _chunks(merged, chunk_rows):
         rows = np.unique(np.concatenate([np.empty(0, dtype=np.int64), *chunk.values()]))
-        scores = _similarities(row_vectors(rows), rows, queries, spectra, chunk)
-        ranked.update({
-            molecule_id: _best(inchikey14, shortlist, scores[molecule_id])[0]
-            for molecule_id, shortlist in chunk.items()
-        })
+        vectors = row_vectors(rows)
+        for molecule_id in _progress(chunk, "Ranking"):  # once embedded, as Kaggle's rich cannot nest the bars
+            ranked[molecule_id] = _molecule_ranking(
+                vectors, rows, inchikey14, queries, spectra, molecule_id, shortlists[molecule_id]
+            )
     return ranked
 
 
 # ---- Guesses ----
-
-def _holds(rows: np.ndarray, row: int) -> bool:
-    """Whether the ascending `rows` hold `row`."""
-    position = np.searchsorted(rows, row)
-    return position < len(rows) and rows[position] == row
-
 
 def _candidates(smiles: str, inchikey14: str, modification: Modification | None) -> Iterator[tuple[str, str]]:
     """A shortlisted molecule as it is, for no modification, or else its analogs, as SMILES and InChIKey14."""
@@ -769,15 +803,12 @@ def _candidates(smiles: str, inchikey14: str, modification: Modification | None)
         yield from _analogs(smiles, modification)
 
 
-def _expanded(
-    train: pd.DataFrame, rows: np.ndarray, shortlists: dict[Modification | None, np.ndarray]
-) -> Iterator[tuple[str, str]]:
-    """A molecule's candidates from its ranked rows, each as it is or as analogs, as the shortlists holding it say.
+def _expanded(train: pd.DataFrame, ranking: Ranking) -> Iterator[tuple[str, str]]:
+    """A molecule's candidates from its ranked rows, each as it is or as analogs, as the modification with it says.
 
     Args:
         train: Every train spectrum, with TRAIN_COLUMNS.
-        rows: The molecule's ranked train rows, best first.
-        shortlists: The molecule's shortlisted train rows, ascending, by modification.
+        ranking: The molecule's Ranking.
 
     Returns:
         Each candidate's SMILES and InChIKey14, best first; the analogs of a
@@ -787,8 +818,7 @@ def _expanded(
     smiles, inchikey14 = train["normalized_smiles"], train["inchikey14"]
     return (
         candidate
-        for row in rows
-        for modification, shortlist in shortlists.items() if _holds(shortlist, row)
+        for row, modification in ranking
         for candidate in _candidates(smiles.iat[row], inchikey14.iat[row], modification)
     )
 
@@ -810,12 +840,12 @@ def _legacy_guesses(
     queries: sparse.csr_matrix,
     row_vectors: RowVectors,
 ) -> dict[str, list[str]]:
-    """Guesses each molecule's shortlisted library molecules ranked by spectral cosine similarity, then their analogs.
+    """Guesses each molecule's shortlisted library molecules and their analogs, ranked together by spectral cosine.
 
     A library molecule is shortlisted as it is, or as the parent of analogs,
-    gaining or losing one of the SUBSTITUENTS, that would match. Analogs only
-    fill the guesses the molecules shortlisted as they are leave, in the rank
-    of their parents among the parents. A molecule with no guess gets TOP_K
+    gaining or losing one of the SUBSTITUENTS, that would match. Analogs rank
+    among the molecules shortlisted as they are by their parents' spectra
+    _transferred by the mass they gain. A molecule with no guess gets TOP_K
     random library molecules instead.
 
     Args:
@@ -836,24 +866,11 @@ def _legacy_guesses(
         }
         for molecule_id, molecule_spectra in _progress(by_molecule, "Shortlisting")
     }
-    analog_lists = {
-        molecule_id: {modification: rows for modification, rows in lists.items() if modification is not None}
-        for molecule_id, lists in shortlists.items()
-    }
     inchikey14 = train["inchikey14"].cat.codes.to_numpy()
-    ranked = _rank(row_vectors, inchikey14, queries, by_molecule.indices, {
-        molecule_id: lists[None] for molecule_id, lists in shortlists.items()
-    })
-    parents = _rank(row_vectors, inchikey14, queries, by_molecule.indices, {  # only where guesses are left to fill
-        molecule_id: np.unique(np.concatenate(list(analog_lists[molecule_id].values())))
-        for molecule_id, rows in ranked.items() if len(rows) < TOP_K
-    })
+    ranked = _rank(row_vectors, inchikey14, queries, by_molecule.indices, shortlists)
     expanded = {
-        molecule_id: _distinct(chain(
-            _expanded(train, rows, {None: shortlists[molecule_id][None]}),
-            _expanded(train, parents.get(molecule_id, []), analog_lists[molecule_id]),
-        ))
-        for molecule_id, rows in _progress(ranked.items(), "Expanding")
+        molecule_id: _distinct(_expanded(train, ranking))
+        for molecule_id, ranking in _progress(ranked.items(), "Expanding")
     }
 
     molecules = library.drop_duplicates("inchikey14")["normalized_smiles"]
