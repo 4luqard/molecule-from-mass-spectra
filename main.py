@@ -91,6 +91,7 @@ TOP_K = 25  # most guesses the competition accepts per molecule
 MZ_TOLERANCE_PCT = 0.001  # percent of the m/z or mass matched, i.e. 10 ppm
 BIN_WIDTH = 0.01  # m/z width of the fragment bins spectra are compared in
 N_BINS = round(5_000 / BIN_WIDTH)  # past every train fragment; heavier ones share the last bin
+SHIFTED_SHARE = 0.5  # share of each parent peak's intensity fixed transfer moves by its analogs' mass shift
 BATCH_ROWS = 16_384  # train spectra per slice, bounding the memory of a slice
 RANK_ROWS = 1_000_000  # most shortlisted train rows ranked at once, bounding the memory ranking takes
 SIMILARITY_PAIRS = 250_000  # bound pair-index arrays even when a query has many replicate spectra
@@ -206,6 +207,94 @@ def _vectors(peaks: pa.Table) -> sparse.csr_matrix:
     vectors.sum_duplicates()  # peaks sharing a bin add up
     vectors.data /= np.repeat(sparse.linalg.norm(vectors, axis=1), np.diff(vectors.indptr))
     return vectors
+
+
+@numba.njit(cache=True, nogil=True)
+def _transfer_row(indices, data, start, stop, offset, weights, out_indices, out_data, out):
+    """Merges a CSR row's bins, as they are and moved `offset` and `offset` + 1 bins, in ascending bin order.
+
+    Each copy of a bin holds its value squared times the copy's weight, and
+    copies sharing a bin add up; bins outside [0, N_BINS) are dropped.
+
+    Returns:
+        How many bins the merged row holds, written from out_indices[out]
+        and out_data[out] on when they have room for them.
+    """
+    kept, moved, spread, count = start, start, start, 0
+    while kept < stop or moved < stop or spread < stop:
+        bin_ = N_BINS + abs(offset) + 2  # past every bin a copy can reach
+        if kept < stop:
+            bin_ = indices[kept]
+        if moved < stop and indices[moved] + offset < bin_:
+            bin_ = indices[moved] + offset
+        if spread < stop and indices[spread] + offset + 1 < bin_:
+            bin_ = indices[spread] + offset + 1
+        intensity = np.float32(0)
+        if kept < stop and indices[kept] == bin_:
+            intensity += weights[0] * data[kept] * data[kept]
+            kept += 1
+        if moved < stop and indices[moved] + offset == bin_:
+            intensity += weights[1] * data[moved] * data[moved]
+            moved += 1
+        if spread < stop and indices[spread] + offset + 1 == bin_:
+            intensity += weights[2] * data[spread] * data[spread]
+            spread += 1
+        if 0 <= bin_ < N_BINS:
+            if out + count < len(out_indices):
+                out_indices[out + count] = bin_
+                out_data[out + count] = intensity
+            count += 1
+    return count
+
+
+@numba.njit(cache=True, nogil=True, parallel=True)
+def _csr_transferred(indptr, indices, data, offset, weights):
+    """_transferred on raw CSR arrays: each row's merged bins counted, then written and made a unit vector."""
+    lengths = np.zeros(len(indptr) - 1, dtype=np.int64)
+    no_indices, no_data = np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+    for row in numba.prange(len(lengths)):
+        lengths[row] = _transfer_row(
+            indices, data, indptr[row], indptr[row + 1], offset, weights, no_indices, no_data, 0
+        )
+    out_indptr = np.zeros(len(lengths) + 1, dtype=np.int64)
+    out_indptr[1:] = np.cumsum(lengths)
+    out_indices = np.empty(out_indptr[-1], dtype=np.int32)
+    out_data = np.empty(out_indptr[-1], dtype=np.float32)
+    for row in numba.prange(len(lengths)):
+        start, stop = out_indptr[row], out_indptr[row + 1]
+        _transfer_row(indices, data, indptr[row], indptr[row + 1], offset, weights, out_indices, out_data, start)
+        total = np.float32(0)
+        for entry in range(start, stop):
+            total += out_data[entry]
+        for entry in range(start, stop):
+            out_data[entry] = np.sqrt(out_data[entry] / total)
+    return out_data, out_indices, out_indptr
+
+
+def _transferred(vectors: sparse.csr_matrix, shift: float) -> sparse.csr_matrix:
+    """Predicts _vectors of analogs from their parents' by fixed transfer, for analogs `shift` Da heavier.
+
+    An analog keeps 1 - SHIFTED_SHARE of each of its parent's peaks in place,
+    for the fragments without the modified site, and moves SHIFTED_SHARE by
+    `shift`, for the fragments with it. A bin moved by a fraction of a bin is
+    shared by the two bins it overlaps as much as it overlaps each.
+    Intensities sharing a bin add up, and bins moved past either end drop.
+
+    Args:
+        vectors: _vectors of the parents' spectra.
+        shift: Mass the analogs gain; with none, `vectors` are their spectra.
+
+    Returns:
+        A len(vectors) x N_BINS matrix, one row per spectrum.
+    """
+    if not shift:
+        return vectors
+    offset, fraction = divmod(shift / BIN_WIDTH, 1)
+    weights = np.array([1 - SHIFTED_SHARE, SHIFTED_SHARE * (1 - fraction), SHIFTED_SHARE * fraction], dtype=np.float32)
+    arrays = _csr_transferred(
+        vectors.indptr.astype(np.int64, copy=False), vectors.indices, vectors.data, int(offset), weights
+    )
+    return sparse.csr_matrix(arrays, shape=vectors.shape)
 
 
 def _row_vectors(row_groups: Iterable[pa.Table], rows: np.ndarray) -> sparse.csr_matrix:
