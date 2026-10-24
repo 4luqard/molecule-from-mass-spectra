@@ -219,11 +219,11 @@ def _formulas(low: float, high: float, bounds: np.ndarray) -> tuple[np.ndarray, 
         capacity *= 4
 
 
-def _windows(masses: np.ndarray) -> list[list[float]]:
-    """The WINDOW_PPM windows around `masses`, overlapping ones merged."""
+def _windows(masses: np.ndarray, window_ppm: float = WINDOW_PPM) -> list[list[float]]:
+    """The `window_ppm` windows around `masses`, overlapping ones merged."""
     merged = []
     for mass in np.sort(masses):
-        low, high = mass * (1 - WINDOW_PPM * 1e-6), mass * (1 + WINDOW_PPM * 1e-6)
+        low, high = mass * (1 - window_ppm * 1e-6), mass * (1 + window_ppm * 1e-6)
         if merged and low <= merged[-1][1]:
             merged[-1][1] = max(merged[-1][1], high)
         else:
@@ -231,9 +231,10 @@ def _windows(masses: np.ndarray) -> list[list[float]]:
     return merged
 
 
-def _candidates(masses: np.ndarray, bounds: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Every formula within WINDOW_PPM of any of `masses`, and whether each passes the golden rules."""
-    parts = [_formulas(low, high, bounds) for low, high in _windows(masses)]
+def _candidates(masses: np.ndarray, bounds: np.ndarray, window_ppm: float = WINDOW_PPM
+                ) -> tuple[np.ndarray, np.ndarray]:
+    """Every formula within `window_ppm` of any of `masses`, and whether each passes the golden rules."""
+    parts = [_formulas(low, high, bounds) for low, high in _windows(masses, window_ppm)]
     return np.concatenate([counts for counts, _ in parts]), np.concatenate([golden for _, golden in parts])
 
 
@@ -528,8 +529,8 @@ def _train_data(data_dir: Path) -> TrainData:
     )
 
 
-def _libraries(data: TrainData) -> dict[int, dict]:
-    """Library of each fold: the other folds, as main.py's CV guesses from them.
+def _libraries(data: TrainData, folds: tuple[int, ...] = tuple(range(main.N_FOLDS))) -> dict[int, dict]:
+    """Library of each of `folds`: the other folds, as main.py's CV guesses from them; fold -1, the holdout, gets all.
 
     Returns:
         Per fold, the "bounds" formulas are enumerated within, the sorted
@@ -537,7 +538,7 @@ def _libraries(data: TrainData) -> dict[int, dict]:
         "offsets" of each instrument and ion mode group.
     """
     libraries = {}
-    for fold in range(main.N_FOLDS):
+    for fold in folds:
         library_rows = np.flatnonzero((data.folds != -1) & (data.folds != fold))
         rows = library_rows[data.formula_codes[library_rows] >= 0]
         rows = rows[data.formula_usable[data.formula_codes[rows]]]
