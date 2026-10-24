@@ -45,12 +45,18 @@ ION_ELEMENTS = (*ffm.ELEMENTS, "Na", "K")  # an ion's atoms: its formula's, and 
 ION_COLUMN = {element: column for column, element in enumerate(ION_ELEMENTS)}
 ION_HILL_ORDER = ("C", "H", "Br", "Cl", "F", "I", "K", "N", "Na", "O", "P", "S")
 ION_MASSES = np.array([main.MONOISOTOPIC_MASSES[element] for element in ION_ELEMENTS])
+PROTON = main.MONOISOTOPIC_MASSES["H"] - main.ELECTRON_MASS  # Da
 HIGH_RESOLUTION = ("timsTOF", "Orbitrap/FT", "Q-TOF/TOF")  # families whose fragment m/z can name a formula
 MAX_READ_MASS = 1_000.0  # Da; heavier molecules' parts take minutes each to search, so their spectra are not read
 PEAKS_PER_SPECTRUM = 10  # most intense fragment peaks checked per spectrum
 MIN_INTENSITY = 0.01  # share of the base peak below which a peak is left out as noise
 PRECURSOR_GAP = 0.9  # Da; a peak this close to the precursor m/z or above it is the precursor, its isotope or noise
 ISOTOPE_SHIFTS = np.array([1.0033548, 1.9970499, 1.9979534, 1.9957959])  # Da above the lightest: 13C, 37Cl, 81Br, 34S
+CANDIDATE_PPM = 15.0  # candidates lie within this of a molecule's masses; 10 ppm missed 1 in 50 formulas
+MISREADS = np.array([PROTON, -PROTON, -ISOTOPE_SHIFTS[1], -ISOTOPE_SHIFTS[2]])  # Da a pooled mass may be off by:
+# an adduct read a proton off, or a precursor picked at its 37Cl or 81Br isotope peak
+BOUND_FLOORS = np.array([0, 0, 15, 33, 3, 4, 9, 3, 2, 3])  # least atoms of each ffm.ELEMENTS candidates may hold,
+# past the library's 99.9% bounds, which left out formulas such as C10H16N5O12P3 and C11H11Br2N5O
 ISOTOPE_SHARE = 0.5  # a peak an isotope shift above one holding this share of its intensity is that one's isotope
 LOSS_RANGE = (0.9, 180.0)  # Da, gaps between fragment peaks read as neutral losses: an H atom up to past a hexose's 162
 FRAGMENT, LOSS = 0, 1  # kinds of evidence: a fragment peak, or the gap between two
@@ -80,6 +86,7 @@ VARIANTS = {  # evidence each ranking reads (kinds, top peaks per spectrum) and 
     "both_top5": ((FRAGMENT, LOSS), 5, KEEP_SHARE),
     "both_keep90": ((FRAGMENT, LOSS), PEAKS_PER_SPECTRUM, 0.90),
     "both_keep99": ((FRAGMENT, LOSS), PEAKS_PER_SPECTRUM, 0.99),
+    "both_keep995": ((FRAGMENT, LOSS), PEAKS_PER_SPECTRUM, 0.995),
 }
 SETUPS = ("", "_calibrated")  # ranked from the pooled mass as given, and with the instrument's offset removed
 SETS = ("golden", "library")  # candidates: formulas passing the golden rules; formulas the library holds
@@ -445,13 +452,12 @@ def _true_gaps(group: pd.DataFrame, peaks: Peaks, tolerances: dict, ions: dict, 
                true_key: int) -> dict[str, float]:
     """How far below the best golden candidate's score a molecule's own formula scores, per VARIANTS kept by share.
 
-    Candidates are those within WINDOW_PPM of the calibrated pooled mass.
+    Candidates are those _candidates lists from the calibrated masses.
     Empty when the formula is not among them or no spectrum is read.
     """
     read = _read(group, peaks, tolerances, ions, genuine, library, true_key)
     candidates, items = read["candidates"], read["items"]
-    pooled = candidates["pooled"]["_calibrated"]
-    members = candidates["golden"] & (np.abs(candidates["mass"] - pooled) / pooled * 1e6 <= ffm.WINDOW_PPM)
+    members = candidates["golden"] & candidates["listed"]["_calibrated"]
     true = candidates["true"]
     if true < 0 or not members[true] or not len(read["molecules"]):
         return {}
@@ -609,24 +615,38 @@ def _strict(misses: np.ndarray, members: np.ndarray, true: int, name: str) -> di
 
 
 def _candidates(group: pd.DataFrame, library: dict, true_key: int) -> dict:
-    """The formulas within WINDOW_PPM of a molecule's pooled mass, as given and calibrated, that any SETS holds.
+    """The formulas a molecule's masses allow, as given and calibrated, that any SETS holds.
+
+    A formula is listed when it lies within CANDIDATE_PPM of the spectra's
+    pooled mass, of any one spectrum's mass, or of the pooled mass off by one
+    of MISREADS. Its atoms are bounded by the library's bounds, raised to
+    BOUND_FLOORS.
 
     Returns:
         The "pooled" mass of each of SETUPS, and per candidate its "counts",
-        "mass", membership of each of SETS, and "true", the true formula's
-        candidate, -1 if none.
+        "mass", membership of each of SETS, whether it is "listed" from each
+        setup's masses, and "true", the true formula's candidate, -1 if none.
     """
     masses = group["mass"].to_numpy()
     calibrated = masses * (1 - library["offsets"][group["offset_group"].to_numpy()] * 1e-6)
     pooled = dict(zip(SETUPS, (float(np.median(masses)), float(np.median(calibrated)))))
-    counts, golden = ffm._candidates(np.array(list(pooled.values())), library["bounds"])
+    centers = {setup: np.concatenate([[pooled[setup]], spectra, pooled[setup] + MISREADS])
+               for setup, spectra in zip(SETUPS, (masses, calibrated))}
+    counts, golden = ffm._candidates(np.concatenate(list(centers.values())),
+                                     np.maximum(library["bounds"], BOUND_FLOORS), CANDIDATE_PPM)
     keys = counts.astype(np.int64) @ ffm.KEY_WEIGHTS
     known = np.isin(keys, library["keys"])
     held = golden | known
-    keys = keys[held]
-    return {"pooled": pooled, "counts": counts[held], "mass": counts[held] @ ffm.ELEMENT_MASSES,
-            "golden": golden[held], "library": known[held],
+    keys, counts = keys[held], counts[held]
+    candidate_masses = counts @ ffm.ELEMENT_MASSES
+    return {"pooled": pooled, "counts": counts, "mass": candidate_masses, "golden": golden[held],
+            "library": known[held], "listed": {setup: _near(candidate_masses, centers[setup]) for setup in SETUPS},
             "true": int(np.flatnonzero(keys == true_key)[0]) if (keys == true_key).any() else -1}
+
+
+def _near(masses: np.ndarray, centers: np.ndarray) -> np.ndarray:
+    """Whether each of `masses` lies within CANDIDATE_PPM of any of `centers`."""
+    return (np.abs(masses[:, None] - centers[None, :]) <= centers[None, :] * CANDIDATE_PPM * 1e-6).any(axis=1)
 
 
 def _read(group: pd.DataFrame, peaks: Peaks, tolerances: dict, ions: dict, genuine: dict, library: dict,
@@ -667,7 +687,7 @@ def _evaluate(group: pd.DataFrame, peaks: Peaks, tolerances: dict, ions: dict, g
     by_energy = []
     for setup, pooled in candidates["pooled"].items():
         mass_errors = np.abs(candidates["mass"] - pooled) / pooled * 1e6
-        inside = mass_errors <= ffm.WINDOW_PPM
+        inside = candidates["listed"][setup]
         for name in SETS:
             members = candidates[name] & inside
             for variant, rule in rules.items():
@@ -741,7 +761,7 @@ def _example(group: pd.DataFrame, peaks: Peaks, tolerances: dict, ions: dict, ge
     candidates, items, errors, scores = read["candidates"], read["items"], read["errors"], read["scores"]
     pooled = candidates["pooled"]["_calibrated"]
     mass_errors = (pooled - candidates["mass"]) / candidates["mass"] * 1e6
-    members = candidates["golden"] & (np.abs(mass_errors) <= ffm.WINDOW_PPM)
+    members = candidates["golden"] & candidates["listed"]["_calibrated"]
     values = {variant: _values(errors, scores, items, *VARIANTS[variant])
               for variant in ("count_fragments", "count_losses", "both")}
     tiers, kept = _tiers(values["both"], rules["both"], members)
@@ -903,7 +923,7 @@ def run() -> dict:
     report = {
         "run": {"finished_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "seconds_ranking_wall": ranking_seconds, "seconds_ranking_summed": float(molecules["seconds"].sum()),
-                "threads": main.N_JOBS, "window_ppm": ffm.WINDOW_PPM, "peaks_per_spectrum": PEAKS_PER_SPECTRUM,
+                "threads": main.N_JOBS, "candidate_ppm": CANDIDATE_PPM, "peaks_per_spectrum": PEAKS_PER_SPECTRUM,
                 "min_intensity": MIN_INTENSITY, "loss_range": LOSS_RANGE, "isotope_share": ISOTOPE_SHARE,
                 "tolerance_quantile": TOLERANCE_QUANTILE, "calibration_sources_per_fold": CALIBRATION_SOURCES,
                 "decoys_per_side": DECOYS_PER_SIDE, "keep_share": KEEP_SHARE, "rules": rules,
