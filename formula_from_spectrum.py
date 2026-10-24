@@ -92,6 +92,9 @@ SETUPS = ("", "_calibrated")  # ranked from the pooled mass as given, and with t
 SETS = ("golden", "library")  # candidates: formulas passing the golden rules; formulas the library holds
 MAIN = "golden_both_calibrated"  # the ranking the report leads with
 BASELINE = "golden_mass_calibrated"  # formula_from_mass.py's best mass-only ranking
+LIST = "golden_both_keep995_calibrated"  # the formula list: candidates the spectra keep, losing almost no answer
+HOLDOUT_RANKINGS = ("golden_mass", "golden_mass_calibrated", "golden_both_calibrated", "golden_both_keep99_calibrated",
+                    LIST, "library_mass_calibrated")
 COMPARED = ("golden_mass_calibrated", "golden_count_both_calibrated", "golden_fragments_calibrated",
             "golden_losses_calibrated", "golden_both_calibrated", "library_mass_calibrated",
             "library_both_calibrated")
@@ -823,7 +826,7 @@ def _example_spectrum(group: pd.DataFrame, peaks: Peaks, tolerances: dict, ions:
 # ---- Report ----
 
 def _rows(data: ffm.TrainData, ions: dict) -> dict[str, np.ndarray]:
-    """Masks of train rows: "evaluated", "calibration", and "peak_by_peak", the molecule that artifact read."""
+    """Masks of train rows: "evaluated", "calibration", "holdout", and "peak_by_peak", that artifact's molecule."""
     with_mass = np.isfinite(data.mass) & (data.formula_codes >= 0)
     usable = with_mass.copy()
     usable[usable] = data.formula_usable[data.formula_codes[usable]]
@@ -836,7 +839,7 @@ def _rows(data: ffm.TrainData, ions: dict) -> dict[str, np.ndarray]:
     return {"evaluated": (data.places >= 0) & (data.places < ffm.EVALUATION_SOURCES) & with_mass,
             "calibration": ((data.places >= ffm.EVALUATION_SOURCES)
                             & (data.places < ffm.EVALUATION_SOURCES + CALIBRATION_SOURCES) & usable),
-            "peak_by_peak": peak_by_peak}
+            "holdout": (data.folds == -1) & with_mass, "peak_by_peak": peak_by_peak}
 
 
 def _molecule(data: ffm.TrainData, source: int, group: pd.DataFrame) -> dict:
@@ -849,6 +852,23 @@ def _molecule(data: ffm.TrainData, source: int, group: pd.DataFrame) -> dict:
             "library_name": group["library_name"].iat[0]}
 
 
+def _holdout(data: ffm.TrainData, spectra: pd.DataFrame, evaluate) -> dict:
+    """HOLDOUT_RANKINGS' _summary over the holdout molecules, ranked once with the library of all folds.
+
+    Everything they are ranked by was fixed on other molecules, and only
+    these totals are kept: no holdout molecule is written out or shown.
+    """
+    groups = [group for _, group in spectra.groupby("source", sort=True)]
+    with ThreadPoolExecutor(main.N_JOBS) as pool:
+        records = [record for record, _ in pool.map(evaluate, groups)]
+    frame = pd.DataFrame([{"usable": bool(data.formula_usable[group["formula"].iat[0]])} | record
+                          for group, record in zip(groups, records)])
+    scored = frame[frame["usable"]]
+    ffm._log(f"Ranked the {len(scored):,} holdout molecules; their formula is listed for "
+             f"{_summary(scored, LIST)['kept_true']:.3f} of them")
+    return {name: _summary(scored, name) for name in HOLDOUT_RANKINGS}
+
+
 def run() -> dict:
     """Ranks the evaluation molecules' formulas with their spectra and writes spectrum_report.json and its tables."""
     started = time.time()
@@ -858,10 +878,10 @@ def run() -> dict:
     data = ffm._train_data(data_dir)
     ffm._log(f"Read {len(data.train):,} train spectra; "
              f"{np.count_nonzero(data.folds == -1):,} holdout ones are left out")
-    libraries = ffm._libraries(data)
+    libraries = ffm._libraries(data, (*range(main.N_FOLDS), -1))
     ions = {adduct: _ion(adduct) for adduct in data.train["adduct"].cat.categories}
     masks = _rows(data, ions)
-    rows = np.flatnonzero(masks["evaluated"] | masks["calibration"] | masks["peak_by_peak"])
+    rows = np.flatnonzero(masks["evaluated"] | masks["calibration"] | masks["holdout"] | masks["peak_by_peak"])
     peaks = _peaks(data_dir, rows, data.mz)
     ffm._log(f"Kept {len(peaks.mzs):,} peaks of {len(rows):,} spectra that may be fragments")
     spectra = ffm._spectra(data, rows)
@@ -906,6 +926,7 @@ def run() -> dict:
     ranking_seconds = time.time() - ranking_started
     ffm._log(f"Ranked in {ranking_seconds:.1f} s on {main.N_JOBS} threads")
 
+    holdout = _holdout(data, spectra[masks["holdout"][rows]], evaluate)
     molecules = pd.DataFrame([_molecule(data, int(source), group) | record
                               for (source, group), (record, _) in zip(groups, results)])
     molecules["mass_bin"] = pd.cut(molecules["true_mass"], ffm.MASS_EDGES, right=False)
@@ -968,6 +989,7 @@ def run() -> dict:
         "heteroatoms": {ranking: float(scored.loc[scored[f"heteroatoms_{ranking}"] >= 0,
                                                   f"heteroatoms_{ranking}"].mean())
                         for ranking in ("true", *HETEROATOM_RANKINGS)},
+        "holdout": holdout,
         "examples": {},
     }
 
