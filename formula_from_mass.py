@@ -24,6 +24,7 @@ import math
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -91,11 +92,11 @@ def _parse(formulas: pd.Index) -> tuple[np.ndarray, np.ndarray]:
     return counts, usable & (counts < (1 << KEY_BITS)).all(axis=1)
 
 
-def _hill(counts: np.ndarray) -> str:
-    """A formula in Hill order, e.g. "C10H8ClN3O2"."""
+def _hill(counts: np.ndarray, column: dict[str, int] = COLUMN, order: tuple[str, ...] = HILL_ORDER) -> str:
+    """A formula in Hill order, e.g. "C10H8ClN3O2", from its counts of the elements `column` places."""
     return "".join(
         element + (str(count) if count > 1 else "")
-        for element in HILL_ORDER if (count := int(counts[COLUMN[element]]))
+        for element in order if (count := int(counts[column[element]]))
     )
 
 
@@ -131,8 +132,8 @@ def _is_golden(counts, ratio_low, ratio_high):
 
 
 @numba.njit(nogil=True)
-def _enumerate(low, high, bounds, masses, ratio_low, ratio_high, out, golden):
-    """Writes every formula over ELEMENTS with a mass in [low, high] Da and an integer RDBE >= 0 to `out`.
+def _enumerate(low, high, bounds, masses, ratio_low, ratio_high, out, golden, rdbe_floor, whole_rdbe):
+    """Writes every formula over ELEMENTS with a mass in [low, high] Da and an RDBE of at least rdbe_floor / 2 to `out`.
 
     Heteroatoms are looped heaviest first, each loop ending once the mass
     passes `high`; carbon is looped last, over only the counts some number of
@@ -146,7 +147,9 @@ def _enumerate(low, high, bounds, masses, ratio_low, ratio_high, out, golden):
         ratio_low: RATIO_LOW.
         ratio_high: RATIO_HIGH.
         out: Rows each formula's counts of ELEMENTS are written to.
-        golden: Set for each formula that also passes the golden rules.
+        golden: Set for each formula that also passes the golden rules; empty, and they are not checked.
+        rdbe_floor: Least twice the RDBE written: 0 for a neutral molecule, -1 for an ion.
+        whole_rdbe: Whether only whole RDBEs are written, as a closed-shell neutral molecule has.
 
     Returns:
         How many formulas were written, or -1 if more fit than `out` holds.
@@ -193,13 +196,14 @@ def _enumerate(low, high, bounds, masses, ratio_low, ratio_high, out, golden):
                                         last_h = min(bounds[1], math.floor((high - rest) / hydrogen))
                                         for h in range(first_h, last_h + 1):
                                             twice_rdbe = 2 * c + 2 + n + p - h - f - cl - br - i
-                                            if twice_rdbe < 0 or twice_rdbe % 2:
+                                            if twice_rdbe < rdbe_floor or (whole_rdbe and twice_rdbe % 2):
                                                 continue
                                             if written == len(out):
                                                 return -1
                                             for column, count in enumerate((c, h, n, o, p, s, f, cl, br, i)):
                                                 out[written, column] = count
-                                            golden[written] = _is_golden(out[written], ratio_low, ratio_high)
+                                            if len(golden):
+                                                golden[written] = _is_golden(out[written], ratio_low, ratio_high)
                                             written += 1
     return written
 
@@ -209,7 +213,7 @@ def _formulas(low: float, high: float, bounds: np.ndarray) -> tuple[np.ndarray, 
     capacity = CAPACITY
     while True:
         out, golden = np.empty((capacity, len(ELEMENTS)), np.int16), np.empty(capacity, np.bool_)
-        written = _enumerate(low, high, bounds, ELEMENT_MASSES, RATIO_LOW, RATIO_HIGH, out, golden)
+        written = _enumerate(low, high, bounds, ELEMENT_MASSES, RATIO_LOW, RATIO_HIGH, out, golden, 0, True)
         if written >= 0:
             return out[:written], golden[:written]
         capacity *= 4
@@ -313,23 +317,24 @@ def _read_train(data_dir: Path) -> pd.DataFrame:
 
 
 def _split(n_rows: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Each train row's source, CV fold (-1 for the holdout) and whether it is an evaluation molecule's.
+    """Each train row's source, CV fold and the place of its source in that fold, both -1 for the holdout.
 
     The sources are main._cached_train_sources' array; main._splits splits
-    them as main.py's validation does.
+    them as main.py's validation does. A fold's first EVALUATION_SOURCES
+    sources are its evaluation molecules.
     """
     sources = np.load(io.BytesIO(lzma.decompress(SOURCES_PATH.read_bytes())))
     if len(sources) != n_rows:
         raise ValueError(f"{len(sources):,} sources for {n_rows:,} train rows")
     holdout, folds = main._splits(sources, np.random.default_rng(main.SEED))
     fold_of = np.full(sources.max() + 1, -1)
-    evaluated = np.zeros(sources.max() + 1, dtype=bool)
+    place = np.full(sources.max() + 1, -1)
     for fold, fold_sources in enumerate(folds):
         fold_of[fold_sources] = fold
-        evaluated[fold_sources[:EVALUATION_SOURCES]] = True
-    if evaluated[holdout].any() or (fold_of[holdout] != -1).any():
-        raise AssertionError("An evaluation source is in the holdout")
-    return sources, fold_of[sources], evaluated[sources]
+        place[fold_sources] = np.arange(len(fold_sources))
+    if (place[holdout] != -1).any() or (fold_of[holdout] != -1).any():
+        raise AssertionError("A holdout source is in a fold")
+    return sources, fold_of[sources], place[sources]
 
 
 def _adduct_lines(adducts: pd.Index) -> tuple[np.ndarray, np.ndarray]:
@@ -467,64 +472,114 @@ def _check_peak_by_peak_ion() -> float:
     return error
 
 
+@dataclass(frozen=True)
+class TrainData:
+    """train's metadata and what is derived from it; arrays named formula_* are per formula, the rest per row."""
+
+    train: pd.DataFrame  # META_COLUMNS, CATEGORIES as categoricals
+    sources: np.ndarray
+    folds: np.ndarray  # CV fold, -1 for the holdout
+    places: np.ndarray  # place of the row's source in its fold, -1 for the holdout
+    formulas: pd.Index
+    formula_codes: np.ndarray  # -1 for a row without a formula
+    formula_counts: np.ndarray
+    formula_usable: np.ndarray
+    formula_keys: np.ndarray  # -1 for an unusable formula
+    formula_masses: np.ndarray
+    mz: np.ndarray  # precursor m/z
+    mass: np.ndarray  # Da, of the molecule the precursor m/z and adduct give; NaN for an unparsable adduct
+    true_mass: np.ndarray  # Da, of the labelled formula
+    error: np.ndarray  # ppm, mass less true_mass
+    instruments: pd.Index
+    family: np.ndarray
+    modes: pd.Index
+    offset_groups: np.ndarray  # an instrument and ion mode group per row
+    n_offset_groups: int
+    molecule_codes: np.ndarray
+
+
+def _train_data(data_dir: Path) -> TrainData:
+    """Reads train's metadata and derives each row's split, formula, masses and instrument."""
+    train = _read_train(data_dir)
+    sources, folds, places = _split(len(train))
+    formulas = train["molecular_formula"].cat.categories
+    formula_codes = train["molecular_formula"].cat.codes.to_numpy()
+    formula_counts, formula_usable = _parse(formulas)
+    formula_masses = np.array([main._formula_mass(formula) for formula in formulas])
+    slope, intercept = _adduct_lines(train["adduct"].cat.categories)
+    adduct_codes = train["adduct"].cat.codes.to_numpy()
+    mz = train["precursor_mz"].to_numpy()
+    mass = np.where(adduct_codes >= 0, slope[adduct_codes] * mz + intercept[adduct_codes], np.nan)
+    true_mass = np.where(formula_codes >= 0, formula_masses[formula_codes], np.nan)
+    instruments = train["instrument_type"].cat.categories
+    instrument_codes = train["instrument_type"].cat.codes.to_numpy()
+    modes = train["ionization_mode"].cat.categories
+    return TrainData(
+        train=train, sources=sources, folds=folds, places=places, formulas=formulas, formula_codes=formula_codes,
+        formula_counts=formula_counts, formula_usable=formula_usable,
+        formula_keys=np.where(formula_usable, formula_counts @ KEY_WEIGHTS, -1), formula_masses=formula_masses,
+        mz=mz, mass=mass, true_mass=true_mass, error=(mass - true_mass) / true_mass * 1e6, instruments=instruments,
+        family=np.where(instrument_codes >= 0, instruments.map(_family).to_numpy()[instrument_codes], "Other"),
+        modes=modes,
+        # An instrument and ion mode group per spectrum; code -1, a missing value, becomes 0.
+        offset_groups=(instrument_codes + 1) * (len(modes) + 1) + train["ionization_mode"].cat.codes.to_numpy() + 1,
+        n_offset_groups=(len(instruments) + 1) * (len(modes) + 1),
+        molecule_codes=train["inchikey14"].cat.codes.to_numpy(),
+    )
+
+
+def _libraries(data: TrainData) -> dict[int, dict]:
+    """Library of each fold: the other folds, as main.py's CV guesses from them.
+
+    Returns:
+        Per fold, the "bounds" formulas are enumerated within, the sorted
+        "keys" of its formulas, the count of "structures" per key, and the
+        "offsets" of each instrument and ion mode group.
+    """
+    libraries = {}
+    for fold in range(main.N_FOLDS):
+        library_rows = np.flatnonzero((data.folds != -1) & (data.folds != fold))
+        rows = library_rows[data.formula_codes[library_rows] >= 0]
+        rows = rows[data.formula_usable[data.formula_codes[rows]]]
+        molecules = pd.DataFrame({"molecule": data.molecule_codes[rows],
+                                  "key": data.formula_keys[data.formula_codes[rows]],
+                                  "formula": data.formula_codes[rows]}).drop_duplicates("molecule")
+        libraries[fold] = {"bounds": _bounds(data.formula_counts[molecules["formula"].to_numpy()]),
+                           "keys": np.unique(molecules["key"].to_numpy()),
+                           "structures": molecules.groupby("key").size(),
+                           "offsets": _offsets(data.error, data.offset_groups, library_rows, data.n_offset_groups)}
+        _log(f"Fold {fold} library: {len(molecules):,} molecules, {len(libraries[fold]['keys']):,} formulas, "
+                    f"bounds {dict(zip(ELEMENTS, libraries[fold]['bounds'].tolist()))}")
+    return libraries
+
+
+def _spectra(data: TrainData, rows: np.ndarray) -> pd.DataFrame:
+    """Each of train's `rows` with its source, fold, mass, error, instrument family, library, adduct and energy."""
+    return pd.DataFrame({
+        "row": rows, "source": data.sources[rows], "fold": data.folds[rows], "mass": data.mass[rows],
+        "error_ppm": data.error[rows], "family": data.family[rows],
+        "library_name": data.train["ingest_lib"].to_numpy()[rows].astype(str),
+        "adduct": data.train["adduct"].to_numpy()[rows].astype(str),
+        "energy": [_energy_class(energies) for energies in data.train["collision_energy_ev"].to_numpy()[rows]],
+        "formula": data.formula_codes[rows], "offset_group": data.offset_groups[rows],
+    })
+
+
 def run() -> dict:
     """Ranks the evaluation molecules' formulas and writes formula_report.json and formula_candidates.parquet."""
     started = time.time()
     rng = np.random.default_rng(main.SEED)
-    data_dir = main._data_dir()
-    train = _read_train(data_dir)
-    sources, folds, evaluated = _split(len(train))
-    _log(f"Read {len(train):,} train spectra; {np.count_nonzero(folds == -1):,} holdout ones are left out")
-
-    formulas = train["molecular_formula"].cat.categories
-    formula_codes = train["molecular_formula"].cat.codes.to_numpy()
-    formula_counts, formula_usable = _parse(formulas)
-    formula_keys = np.where(formula_usable, formula_counts @ KEY_WEIGHTS, -1)
-    formula_masses = np.array([main._formula_mass(formula) for formula in formulas])
-    known_formula = formula_codes >= 0
-    slope, intercept = _adduct_lines(train["adduct"].cat.categories)
-    adduct_codes = train["adduct"].cat.codes.to_numpy()
-    known_adduct = adduct_codes >= 0
-    mz = train["precursor_mz"].to_numpy()
-    mass = np.where(known_adduct, slope[adduct_codes] * mz + intercept[adduct_codes], np.nan)
-    true_mass = np.where(known_formula, formula_masses[formula_codes], np.nan)
-    error = (mass - true_mass) / true_mass * 1e6
-    instruments = train["instrument_type"].cat.categories
-    instrument_codes = train["instrument_type"].cat.codes.to_numpy()
-    families = instruments.map(_family).to_numpy()
-    family = np.where(instrument_codes >= 0, families[instrument_codes], "Other")
-    modes = train["ionization_mode"].cat.categories
-    # An instrument and ion mode group per spectrum; code -1, a missing value, becomes 0.
-    offset_groups = (instrument_codes + 1) * (len(modes) + 1) + train["ionization_mode"].cat.codes.to_numpy() + 1
-    n_offset_groups = (len(instruments) + 1) * (len(modes) + 1)
+    data = _train_data(main._data_dir())
+    evaluated = (data.places >= 0) & (data.places < EVALUATION_SOURCES)
+    _log(f"Read {len(data.train):,} train spectra; {np.count_nonzero(data.folds == -1):,} holdout ones are left out")
     _log(f"Peak by Peak's [M+H]+ peak is {_check_peak_by_peak_ion():+.2f} ppm from C10H9ClN3O2+")
-
-    # Library of each fold: the other folds, as main.py's CV guesses from them.
-    molecule_codes = train["inchikey14"].cat.codes.to_numpy()
-    libraries = {}
-    for fold in range(main.N_FOLDS):
-        rows = np.flatnonzero((folds != -1) & (folds != fold) & known_formula & formula_usable[formula_codes])
-        molecules = pd.DataFrame({"molecule": molecule_codes[rows], "key": formula_keys[formula_codes[rows]],
-                                  "formula": formula_codes[rows]}).drop_duplicates("molecule")
-        library_rows = np.flatnonzero((folds != -1) & (folds != fold))
-        libraries[fold] = {"bounds": _bounds(formula_counts[molecules["formula"].to_numpy()]),
-                           "keys": np.unique(molecules["key"].to_numpy()),
-                           "structures": molecules.groupby("key").size(),
-                           "offsets": _offsets(error, offset_groups, library_rows, n_offset_groups)}
-        _log(f"Fold {fold} library: {len(molecules):,} molecules, {len(libraries[fold]['keys']):,} formulas, "
-                    f"bounds {dict(zip(ELEMENTS, libraries[fold]['bounds'].tolist()))}")
-    checked = _check_enumerator(formula_counts[formula_usable], libraries[0]["bounds"], rng)
+    libraries = _libraries(data)
+    checked = _check_enumerator(data.formula_counts[data.formula_usable], libraries[0]["bounds"], rng)
     _log(f"_enumerate found all {checked} sampled train formulas at their exact mass")
 
     # Evaluation molecules: their spectra with a mass, grouped by source.
-    rows = np.flatnonzero(evaluated & np.isfinite(mass) & known_formula)
-    spectra = pd.DataFrame({
-        "row": rows, "source": sources[rows], "fold": folds[rows], "mass": mass[rows], "error_ppm": error[rows],
-        "family": family[rows], "library_name": train["ingest_lib"].to_numpy()[rows].astype(str),
-        "adduct": train["adduct"].to_numpy()[rows].astype(str),
-        "energy": [_energy_class(energies) for energies in train["collision_energy_ev"].to_numpy()[rows]],
-        "formula": formula_codes[rows], "offset_group": offset_groups[rows],
-    })
+    rows = np.flatnonzero(evaluated & np.isfinite(data.mass) & (data.formula_codes >= 0))
+    spectra = _spectra(data, rows)
     groups = list(spectra.groupby("source", sort=True))
     _log(f"Listing and ranking candidate formulas of {len(groups):,} molecules from {len(spectra):,} spectra "
                 f"({np.count_nonzero(evaluated) - len(spectra):,} spectra without a parsable adduct or formula left out)")
@@ -532,7 +587,7 @@ def run() -> dict:
     def evaluate(group: pd.DataFrame) -> tuple[dict, list[dict]]:
         library = libraries[int(group["fold"].iat[0])]
         return _evaluate(group["mass"].to_numpy(), library["offsets"][group["offset_group"].to_numpy()],
-                         int(formula_keys[group["formula"].iat[0]]), library["bounds"], library["keys"])
+                         int(data.formula_keys[group["formula"].iat[0]]), library["bounds"], library["keys"])
 
     ranking_started = time.time()
     results = []
@@ -550,16 +605,17 @@ def run() -> dict:
     for (source, group), (molecule, _) in zip(groups, results):
         code = group["formula"].iat[0]
         fold = int(group["fold"].iat[0])
-        counts = formula_counts[code]
+        counts = data.formula_counts[code]
         records.append({
-            "source": int(source), "fold": fold, "inchikey14": train["inchikey14"].iat[group["row"].iat[0]],
-            "formula": formulas[code], "usable": bool(formula_usable[code]), "true_mass": float(formula_masses[code]),
+            "source": int(source), "fold": fold, "inchikey14": data.train["inchikey14"].iat[group["row"].iat[0]],
+            "formula": data.formulas[code], "usable": bool(data.formula_usable[code]),
+            "true_mass": float(data.formula_masses[code]),
             "spectra": len(group), "family": group["family"].mode().iat[0], "library_name": group["library_name"].iat[0],
             "within_bounds": bool((counts <= libraries[fold]["bounds"]).all()),
             "rdbe_ok": bool(_twice_rdbe(counts) >= 0 and _twice_rdbe(counts) % 2 == 0),
             "golden_ok": bool(_is_golden(counts, RATIO_LOW, RATIO_HIGH)),
-            "in_library": bool(np.isin(formula_keys[code], libraries[fold]["keys"])),
-            "structures": int(libraries[fold]["structures"].get(formula_keys[code], 0)),
+            "in_library": bool(np.isin(data.formula_keys[code], libraries[fold]["keys"])),
+            "structures": int(libraries[fold]["structures"].get(data.formula_keys[code], 0)),
             **molecule,
         })
     molecules = pd.DataFrame(records)
@@ -583,7 +639,7 @@ def run() -> dict:
                 "seconds": round(time.time() - started), "window_ppm": WINDOW_PPM, "top_ks": TOP_KS,
                 "evaluation_sources_per_fold": EVALUATION_SOURCES, "bound_quantile": BOUND_QUANTILE},
         "data": {
-            "train_spectra": len(train), "holdout_spectra": int(np.count_nonzero(folds == -1)),
+            "train_spectra": len(data.train), "holdout_spectra": int(np.count_nonzero(data.folds == -1)),
             "evaluation_molecules": len(molecules), "evaluation_spectra": len(spectra),
             "scored_molecules": len(scored), "scored_spectra": len(scored_spectra),
             "left_out": {"charged_or_other_elements": int((~molecules["usable"]).sum()),
@@ -595,12 +651,14 @@ def run() -> dict:
         "true_formula_passes": {column: float(scored[column].mean())
                                 for column in ("within_bounds", "rdbe_ok", "golden_ok", "in_library")},
         "mass_error": {
-            "spectra_by_family": {name: _within(pd.Series(error[(folds != -1) & (family == name)]).dropna())
-                                  for name in np.unique(family)},
+            "spectra_by_family": {
+                name: _within(pd.Series(data.error[(data.folds != -1) & (data.family == name)]).dropna())
+                                  for name in np.unique(data.family)},
             "spectra_by_library": {
-                name: _within(pd.Series(error[(folds != -1) & (train["ingest_lib"] == name).to_numpy()]).dropna())
-                for name in train["ingest_lib"].cat.categories},
-            "spectra_all": _within(pd.Series(error[folds != -1]).dropna()),
+                name: _within(pd.Series(
+                    data.error[(data.folds != -1) & (data.train["ingest_lib"] == name).to_numpy()]).dropna())
+                for name in data.train["ingest_lib"].cat.categories},
+            "spectra_all": _within(pd.Series(data.error[data.folds != -1]).dropna()),
             "molecules_pooled": _within(scored["pooled_error_ppm"]),
             "molecules_pooled_calibrated": _within(scored["pooled_calibrated_error_ppm"]),
             "molecules_pooled_by_library": {name: {"raw": _within(group["pooled_error_ppm"]),
@@ -609,19 +667,20 @@ def run() -> dict:
             "signed_median_by_library_and_mode": {
                 f"{name} {mode}": {"n": int(len(group)), "median_ppm": float(group["error"].median())}
                 for (name, mode), group in pd.DataFrame({
-                    "library": train["ingest_lib"].to_numpy(), "mode": train["ionization_mode"].to_numpy(),
-                    "error": error})[(folds != -1) & (np.abs(error) <= WINDOW_PPM)].groupby(
+                    "library": data.train["ingest_lib"].to_numpy(), "mode": data.train["ionization_mode"].to_numpy(),
+                    "error": data.error})[(data.folds != -1) & (np.abs(data.error) <= WINDOW_PPM)].groupby(
                         ["library", "mode"], observed=True)},
             "offsets_fold0": {
-                f"{instruments[group // (len(modes) + 1) - 1]} {modes[group % (len(modes) + 1) - 1]}":
+                f"{data.instruments[group // (len(data.modes) + 1) - 1]} "
+                f"{data.modes[group % (len(data.modes) + 1) - 1]}":
                     float(libraries[0]["offsets"][group])
-                for group in pd.Series(offset_groups[folds == 1]).value_counts().index[:16]
-                if group // (len(modes) + 1) > 0 and group % (len(modes) + 1) > 0},
+                for group in pd.Series(data.offset_groups[data.folds == 1]).value_counts().index[:16]
+                if group // (len(data.modes) + 1) > 0 and group % (len(data.modes) + 1) > 0},
             "evaluation_spectra": _within(scored_spectra["error_ppm"]),
             "histogram": {"edges": ERROR_EDGES.tolist(), **{
-                name: _histogram(error[(folds != -1) & selected])
-                for name, selected in (("enveda-180", (train["ingest_lib"] == "enveda-180").to_numpy()),
-                                       ("other", (train["ingest_lib"] != "enveda-180").to_numpy()))}},
+                name: _histogram(data.error[(data.folds != -1) & selected])
+                for name, selected in (("enveda-180", (data.train["ingest_lib"] == "enveda-180").to_numpy()),
+                                       ("other", (data.train["ingest_lib"] != "enveda-180").to_numpy()))}},
         },
         "candidates": {
             "by_mass_bin": [{"mass_bin": str(interval), "n": len(group), **{
@@ -681,20 +740,21 @@ def run() -> dict:
     }
 
     # "Peak by Peak"'s molecule, unless it is in the holdout.
-    rows = np.flatnonzero((molecule_codes == train["inchikey14"].cat.categories.get_loc(PEAK_BY_PEAK)) & (folds != -1)
-                          & np.isfinite(mass)) if PEAK_BY_PEAK in train["inchikey14"].cat.categories else []
+    inchikeys = data.train["inchikey14"].cat.categories
+    rows = np.flatnonzero((data.molecule_codes == inchikeys.get_loc(PEAK_BY_PEAK)) & (data.folds != -1)
+                          & np.isfinite(data.mass)) if PEAK_BY_PEAK in inchikeys else []
     if len(rows):
-        fold = int(folds[rows[0]])
+        fold = int(data.folds[rows[0]])
         library = libraries[fold]
         report["examples"]["peak_by_peak"] = {
-            "inchikey14": PEAK_BY_PEAK, "formula": formulas[formula_codes[rows[0]]],
-            "true_mass": float(true_mass[rows[0]]), "pooled_mass": float(np.median(mass[rows])),
-            "spectra": [{"precursor_mz": float(mz[row]), "adduct": str(train["adduct"].iat[row]),
-                         "instrument": str(train["instrument_type"].iat[row]),
-                         "energy": _energy_class(train["collision_energy_ev"].iat[row]),
-                         "mass": float(mass[row]), "error_ppm": float(error[row])} for row in rows],
-            "table": _table(mass[rows], int(formula_keys[formula_codes[rows[0]]]), library["bounds"], library["keys"],
-                            golden_only=False),
+            "inchikey14": PEAK_BY_PEAK, "formula": data.formulas[data.formula_codes[rows[0]]],
+            "true_mass": float(data.true_mass[rows[0]]), "pooled_mass": float(np.median(data.mass[rows])),
+            "spectra": [{"precursor_mz": float(data.mz[row]), "adduct": str(data.train["adduct"].iat[row]),
+                         "instrument": str(data.train["instrument_type"].iat[row]),
+                         "energy": _energy_class(data.train["collision_energy_ev"].iat[row]),
+                         "mass": float(data.mass[row]), "error_ppm": float(data.error[row])} for row in rows],
+            "table": _table(data.mass[rows], int(data.formula_keys[data.formula_codes[rows[0]]]), library["bounds"],
+                            library["keys"], golden_only=False),
         }
     else:
         _log("Peak by Peak's molecule is in the holdout, so it is not shown")
@@ -712,7 +772,7 @@ def run() -> dict:
         "library_name": chosen["library_name"], "rank_golden": int(chosen["rank_golden"]),
         "count_golden": int(chosen["count_golden"]), "count_rdbe": int(chosen["count_rdbe"]),
         "pool_size": len(pool),
-        "table": _table(group["mass"].to_numpy(), int(formula_keys[group["formula"].iat[0]]), library["bounds"],
+        "table": _table(group["mass"].to_numpy(), int(data.formula_keys[group["formula"].iat[0]]), library["bounds"],
                         library["keys"], golden_only=True),
     }
 
@@ -723,7 +783,7 @@ def run() -> dict:
     library = libraries[int(chosen["fold"])]
     masses = group["mass"].to_numpy()
     offsets = library["offsets"][group["offset_group"].to_numpy()]
-    key = int(formula_keys[group["formula"].iat[0]])
+    key = int(data.formula_keys[group["formula"].iat[0]])
     report["examples"]["typical_enveda"] = {
         "inchikey14": chosen["inchikey14"], "formula": chosen["formula"], "true_mass": chosen["true_mass"],
         "pooled_mass": chosen["pooled_mass"], "pooled_calibrated_mass": chosen["pooled_calibrated_mass"],
