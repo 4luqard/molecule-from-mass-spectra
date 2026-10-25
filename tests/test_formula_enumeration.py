@@ -67,6 +67,12 @@ def test_lists_formulas_without_the_nested_loop(monkeypatch):
     np.testing.assert_array_equal(golden, expected_golden)
 
 
+def test_refuses_heteroatom_bounds_the_table_cannot_count():
+    """A heteroatom bound past the table's 8-bit counts is refused rather than wrapped around"""
+    with pytest.raises(ValueError):
+        ffm._formulas(100.0, 100.001, np.array([10, 20, 128, 0, 0, 0, 0, 0, 0, 0]))
+
+
 def test_lists_a_window_s_formulas_at_their_exact_mass():
     """Each sampled formula within the bounds is found in a micro-dalton window at its own mass"""
     rng = np.random.default_rng(13)

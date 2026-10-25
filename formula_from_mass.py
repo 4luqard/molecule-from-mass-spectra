@@ -223,6 +223,8 @@ def _heteroatom_table(bounds: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nd
         the row each parity starts at, then the end.
     """
     key = tuple(int(bound) for bound in bounds[2:])
+    if max(key) > np.iinfo(np.int8).max:
+        raise ValueError(f"Heteroatom bounds {key} exceed the table's 8-bit counts")
     with _TABLES_LOCK:
         if key not in _TABLES:
             loops = HETEROATOM_LOOPS
