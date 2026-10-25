@@ -9,11 +9,17 @@ are shortlisted by each condition separately and the lists merged:
 - of a molecule, under any adduct, whose formula's mass is within
   MZ_TOLERANCE_PCT percent of the molecule's total mass, which its adducts
   and precursor m/z give.
-Analogs of train molecules that would have that mass with one of the
-SUBSTITUENTS gained or lost in place of a hydrogen rank among them, by spectra
-predicted from those molecules' by fixed transfer, half of each peak moved by
-the substituent's mass. A molecule with no guess gets TOP_K random train
-molecules instead.
+With ANALOGS, analogs of train molecules that would have that mass with one
+of the SUBSTITUENTS gained or lost in place of a hydrogen rank among them, by
+spectra predicted from those molecules' by fixed transfer, half of each peak
+moved by the substituent's mass. A molecule with no guess gets TOP_K random
+train molecules instead.
+
+With DENOVO, each molecule also gets one de novo guess (denovo.py): one
+molecule of its first candidate formula, made of two halves of library
+molecules, and one spectrum predicted for it. It comes first when no library
+guess's cosine reaches NOVEL_FIRST_BELOW, and otherwise ranks among them by
+its predicted spectrum's cosine (PLACEMENT).
 
 With FITTED_RANKER, the candidates are instead merged by the competition's
 identity and ranked by the policy scripts/train_ranker.py fits offline
@@ -104,6 +110,10 @@ N_JOBS = min(4, os.cpu_count() or 1)  # leave the same bound locally and on Kagg
 PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candidate ranking
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
 ANALOGS = False  # shortlist library molecules as parents of analogs gaining or losing SUBSTITUENTS; off for now
+DENOVO = True  # guess each molecule one de novo molecule of its first formula (denovo.py), placed by PLACEMENT
+PLACEMENT = "below"  # "cosine": among the library's guesses by its cosine; "last": after them; "below": first
+# when the best library guess's cosine is below NOVEL_FIRST_BELOW, else by its cosine
+NOVEL_FIRST_BELOW = 0.7  # cosine under which a molecule's best library guess yields first place to its de novo one
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
@@ -831,12 +841,46 @@ def _scored_distinct(train: pd.DataFrame, ranking: Ranking) -> list[tuple[str, s
     return [(guess, key, score) for key, (guess, score) in guesses.items()]
 
 
+@lru_cache(maxsize=65_536)
+def _inchikey14(smiles: str) -> str | None:
+    """The first block of a SMILES' InChIKey, as train's inchikey14 holds it; None if RDKit cannot read it."""
+    molecule = Chem.MolFromSmiles(smiles)
+    return Chem.MolToInchiKey(molecule)[:14] if molecule is not None else None
+
+
+def _placed(guesses: list[str], scored: list[tuple[str, str, float]], novel: tuple[str, float] | None,
+            placement: str | None = None, first_below: float | None = None) -> list[str]:
+    """A molecule's guesses with its de novo one placed among them, at most TOP_K.
+
+    Args:
+        guesses: Its guesses: its library matches, or random library molecules when it has none.
+        scored: Its library matches as _scored_distinct gives them.
+        novel: Its de novo guess and that guess's cosine; None, or a molecule a library match already is,
+            places nothing. A molecule without library matches gets it first.
+        placement: PLACEMENT's rule; PLACEMENT if None.
+        first_below: NOVEL_FIRST_BELOW's cosine for the "below" rule; NOVEL_FIRST_BELOW if None.
+    """
+    if novel is None or _inchikey14(novel[0]) in {key for _, key, _ in scored} | {None}:
+        return guesses
+    smiles, cosine = novel
+    placement = PLACEMENT if placement is None else placement
+    first_below = NOVEL_FIRST_BELOW if first_below is None else first_below
+    if not scored or placement == "below" and scored[0][2] < first_below:
+        place = 0
+    elif placement in ("cosine", "below"):
+        place = sum(score >= cosine for _, _, score in scored)
+    else:  # "last"
+        place = min(len(guesses), TOP_K - 1)
+    return (guesses[:place] + [smiles] + guesses[place:])[:TOP_K]
+
+
 def _legacy_guesses(
     train: pd.DataFrame,
     library: pd.DataFrame,
     spectra: pd.DataFrame,
     queries: sparse.csr_matrix,
     row_vectors: RowVectors,
+    novel: dict[str, tuple[str, float]] | None = None,
 ) -> dict[str, list[str]]:
     """Guesses each molecule's shortlisted library molecules and their analogs, ranked together by spectral cosine.
 
@@ -844,7 +888,8 @@ def _legacy_guesses(
     parent of analogs, gaining or losing one of the SUBSTITUENTS, that would
     match. Analogs rank among the molecules shortlisted as they are by their
     parents' spectra _transferred by the mass they gain. A molecule with no
-    guess gets TOP_K random library molecules instead.
+    guess gets TOP_K random library molecules instead. A molecule's de novo
+    guess, if any, is then _placed among its guesses.
 
     Args:
         train: Every train spectrum, with TRAIN_COLUMNS.
@@ -852,17 +897,21 @@ def _legacy_guesses(
         spectra: The molecules' spectra, with "molecule_id", "adduct" and "precursor_mz".
         queries: _vectors of `spectra`, row for row.
         row_vectors: _vectors of train rows.
+        novel: Each molecule's de novo guess and its cosine, as denovo.guesses gives them; None guesses none.
 
     Returns:
         Each molecule's TOP_K guessed SMILES, best first.
     """
     made = _library_guesses(train, library, spectra, queries, row_vectors)
-    guesses = {molecule_id: smiles for molecule_id, (smiles, _) in made.items()}
+    guesses = {molecule_id: _placed(smiles, scored, (novel or {}).get(molecule_id))
+               for molecule_id, (smiles, scored) in made.items()}
     fallbacks = sum(not scored for _, scored in made.values())
     library_smiles = set(library["normalized_smiles"].unique())
     analogs = sum(guess not in library_smiles for _, scored in made.values() for guess, _, _ in scored)
+    placed = sum(molecule_id in (novel or {}) and novel[molecule_id][0] in guesses[molecule_id] for molecule_id in made)
     console.log(
         f"Ranked {len(guesses):,} molecules, {fallbacks:,} of them by random fallback; {analogs:,} guesses are analogs"
+        + (f"; {placed:,} of {len(novel):,} de novo guesses placed" if novel is not None else "")
     )
     return guesses
 
@@ -1189,15 +1238,34 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
     row_vectors = partial(_streamed_vectors, data_dir)
+    novel = _test_novel(data_dir, test, queries) if DENOVO and not FITTED_RANKER else None
     if FITTED_RANKER:
         policy, model = _ranking_policy(data_dir)
         chemistry_directory = Path(os.environ.get("RERANKER_POLICY", "data/cache/reranker/policy.json")).parent
         with ChemistryCache(chemistry_directory / "chemistry.sqlite") as chemistry_cache:
             guesses = _configured_guesses(train, train, test, queries, row_vectors, policy, model, chemistry_cache)
     else:
-        guesses = _legacy_guesses(train, train, test, queries, row_vectors)
+        guesses = _legacy_guesses(train, train, test, queries, row_vectors, novel)
     _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
+
+
+def _test_novel(data_dir: Path, test: pd.DataFrame, queries: sparse.csr_matrix) -> dict[str, tuple[str, float]]:
+    """denovo.guesses of the test molecules, guessed from all of train."""
+    import denovo
+    import formula_from_mass as ffm
+    import formula_from_spectrum as fs
+    import formula_scoring as fsc
+
+    meta = pd.read_parquet(data_dir / "test.parquet", columns=["molecule_id", *ffm.QUERY_COLUMNS])
+    data = ffm._train_data(data_dir, queries=meta)
+    first = len(data.train) - len(meta)
+    peaks = fsc._read_peaks(data_dir, np.arange(len(meta)), meta["precursor_mz"].to_numpy(), "test.parquet")
+    learned = denovo.learn(data_dir, data, (ffm.QUERY_FOLD,), np.zeros(0, np.int64),
+                           fs.Peaks(peaks.rows + first, peaks.mzs, peaks.intensities, peaks.offsets))
+    rows = first + np.arange(len(meta))
+    return denovo.guesses(learned, ffm.QUERY_FOLD, rows, queries, test.groupby("molecule_id", sort=False).indices,
+                          dict(zip(data.sources[rows], meta["molecule_id"])))
 
 
 # ---- Validation ----
@@ -1372,6 +1440,7 @@ def _validation_score(
     policy: dict | None = None,
     model: CandidateRanker | None = None,
     chemistry_cache: ChemistryCache | None = None,
+    novel_of: Callable | None = None,
 ) -> float:
     """The competition's score of guessing the `scored` sources from the spectra of sources not `held_out`.
 
@@ -1384,18 +1453,43 @@ def _validation_score(
         scored: Sources to guess.
         row_vectors: _vectors of train rows.
         memos: _score's memos of the metric's RDKit calls.
+        novel_of: _novel_of's de novo guesses of the scored molecules; None guesses none.
     """
     library = train[~np.isin(sources, held_out)]
     rows = np.flatnonzero(np.isin(sources, scored))
     spectra = train.iloc[rows].assign(molecule_id=sources[rows])
     console.log(f"Guessing {len(scored):,} molecules ({len(rows):,} spectra) from {len(library):,} train spectra")
     if chemistry_cache is None:
-        guesses = _legacy_guesses(train, library, spectra, row_vectors(rows), row_vectors)
+        queries = row_vectors(rows)
+        novel = novel_of(rows, spectra, queries) if novel_of is not None else None
+        guesses = _legacy_guesses(train, library, spectra, queries, row_vectors, novel)
     else:
         guesses = _configured_guesses(train, library, spectra, row_vectors(rows), row_vectors,
                                      policy or {}, model, chemistry_cache)
     answers = spectra.groupby("molecule_id", sort=False)["normalized_smiles"].first().to_dict()
     return _score(guesses, answers, memos, chemistry_cache)
+
+
+def _denovo_rules(data_dir: Path, sources: np.ndarray, holdout: np.ndarray, folds: list[np.ndarray]):
+    """denovo.learn's rules of every CV fold and the holdout (fold -1), the scored molecules' peaks read."""
+    import denovo
+    import formula_from_mass as ffm
+
+    scored = np.concatenate([holdout, *(fold_sources[:VALIDATION_MOLECULES] for fold_sources in folds)])
+    return denovo.learn(data_dir, ffm._train_data(data_dir, sources), (*range(len(folds)), -1),
+                        np.flatnonzero(np.isin(sources, scored)))
+
+
+def _novel_of(learned, fold: int) -> Callable | None:
+    """The de novo guesses of a fold's scored molecules, from their train rows, spectra and _vectors."""
+    if learned is None:
+        return None
+    import denovo
+
+    def novel(rows: np.ndarray, spectra: pd.DataFrame, queries: sparse.csr_matrix) -> dict:
+        by_molecule = spectra.groupby("molecule_id", sort=False).indices
+        return denovo.guesses(learned, fold, rows, queries, by_molecule, {source: source for source in by_molecule})
+    return novel
 
 
 def _train_sources(data_dir: Path, train: pd.DataFrame) -> np.ndarray:
@@ -1446,6 +1540,7 @@ def _validate(data_dir: Path, train: pd.DataFrame) -> None:
     holdout, folds = _splits(sources, np.random.default_rng(SEED))
     console.log(f"Held out {len(holdout):,} of {sources.max() + 1:,} sources; {len(folds)} folds hold the rest")
     policy, model = _ranking_policy(data_dir) if FITTED_RANKER else ({}, None)
+    learned = _denovo_rules(data_dir, sources, holdout, folds) if DENOVO and not FITTED_RANKER else None
     policy_path = Path(os.environ.get("RERANKER_POLICY", data_dir.parent / "cache/reranker/policy.json"))
     with ChemistryCache(policy_path.parent / "chemistry.sqlite") if FITTED_RANKER else nullcontext() as chemistry_cache:
         if policy:
@@ -1457,11 +1552,12 @@ def _validate(data_dir: Path, train: pd.DataFrame) -> None:
             for fold, fold_sources in enumerate(folds, 1):
                 held_out, scored = np.concatenate([holdout, fold_sources]), fold_sources[:VALIDATION_MOLECULES]
                 scores.append(_validation_score(train, sources, held_out, scored, row_vectors, memos,
-                                                chemistry_cache=chemistry_cache))
+                                                chemistry_cache=chemistry_cache, novel_of=_novel_of(learned, fold - 1)))
                 console.log(f"Fold {fold}/{len(folds)} MRR@25: {scores[-1]:.4f}")
             console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
         score = _validation_score(train, sources, holdout, holdout, row_vectors, memos,
-                                  policy=policy, model=model, chemistry_cache=chemistry_cache)
+                                  policy=policy, model=model, chemistry_cache=chemistry_cache,
+                                  novel_of=_novel_of(learned, -1))
         console.log(f"Holdout MRR@25: {score:.4f}")
     cache.save()
 

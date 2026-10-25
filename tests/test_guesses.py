@@ -12,7 +12,7 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
 import main
-from main import CATEGORICAL_COLUMNS, _analogs, _legacy_guesses, _row_vectors, _vectors
+from main import CATEGORICAL_COLUMNS, TOP_K, _analogs, _legacy_guesses, _placed, _row_vectors, _vectors
 
 APIGENIN = ("O=c1cc(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", "KZNIFHPLKGYRTM", "C15H10O5")
 GENISTEIN = ("O=c1c(-c2ccc(O)cc2)coc2cc(O)cc(O)c12", "TZBJGXHYKVUXJN", "C15H10O5")
@@ -98,10 +98,10 @@ def analogs(monkeypatch):
     monkeypatch.setattr(main, "ANALOGS", True)
 
 
-def _guessed(train, library, spectra):
+def _guessed(train, library, spectra, novel=None):
     """Guesses, exactly as main makes them, for one molecule's (adduct, precursor_mz, spectrum) spectra,
     from ((normalized_smiles, inchikey14, molecular_formula), adduct, precursor_mz, spectrum) train rows
-    of which only the `library` rows may be guessed"""
+    of which only the `library` rows may be guessed, with its de novo guess and cosine `novel`, if any"""
     frame = pd.DataFrame(
         [(*molecule, adduct, mz) for molecule, adduct, mz, _ in train],
         columns=["normalized_smiles", "inchikey14", "molecular_formula", "adduct", "precursor_mz"],
@@ -115,6 +115,7 @@ def _guessed(train, library, spectra):
         molecule,
         _vectors(_peaks([spectrum for _, _, spectrum in spectra])),
         partial(_row_vectors, [_peaks([spectrum for _, _, _, spectrum in train])]),
+        None if novel is None else {"m_0014ef": novel},
     )
     return guesses["m_0014ef"]
 
@@ -192,6 +193,57 @@ def test_guesses_no_analog_without_analogs():
     guesses = _guessed(train, range(31), [("[M+H]+", 287.0550, LUTEOLIN_SPECTRUM)])
     assert Chem.CanonSmiles(LUTEOLIN[0]) not in {Chem.CanonSmiles(guess) for guess in guesses}
     assert {_formula(guess) for guess in guesses} == {"C15H10O5"}
+
+
+def test_places_a_de_novo_guess_by_its_cosine(monkeypatch):
+    """Luteolin guessed de novo at cosine 0.6 comes between apigenin (cosine 1) and genistein (0.55) for apigenin's
+    spectrum, after both at 0.5, by the "cosine" rule"""
+    monkeypatch.setattr(main, "PLACEMENT", "cosine")
+    train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM), (APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
+    spectra = [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
+    assert _guessed(train, [0, 1], spectra, (LUTEOLIN[0], 0.6)) == [APIGENIN[0], LUTEOLIN[0], GENISTEIN[0]]
+    assert _guessed(train, [0, 1], spectra, (LUTEOLIN[0], 0.5)) == [APIGENIN[0], GENISTEIN[0], LUTEOLIN[0]]
+
+
+def test_a_de_novo_guess_comes_first_below_a_close_library_match():
+    """Under the default rule luteolin comes first for a spectrum whose best library match, genistein, is only
+    0.55 alike, and by its cosine after apigenin, an exact match"""
+    train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM)]
+    assert _guessed(train, [0], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], (LUTEOLIN[0], 0.1)) == \
+        [LUTEOLIN[0], GENISTEIN[0]]
+    train.append((APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM))
+    assert _guessed(train, [0, 1], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], (LUTEOLIN[0], 0.6)) == \
+        [APIGENIN[0], LUTEOLIN[0], GENISTEIN[0]]
+
+
+def test_never_guesses_a_library_match_again_de_novo():
+    """A de novo guess that is already a library match, as a tautomer-free InChIKey14, adds nothing"""
+    train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM), (APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
+    spectra = [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
+    assert _guessed(train, [0, 1], spectra, (Chem.CanonSmiles(GENISTEIN[0]), 0.9)) == [APIGENIN[0], GENISTEIN[0]]
+
+
+def test_a_de_novo_guess_comes_first_before_random_ones():
+    """Luteolin with no library match of its mass gets its de novo guess first, then 24 random library molecules"""
+    train = [(flavonoid, "[M+H]+", 271.0601, FLAVONOID_SPECTRUM) for flavonoid in FLAVONOIDS]
+    without = _guessed(train, range(30), [("[M+H]+", 800.4130, DEPSIPEPTIDE_SPECTRUM)])
+    guesses = _guessed(train, range(30), [("[M+H]+", 800.4130, DEPSIPEPTIDE_SPECTRUM)], (LUTEOLIN[0], 0.1))
+    assert guesses == [LUTEOLIN[0]] + without[:TOP_K - 1]
+
+
+@pytest.mark.parametrize("placement, below, cosine, place", [
+    ("cosine", 0.75, 0.655, 5), ("cosine", 0.75, 0.1, 25), ("last", 0.75, 0.95, 24), ("below", 0.6, 0.655, 5),
+    ("below", 0.75, 0.0, 0),
+])
+def test_placement_rules(monkeypatch, placement, below, cosine, place):
+    """PLACEMENT puts a de novo guess by its cosine (dropped past the last place), last, or first when the best
+    library guess's cosine, 0.7, is below NOVEL_FIRST_BELOW and else by its cosine"""
+    monkeypatch.setattr(main, "PLACEMENT", placement)
+    monkeypatch.setattr(main, "NOVEL_FIRST_BELOW", below)
+    scored = [(f"C{'C' * i}O", f"KEY{i:011d}", 0.7 - 0.01 * i) for i in range(TOP_K)]
+    placed = _placed([smiles for smiles, _, _ in scored], scored, ("c1ccccc1", cosine))
+    assert len(placed) == TOP_K
+    assert (placed.index("c1ccccc1") if "c1ccccc1" in placed else TOP_K) == place
 
 
 if __name__ == "__main__":
