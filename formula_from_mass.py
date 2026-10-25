@@ -22,6 +22,7 @@ import json
 import lzma
 import math
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -56,7 +57,8 @@ ENERGY_EDGES = [0, 15, 25, 35, 50, 70, np.inf]  # eV
 ERROR_EDGES = np.arange(-20, 20.25, 0.5)  # ppm, of the mass error histogram
 ERROR_THRESHOLDS = (0.2, 1, 2, 3, 5, 10)  # ppm; within 0.2 is closer than a measurement, as a calculated m/z is
 ERROR_BINS = [0, 0.5, 1, 2, 3, 5, 10, np.inf]  # ppm, of a molecule's actual mass error
-CAPACITY = 1 << 16  # formulas an enumeration holds before it is retried with four times the room
+HETEROATOM_LOOPS = (9, 8, 7, 6, 5, 4, 3, 2)  # columns of _enumerate's heteroatom loops, outermost first: I to N
+SEARCH_SLACK = 1e-6  # Da searched past a window's edges, so that _enumerate's own tests decide there
 PEAK_BY_PEAK = "KIIHNAFDWWCCQJ"  # the molecule the "Peak by Peak" artifact read
 PEAK_BY_PEAK_MZ = 238.0377  # its [M+H]+ peak there, made by C10H9ClN3O2+
 EXAMPLE_MASSES = (450, 750)  # Da, the range the example the closest formula gets wrong is drawn from
@@ -70,6 +72,9 @@ SOURCES_PATH = Path("train_sources.npy.xz")  # main._cached_train_sources' array
 OUTPUT_DIR = Path("/kaggle/working") if Path("/kaggle/working").is_dir() else Path.cwd()
 
 LOG_EVERY = 1_000  # molecules ranked between progress lines
+
+_TABLES: dict[tuple[int, ...], tuple[np.ndarray, ...]] = {}  # _heteroatom_table's, by heteroatom bounds
+_TABLES_LOCK = threading.Lock()
 
 
 def _log(message: str) -> None:
@@ -208,15 +213,110 @@ def _enumerate(low, high, bounds, masses, ratio_low, ratio_high, out, golden, rd
     return written
 
 
+def _heteroatom_table(bounds: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Every count of the heteroatoms within `bounds`, which _enumerate_by_table searches; built once per bounds.
+
+    Returns:
+        Per row, its counts of ELEMENTS past C and H, its mass summed in
+        _enumerate's order and its place in _enumerate's loops, rows sorted
+        by the parity of their share of twice the RDBE, then by mass; and
+        the row each parity starts at, then the end.
+    """
+    key = tuple(int(bound) for bound in bounds[2:])
+    with _TABLES_LOCK:
+        if key not in _TABLES:
+            loops = HETEROATOM_LOOPS
+            grid = np.indices([int(bounds[column]) + 1 for column in loops], dtype=np.int8).reshape(len(loops), -1)
+            masses = np.zeros(grid.shape[1])
+            for counts, column in zip(grid, loops):
+                masses = masses + counts * ELEMENT_MASSES[column]
+            counts = np.ascontiguousarray(grid[::-1].T)  # ELEMENTS order: N, O, P, S, F, Cl, Br, I
+            parity = (counts[:, 0].astype(np.int64) + counts[:, 2] - counts[:, 4:].sum(axis=1)) % 2
+            order = np.lexsort((masses, parity))
+            _TABLES[key] = (counts[order], masses[order], order,
+                            np.array([0, np.count_nonzero(parity == 0), len(order)]))
+        return _TABLES[key]
+
+
+@numba.njit(nogil=True)
+def _table_pass(low, high, bounds, masses, table_counts, table_masses, table_ranks, starts, rdbe_floor, whole_rdbe,
+                out, keys):
+    """Counts _enumerate_by_table's formulas, writing them and their places in _enumerate's order while `out` has room."""
+    written = 0
+    carbon, hydrogen = masses[0], masses[1]
+    heaviest = 0.0
+    for parity in range(2):
+        if starts[parity + 1] > starts[parity]:
+            heaviest = max(heaviest, table_masses[starts[parity + 1] - 1])
+    most_raising = bounds[2] + bounds[4]  # N and P each raise twice the RDBE by one, the most a row can
+    for c in range(bounds[0] + 1):
+        mass_c = c * carbon
+        if mass_c > high + SEARCH_SLACK:
+            break
+        for h in range(max(0, math.ceil((low - SEARCH_SLACK - heaviest - mass_c) / hydrogen)), bounds[1] + 1):
+            base = mass_c + h * hydrogen
+            if base > high + SEARCH_SLACK or 2 * c + 2 + most_raising - h < rdbe_floor:
+                break
+            for parity in range(2):
+                if whole_rdbe and parity != h % 2:
+                    continue
+                segment = table_masses[starts[parity]:starts[parity + 1]]
+                first = starts[parity] + np.searchsorted(segment, low - base - SEARCH_SLACK)
+                last = starts[parity] + np.searchsorted(segment, high - base + SEARCH_SLACK, side="right")
+                for row in range(first, last):
+                    # _enumerate's own tests, so that rounding at a window's edge decides as it does there
+                    mass_n = table_masses[row]
+                    first_c = max(0, math.ceil((low - mass_n - bounds[1] * hydrogen) / carbon))
+                    last_c = min(bounds[0], math.floor((high - mass_n) / carbon))
+                    rest = mass_n + c * carbon
+                    first_h = max(0, math.ceil((low - rest) / hydrogen))
+                    last_h = min(bounds[1], math.floor((high - rest) / hydrogen))
+                    if c < first_c or c > last_c or h < first_h or h > last_h:
+                        continue
+                    halogens = (np.int64(table_counts[row, 4]) + table_counts[row, 5] + table_counts[row, 6]
+                                + table_counts[row, 7])
+                    twice_rdbe = 2 * c + 2 + np.int64(table_counts[row, 0]) + table_counts[row, 2] - h - halogens
+                    if twice_rdbe < rdbe_floor or (whole_rdbe and twice_rdbe % 2):
+                        continue
+                    if written < len(out):
+                        out[written, 0] = c
+                        out[written, 1] = h
+                        for column in range(table_counts.shape[1]):
+                            out[written, 2 + column] = table_counts[row, column]
+                        keys[written] = (table_ranks[row] * (bounds[0] + 1) + c) * (bounds[1] + 1) + h
+                    written += 1
+    return written
+
+
+@numba.njit(nogil=True)
+def _enumerate_by_table(low, high, bounds, masses, table_counts, table_masses, table_ranks, starts, ratio_low,
+                        ratio_high, rdbe_floor, whole_rdbe):
+    """_enumerate's formulas, in its order, found by searching a _heteroatom_table for what each C and H count leaves.
+
+    Each count of carbon and hydrogen leaves a mass range for the
+    heteroatoms, searched among the rows whose parity gives a whole RDBE
+    when one is asked for. The searches cost the same at any mass, where
+    _enumerate's heteroatom loops grow with every bound.
+
+    Returns:
+        Each formula's counts of ELEMENTS, and whether it passes the golden rules.
+    """
+    written = _table_pass(low, high, bounds, masses, table_counts, table_masses, table_ranks, starts, rdbe_floor,
+                          whole_rdbe, np.empty((0, len(masses)), np.int16), np.empty(0, np.int64))
+    out, keys = np.empty((written, len(masses)), np.int16), np.empty(written, np.int64)
+    _table_pass(low, high, bounds, masses, table_counts, table_masses, table_ranks, starts, rdbe_floor, whole_rdbe,
+                out, keys)
+    out = out[np.argsort(keys)]
+    golden = np.empty(written, np.bool_)
+    for row in range(written):
+        golden[row] = _is_golden(out[row], ratio_low, ratio_high)
+    return out, golden
+
+
 def _formulas(low: float, high: float, bounds: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """_enumerate's formulas with a mass in [low, high] Da, and whether each passes the golden rules."""
-    capacity = CAPACITY
-    while True:
-        out, golden = np.empty((capacity, len(ELEMENTS)), np.int16), np.empty(capacity, np.bool_)
-        written = _enumerate(low, high, bounds, ELEMENT_MASSES, RATIO_LOW, RATIO_HIGH, out, golden, 0, True)
-        if written >= 0:
-            return out[:written], golden[:written]
-        capacity *= 4
+    return _enumerate_by_table(low, high, bounds, ELEMENT_MASSES, *_heteroatom_table(bounds), RATIO_LOW, RATIO_HIGH,
+                               0, True)
 
 
 def _windows(masses: np.ndarray, window_ppm: float = WINDOW_PPM) -> list[list[float]]:
