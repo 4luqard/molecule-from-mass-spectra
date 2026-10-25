@@ -103,6 +103,7 @@ VALIDATION_MOLECULES = 400  # molecules held out, and scored in each CV fold; sc
 N_JOBS = min(4, os.cpu_count() or 1)  # leave the same bound locally and on Kaggle
 PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candidate ranking
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
+ANALOGS = False  # shortlist library molecules as parents of analogs gaining or losing SUBSTITUENTS; off for now
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
@@ -565,12 +566,12 @@ def _matchers(train: pd.DataFrame) -> dict[Modification | None, list[Matcher]]:
     """Every shortlist condition, indexed on train, by the modification that makes a match the test molecule.
 
     A train molecule matches as it is (None) by its precursor m/z or its total
-    mass, and as the parent of analogs by its total mass shifted by the mass
-    of the substituent they gain or lose.
+    mass, and, with ANALOGS, as the parent of analogs by its total mass
+    shifted by the mass of the substituent they gain or lose.
     """
     masses = _molecule_masses(train)
     matchers = {None: [_precursor_mz_matcher(train), _molecule_mass_matcher(masses)]}
-    for name in SUBSTITUENTS:
+    for name in SUBSTITUENTS if ANALOGS else ():
         for sign in (1, -1):
             matchers[name, sign] = [_molecule_mass_matcher(masses, _mass_shift((name, sign)))]
     return matchers
@@ -842,11 +843,11 @@ def _legacy_guesses(
 ) -> dict[str, list[str]]:
     """Guesses each molecule's shortlisted library molecules and their analogs, ranked together by spectral cosine.
 
-    A library molecule is shortlisted as it is, or as the parent of analogs,
-    gaining or losing one of the SUBSTITUENTS, that would match. Analogs rank
-    among the molecules shortlisted as they are by their parents' spectra
-    _transferred by the mass they gain. A molecule with no guess gets TOP_K
-    random library molecules instead.
+    A library molecule is shortlisted as it is, or, with ANALOGS, as the
+    parent of analogs, gaining or losing one of the SUBSTITUENTS, that would
+    match. Analogs rank among the molecules shortlisted as they are by their
+    parents' spectra _transferred by the mass they gain. A molecule with no
+    guess gets TOP_K random library molecules instead.
 
     Args:
         train: Every train spectrum, with TRAIN_COLUMNS.

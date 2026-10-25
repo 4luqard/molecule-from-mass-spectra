@@ -110,7 +110,8 @@ def test_library_identity_index_matches_tautomers_without_matching_isomers():
     assert _composition("C3H6O") == _composition("C3H9O+")
 
 
-def test_preparation_holds_query_source_out_of_real_spectral_retrieval():
+def test_preparation_holds_query_source_out_of_real_spectral_retrieval(monkeypatch):
+    monkeypatch.setattr(main, "ANALOGS", True)  # the answer is only among methanol's methyl analogs
     train = _train(["CCO", "COC", "CO"])
     sources = np.array([0, 1, 2])
     peaks = pa.table({

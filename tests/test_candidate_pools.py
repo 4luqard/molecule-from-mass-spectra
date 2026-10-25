@@ -24,6 +24,13 @@ from test_guesses import (
 )
 
 
+@pytest.fixture(autouse=True)
+def analogs(monkeypatch):
+    """main with ANALOGS: every candidate pool here holds analogs"""
+    import main
+    monkeypatch.setattr(main, "ANALOGS", True)
+
+
 @pytest.fixture(scope="module")
 def chemistry_cache():
     with ChemistryCache() as cache:

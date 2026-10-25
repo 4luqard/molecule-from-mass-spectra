@@ -11,6 +11,7 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
+import main
 from main import CATEGORICAL_COLUMNS, _analogs, _legacy_guesses, _row_vectors, _vectors
 
 APIGENIN = ("O=c1cc(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", "KZNIFHPLKGYRTM", "C15H10O5")
@@ -91,6 +92,12 @@ def _analog_smiles(smiles, modification):
     return [analog for analog, _ in _analogs(smiles, modification)]
 
 
+@pytest.fixture
+def analogs(monkeypatch):
+    """main with ANALOGS, as these tests of analog guesses need"""
+    monkeypatch.setattr(main, "ANALOGS", True)
+
+
 def _guessed(train, library, spectra):
     """Guesses, exactly as main makes them, for one molecule's (adduct, precursor_mz, spectrum) spectra,
     from ((normalized_smiles, inchikey14, molecular_formula), adduct, precursor_mz, spectrum) train rows
@@ -127,7 +134,7 @@ def test_random_guesses_come_from_the_library():
     assert set(guesses) <= {smiles for smiles, _, _ in FLAVONOIDS}
 
 
-def test_the_mass_difference_picks_the_substituent():
+def test_the_mass_difference_picks_the_substituent(analogs):
     """Luteolin, an oxygen heavier than apigenin, its only library match, is guessed among apigenin's hydroxy analogs"""
     train = [(APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
     guesses = _guessed(train, [0], [("[M+H]+", 287.0550, LUTEOLIN_SPECTRUM)])
@@ -135,13 +142,13 @@ def test_the_mass_difference_picks_the_substituent():
     assert {_formula(guess) for guess in guesses} == {"C15H10O6"}
 
 
-def test_analogs_can_lose_a_substituent():
+def test_analogs_can_lose_a_substituent(analogs):
     """Apigenin, one methyl lighter than acacetin, its only library match, is guessed as acacetin without its methyl"""
     train = [(ACACETIN, "[M+H]+", 285.0757, ACACETIN_SPECTRUM)]
     assert _guessed(train, [0], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)]) == [Chem.CanonSmiles(APIGENIN[0])]
 
 
-def test_analogs_rank_with_the_library_matches():
+def test_analogs_rank_with_the_library_matches(analogs):
     """Apigenin's methyl analogs, acacetin among them, come before biochanin A, an isomer of acacetin whose spectrum
     shares no peak with acacetin's, as apigenin's spectrum moved a methyl up shares three"""
     train = [(APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM), (BIOCHANIN_A, "[M+H]+", 285.0757, BIOCHANIN_A_SPECTRUM)]
@@ -150,7 +157,7 @@ def test_analogs_rank_with_the_library_matches():
     assert Chem.CanonSmiles(ACACETIN[0]) in guesses
 
 
-def test_analogs_displace_library_matches_less_like_the_molecule():
+def test_analogs_displace_library_matches_less_like_the_molecule(analogs):
     """Luteolin's analogs an oxygen lighter, apigenin among them, come before thirty flavonoids of apigenin's mass,
     as luteolin's spectrum moved an oxygen down is more like apigenin's than theirs are"""
     train = [(flavonoid, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM) for flavonoid in FLAVONOIDS]
@@ -162,7 +169,7 @@ def test_analogs_displace_library_matches_less_like_the_molecule():
     assert Chem.CanonSmiles(APIGENIN[0]) in guesses
 
 
-def test_guesses_at_most_25_analogs():
+def test_guesses_at_most_25_analogs(analogs):
     """Thirty flavonoids an oxygen lighter than luteolin give 25 guesses, though they have many more hydroxy analogs"""
     train = [(flavonoid, "[M+H]+", 271.0601, FLAVONOID_SPECTRUM) for flavonoid in FLAVONOIDS]
     guesses = _guessed(train, range(30), [("[M+H]+", 287.0550, LUTEOLIN_SPECTRUM)])
@@ -170,12 +177,21 @@ def test_guesses_at_most_25_analogs():
     assert {_formula(guess) for guess in guesses} == {"C15H10O6"}
 
 
-def test_a_library_match_is_not_guessed_again_as_an_analog():
+def test_a_library_match_is_not_guessed_again_as_an_analog(analogs):
     """2-Pyridone in the library comes first for its own spectrum, and 2-hydroxypyridine, its tautomer among
     pyridine's hydroxy analogs, is not guessed again, leaving 4- and 3-hydroxypyridine"""
     train = [(PYRIDINE, "[M+H]+", 80.0495, PYRIDINE_SPECTRUM), (PYRIDONE, "[M+H]+", 96.0444, PYRIDONE_SPECTRUM)]
     guesses = _guessed(train, [0, 1], [("[M+H]+", 96.0444, PYRIDONE_SPECTRUM)])
     assert guesses == [PYRIDONE[0], Chem.CanonSmiles("Oc1ccncc1"), Chem.CanonSmiles("Oc1cccnc1")]
+
+
+def test_guesses_no_analog_without_analogs():
+    """Without ANALOGS, luteolin's only library match apigenin, an oxygen lighter, gives no guess but random ones"""
+    train = [(APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)] + [
+        (flavonoid, "[M+H]+", 271.0601, FLAVONOID_SPECTRUM) for flavonoid in FLAVONOIDS]
+    guesses = _guessed(train, range(31), [("[M+H]+", 287.0550, LUTEOLIN_SPECTRUM)])
+    assert Chem.CanonSmiles(LUTEOLIN[0]) not in {Chem.CanonSmiles(guess) for guess in guesses}
+    assert {_formula(guess) for guess in guesses} == {"C15H10O5"}
 
 
 if __name__ == "__main__":
