@@ -98,6 +98,7 @@ VARIANTS = ("both", "fragments", "losses", "both_top3")  # kinds read and top pe
 KEEP_SHARES = (0.90, 0.95, 0.97, 0.98, 0.99, 0.995)  # calibration molecules' own formulas each margin keeps
 KEEP_SHARE = 0.97  # the list's margin; the lists themselves hold 99% of formulas
 MAIN_SHARE = KEEP_SHARES.index(KEEP_SHARE)
+FIRST_FORMULAS = 5  # a molecule's first formulas reported, in the order its cut ranks them
 BLOCK = 256  # molecules per kernel call
 ONE = np.uint64(1)
 ALL = ~np.uint64(0)
@@ -1624,6 +1625,20 @@ def _summarize(scores, explained_count, read, errors, true, margins, out_gap, ou
 
 
 @numba.njit(nogil=True)
+def _first_formulas(tiers, errors, counts, out_top, out_top_found):
+    """Writes the len(out_top) formulas of `counts` first by tier, then by error, earlier ones first on a tie."""
+    taken = np.zeros(len(tiers), np.bool_)
+    for k in range(min(len(out_top), len(tiers))):
+        first = -1
+        for i in range(len(tiers)):
+            if not taken[i] and (first < 0 or tiers[i] < tiers[first]
+                                 or (tiers[i] == tiers[first] and errors[i] < errors[first])):
+                first = i
+        taken[first] = True
+        out_top[k], out_top_found[k] = counts[first], True
+
+
+@numba.njit(nogil=True)
 def _score_block(molecules, mol_start, mol_end, mol_bounds, mol_usable, true_counts, row_mass, row_offset, row_read,
                  row_charge, row_ppm, row_floor, row_adduct, row_family, row_gained, row_look, row_enumeration,
                  row_hypotheses, hyp_center, hyp_window, hyp_neighbours, selected_mz, selected_count, lists,
@@ -1632,10 +1647,12 @@ def _score_block(molecules, mol_start, mol_end, mol_bounds, mol_usable, true_cou
     """Lists, reads and scores each of `molecules`, of one fold whose _fold_lists are `lists`, writing their fields
     of the out_ arrays.
 
-    out_top is a molecule's first formula: the one closest to its pooled
-    calibrated mass among those both's main margin keeps, or among all it
-    lists when it is not read; none (out_top_found false) when it lists
-    none or more than MAX_READ_CANDIDATES."""
+    out_top holds a molecule's FIRST_FORMULAS first formulas, as its cut
+    ranks them: those both's main margin keeps by their mass error to its
+    pooled calibrated mass, then the dropped ones by how far below the best
+    they score; by mass error alone when it is not read. None
+    (out_top_found false) past what it lists, or when it lists none or
+    more than MAX_READ_CANDIDATES."""
     listed_counts = np.zeros((MAX_READ_CANDIDATES, 10), np.int16)
     listed_mass = np.zeros(MAX_READ_CANDIDATES)
     hits, hit_kinds = np.empty(LOOKUP_ROOM, np.int64), np.empty(LOOKUP_ROOM, np.int64)
@@ -1660,11 +1677,10 @@ def _score_block(molecules, mol_start, mol_end, mol_bounds, mol_usable, true_cou
         if n == 0 or n > MAX_READ_CANDIDATES:
             continue
         if not mol_usable[m] or len(read_rows) == 0:
-            closest = 0
-            for i in range(1, n):
-                if abs(listed_mass[i] - pooled) < abs(listed_mass[closest] - pooled):
-                    closest = i
-            out_top[m], out_top_found[m] = listed_counts[closest], True
+            errors = np.empty(n)
+            for i in range(n):
+                errors[i] = abs(listed_mass[i] - pooled)
+            _first_formulas(np.zeros(n), errors, listed_counts, out_top[m], out_top_found[m])
             continue
         ion, gained = _ions_of(read_rows, row_gained)
         kind, rank, target, tolerance, item_ion, _, genuine = _items(
@@ -1686,11 +1702,11 @@ def _score_block(molecules, mol_start, mol_end, mol_bounds, mol_usable, true_cou
             errors[i] = abs(masses[i] - pooled) / pooled * 1e6
         _summarize(scores, explained_count, read, errors, true_sorted, margins, out_gap[m], out_kept[m],
                    out_kept_true[m], out_rank[m], out_misses[m])
-        best, first = scores[0].max(), -1
+        best = scores[0].max()
+        tiers = np.empty(n)
         for i in range(n):
-            if scores[0, i] >= best - margins[0, MAIN_SHARE] and (first < 0 or errors[i] < errors[first]):
-                first = i
-        out_top[m], out_top_found[m] = counts[first], True
+            tiers[i] = 0.0 if scores[0, i] >= best - margins[0, MAIN_SHARE] else best - scores[0, i]
+        _first_formulas(tiers, errors, counts, out_top[m], out_top_found[m])
 
 
 def _block_outputs(molecules: int) -> dict[str, np.ndarray]:
@@ -1702,8 +1718,9 @@ def _block_outputs(molecules: int) -> dict[str, np.ndarray]:
             "reps": np.zeros(molecules, np.int64), "reps_read": np.zeros(molecules, np.int64),
             "gap": np.full((molecules, len(VARIANTS)), np.nan), "kept": np.zeros(shape, np.int64),
             "kept_true": np.zeros(shape, np.bool_), "rank": np.zeros(shape, np.int64),
-            "misses": np.zeros((molecules, 3), np.int64), "top": np.zeros((molecules, 10), np.int16),
-            "top_found": np.zeros(molecules, np.bool_)}
+            "misses": np.zeros((molecules, 3), np.int64),
+            "top": np.zeros((molecules, FIRST_FORMULAS, 10), np.int16),
+            "top_found": np.zeros((molecules, FIRST_FORMULAS), np.bool_)}
 
 
 # ---- Data ----

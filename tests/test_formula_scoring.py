@@ -281,8 +281,11 @@ def test_scores_a_block_of_molecules_as_its_parts_do(table, molecule):
     assert (out["n"][0], out["ahead"][0], out["reps_read"][0]) == (listed, ahead, read)
     for name in ("gap", "kept", "kept_true", "rank", "misses"):
         np.testing.assert_array_equal(out[name], expected[name])
-    kept = np.flatnonzero(scores[0] >= scores[0].max() - margins[0, fsc.MAIN_SHARE])
-    assert out["top_found"][0] and (out["top"][0] == counts[order][kept[np.argmin(errors[kept])]]).all()
+    best = scores[0].max()
+    tiers = np.where(scores[0] >= best - margins[0, fsc.MAIN_SHARE], 0.0, best - scores[0])
+    first = np.lexsort((np.arange(len(errors)), errors, tiers))[:fsc.FIRST_FORMULAS]
+    assert out["top_found"][0, :len(first)].all() and not out["top_found"][0, len(first):].any()
+    np.testing.assert_array_equal(out["top"][0, :len(first)], counts[order][first])
 
 
 def test_takes_an_unread_molecules_closest_formula_first(table, molecule):
@@ -299,8 +302,9 @@ def test_takes_an_unread_molecules_closest_formula_first(table, molecule):
                      np.full((3, 2, fs.PEAKS_PER_SPECTRUM), 0.4), np.full((len(fsc.VARIANTS), len(fsc.KEEP_SHARES)), 5.0),
                      *out.values())
     (listed, _, _, _, pooled), counts, listed_mass = _fast_list(table, masses, 0.0, MOLECULE)
-    assert not out["read"][0] and out["top_found"][0]
-    assert (out["top"][0] == counts[np.argmin(np.abs(listed_mass[:listed] - pooled))]).all()
+    first = np.argsort(np.abs(listed_mass[:listed] - pooled), kind="stable")[:fsc.FIRST_FORMULAS]
+    assert not out["read"][0] and out["top_found"][0, :len(first)].all()
+    np.testing.assert_array_equal(out["top"][0, :len(first)], counts[first])
 
 
 def test_reads_a_dimer_as_its_monomer_ion():
