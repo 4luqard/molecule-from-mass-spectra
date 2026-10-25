@@ -419,14 +419,16 @@ def _read_train(data_dir: Path) -> pd.DataFrame:
     return pd.read_parquet(data_dir / "train.parquet", columns=META_COLUMNS, read_dictionary=CATEGORIES)
 
 
-def _split(n_rows: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _split(n_rows: int, sources: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Each train row's source, CV fold and the place of its source in that fold, both -1 for the holdout.
 
-    The sources are main._cached_train_sources' array; main._splits splits
-    them as main.py's validation does. A fold's first EVALUATION_SOURCES
-    sources are its evaluation molecules.
+    The sources are main._cached_train_sources' array, read from
+    SOURCES_PATH unless given; main._splits splits them as main.py's
+    validation does. A fold's first EVALUATION_SOURCES sources are its
+    evaluation molecules.
     """
-    sources = np.load(io.BytesIO(lzma.decompress(SOURCES_PATH.read_bytes())))
+    if sources is None:
+        sources = np.load(io.BytesIO(lzma.decompress(SOURCES_PATH.read_bytes())))
     if len(sources) != n_rows:
         raise ValueError(f"{len(sources):,} sources for {n_rows:,} train rows")
     holdout, folds = main._splits(sources, np.random.default_rng(main.SEED))
@@ -601,10 +603,41 @@ class TrainData:
     molecule_codes: np.ndarray
 
 
-def _train_data(data_dir: Path) -> TrainData:
-    """Reads train's metadata and derives each row's split, formula, masses and instrument."""
+def _appended(column: pd.Series, values: pd.Series) -> pd.Categorical:
+    """A categorical `column` with `values` after it: its categories keep their codes, new ones come last."""
+    categories = column.cat.categories
+    new = pd.Index(pd.unique(values.dropna().astype(str)), dtype=categories.dtype).difference(categories, sort=False)
+    categories = categories.append(new)
+    codes = np.concatenate([column.cat.codes.to_numpy(), categories.get_indexer(values.astype(object))])
+    return pd.Categorical.from_codes(codes, categories=categories)
+
+
+QUERY_FOLD = -2  # the fold of query rows _train_data appends, guessed from all of train
+QUERY_COLUMNS = ["adduct", "precursor_mz", "instrument_type", "collision_energy_ev", "ionization_mode"]
+
+
+def _train_data(data_dir: Path, sources: np.ndarray | None = None, queries: pd.DataFrame | None = None
+                ) -> TrainData:
+    """Reads train's metadata and derives each row's split, formula, masses and instrument.
+
+    Args:
+        data_dir: Holds train.parquet.
+        sources: main._cached_train_sources' array; read from SOURCES_PATH if not given.
+        queries: Spectra of molecules to guess, such as test's, with QUERY_COLUMNS and "molecule_id";
+            appended after train's rows without a formula, each molecule a source of QUERY_FOLD.
+    """
     train = _read_train(data_dir)
-    sources, folds, places = _split(len(train))
+    sources, folds, places = _split(len(train), sources)
+    if queries is not None:
+        molecules = pd.factorize(queries["molecule_id"])[0]
+        extra = queries[QUERY_COLUMNS].assign(ingest_lib="query")
+        train = pd.DataFrame({
+            column: _appended(train[column], extra.get(column, pd.Series([None] * len(extra))))
+            if column in CATEGORIES else np.concatenate([train[column].to_numpy(), extra[column].to_numpy()])
+            for column in train.columns})
+        sources = np.concatenate([sources, sources.max() + 1 + molecules])
+        folds = np.concatenate([folds, np.full(len(extra), QUERY_FOLD)])
+        places = np.concatenate([places, np.full(len(extra), -1)])
     formulas = train["molecular_formula"].cat.categories
     formula_codes = train["molecular_formula"].cat.codes.to_numpy()
     formula_counts, formula_usable = _parse(formulas)
@@ -641,19 +674,23 @@ def _libraries(data: TrainData, folds: tuple[int, ...] = tuple(range(main.N_FOLD
     """
     libraries = {}
     for fold in folds:
-        library_rows = np.flatnonzero((data.folds != -1) & (data.folds != fold))
-        rows = library_rows[data.formula_codes[library_rows] >= 0]
-        rows = rows[data.formula_usable[data.formula_codes[rows]]]
-        molecules = pd.DataFrame({"molecule": data.molecule_codes[rows],
-                                  "key": data.formula_keys[data.formula_codes[rows]],
-                                  "formula": data.formula_codes[rows]}).drop_duplicates("molecule")
-        libraries[fold] = {"bounds": _bounds(data.formula_counts[molecules["formula"].to_numpy()]),
-                           "keys": np.unique(molecules["key"].to_numpy()),
-                           "structures": molecules.groupby("key").size(),
-                           "offsets": _offsets(data.error, data.offset_groups, library_rows, data.n_offset_groups)}
-        _log(f"Fold {fold} library: {len(molecules):,} molecules, {len(libraries[fold]['keys']):,} formulas, "
-                    f"bounds {dict(zip(ELEMENTS, libraries[fold]['bounds'].tolist()))}")
+        libraries[fold] = _library_of(data, np.flatnonzero((data.folds >= 0) & (data.folds != fold)))
+        _log(f"Fold {fold} library: {libraries[fold]['structures'].sum():,} molecules, "
+             f"{len(libraries[fold]['keys']):,} formulas, "
+             f"bounds {dict(zip(ELEMENTS, libraries[fold]['bounds'].tolist()))}")
     return libraries
+
+
+def _library_of(data: TrainData, library_rows: np.ndarray) -> dict:
+    """_libraries' library of the given train rows."""
+    rows = library_rows[data.formula_codes[library_rows] >= 0]
+    rows = rows[data.formula_usable[data.formula_codes[rows]]]
+    molecules = pd.DataFrame({"molecule": data.molecule_codes[rows],
+                              "key": data.formula_keys[data.formula_codes[rows]],
+                              "formula": data.formula_codes[rows]}).drop_duplicates("molecule")
+    return {"bounds": _bounds(data.formula_counts[molecules["formula"].to_numpy()]),
+            "keys": np.unique(molecules["key"].to_numpy()), "structures": molecules.groupby("key").size(),
+            "offsets": _offsets(data.error, data.offset_groups, library_rows, data.n_offset_groups)}
 
 
 def _spectra(data: TrainData, rows: np.ndarray) -> pd.DataFrame:
