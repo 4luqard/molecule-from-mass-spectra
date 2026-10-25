@@ -615,7 +615,7 @@ def _train_data(data_dir: Path) -> TrainData:
     mass = np.where(adduct_codes >= 0, slope[adduct_codes] * mz + intercept[adduct_codes], np.nan)
     true_mass = np.where(formula_codes >= 0, formula_masses[formula_codes], np.nan)
     instruments = train["instrument_type"].cat.categories
-    instrument_codes = train["instrument_type"].cat.codes.to_numpy()
+    instrument_codes = train["instrument_type"].cat.codes.to_numpy().astype(np.int64)  # int8 codes overflow groups
     modes = train["ionization_mode"].cat.categories
     return TrainData(
         train=train, sources=sources, folds=folds, places=places, formulas=formulas, formula_codes=formula_codes,
