@@ -19,10 +19,10 @@ With DENOVO, each molecule also gets a few de novo guesses (denovo.py):
 molecules of its first candidate formulas, each made of two halves of
 library molecules, the few whose predicted spectra are most cosine-similar
 to its own. They come first when no library guess's cosine reaches
-NOVEL_FIRST_BELOW, and otherwise right after the closest library guess
-(PLACEMENT). Their predicted spectra's cosines, 0.1-0.4 even for the right
-molecule against measured cosines of 0.6-1, place them among the library's
-guesses only under the "below" and "cosine" rules.
+NOVEL_FIRST_BELOW, and otherwise right after the NOVEL_AFTER closest library
+guesses (PLACEMENT). Their predicted spectra's cosines, 0.1-0.4 even for the
+right molecule against measured cosines of 0.6-1, rank them among each other,
+and among the library's guesses only under the "below" and "cosine" rules.
 
 With FITTED_RANKER, the candidates are instead merged by the competition's
 identity and ranked by the policy scripts/train_ranker.py fits offline
@@ -114,10 +114,11 @@ PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candid
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
 ANALOGS = False  # shortlist library molecules as parents of analogs gaining or losing SUBSTITUENTS; off for now
 DENOVO = True  # guess each molecule a few de novo molecules of its first formulas (denovo.py), placed by PLACEMENT
-PLACEMENT = "second"  # "second": first when the best library guess's cosine is below NOVEL_FIRST_BELOW, else
-# right after it; "below": first then too, else among the library's guesses by its own cosine; "cosine": by its
-# own cosine only; "last": after the library's guesses
-NOVEL_FIRST_BELOW = 0.7  # cosine under which a molecule's best library guess yields first place to its de novo one
+PLACEMENT = "after"  # "after": first when the best library guess's cosine is below NOVEL_FIRST_BELOW, else
+# right after the NOVEL_AFTER best; "below": first then too, else among the library's guesses by their own
+# cosines; "cosine": by their own cosines only; "last": after the library's guesses
+NOVEL_FIRST_BELOW = 0.7  # cosine under which a molecule's best library guess yields first place to its de novo ones
+NOVEL_AFTER = 2  # best library guesses the de novo ones follow otherwise, under "after"
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
@@ -853,7 +854,7 @@ def _inchikey14(smiles: str) -> str | None:
 
 
 def _placed(guesses: list[str], scored: list[tuple[str, str, float]], novel: list[tuple[str, float]] | None,
-            placement: str | None = None, first_below: float | None = None) -> list[str]:
+            placement: str | None = None, first_below: float | None = None, after: int | None = None) -> list[str]:
     """A molecule's guesses with its de novo ones placed among them, at most TOP_K.
 
     Args:
@@ -862,7 +863,8 @@ def _placed(guesses: list[str], scored: list[tuple[str, str, float]], novel: lis
         novel: Its de novo guesses, best first, and their cosines. One that a library match or an earlier de novo
             guess already is, by InChIKey14, is not placed. A molecule without library matches gets them first.
         placement: PLACEMENT's rule; PLACEMENT if None.
-        first_below: NOVEL_FIRST_BELOW's cosine for the "second" and "below" rules; NOVEL_FIRST_BELOW if None.
+        first_below: NOVEL_FIRST_BELOW's cosine for the "after" and "below" rules; NOVEL_FIRST_BELOW if None.
+        after: NOVEL_AFTER's library guesses for the "after" rule; NOVEL_AFTER if None.
     """
     keys, new = {key for _, key, _ in scored}, []
     for smiles, cosine in novel or []:
@@ -875,10 +877,11 @@ def _placed(guesses: list[str], scored: list[tuple[str, str, float]], novel: lis
     placement = PLACEMENT if placement is None else placement
     first_below = NOVEL_FIRST_BELOW if first_below is None else first_below
     made = [smiles for smiles, _ in new]
-    if not scored or placement in ("second", "below") and scored[0][2] < first_below:
+    after = NOVEL_AFTER if after is None else after
+    if not scored or placement in ("after", "below") and scored[0][2] < first_below:
         placed = made + guesses
-    elif placement == "second":
-        placed = guesses[:1] + made + guesses[1:]
+    elif placement == "after":
+        placed = guesses[:after] + made + guesses[after:]
     elif placement in ("cosine", "below"):  # merged by cosine, a library guess first on a tie
         placed, i = [], 0
         for smiles, cosine in sorted(new, key=lambda pair: -pair[1]):
