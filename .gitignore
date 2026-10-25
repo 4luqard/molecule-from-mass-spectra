@@ -226,3 +226,8 @@ __marimo__/
 # Cache module copied from the polymer prediction project, and the cache it writes
 /cache.py
 /cache.csv
+
+# Agent notes, run logs and docs written while working, kept out of the repo
+/AGENTS.md
+/logs/
+/docs/
