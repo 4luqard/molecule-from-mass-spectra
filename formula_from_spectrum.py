@@ -648,8 +648,11 @@ def _candidates(group: pd.DataFrame, library: dict, true_key: int) -> dict:
 
 
 def _near(masses: np.ndarray, centers: np.ndarray) -> np.ndarray:
-    """Whether each of `masses` lies within CANDIDATE_PPM of any of `centers`."""
-    return (np.abs(masses[:, None] - centers[None, :]) <= centers[None, :] * CANDIDATE_PPM * 1e-6).any(axis=1)
+    """Whether each of `masses` lies within CANDIDATE_PPM of any of `centers`, one distinct center at a time."""
+    near = np.zeros(len(masses), dtype=bool)
+    for center in np.unique(centers):
+        near |= np.abs(masses - center) <= center * CANDIDATE_PPM * 1e-6
+    return near
 
 
 def _read(group: pd.DataFrame, peaks: Peaks, tolerances: dict, ions: dict, genuine: dict, library: dict,
