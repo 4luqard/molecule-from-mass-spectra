@@ -26,6 +26,9 @@ It differs from formula_from_spectrum.py, for time, where:
 - a dimer [2M+X] is read as its monomer ion [M+X], which a dimer falls
   apart into before it fragments; there a dimer's fragment could be a part
   of both molecules, a search far larger;
+- a spectrum's PEAKS_READ most intense peaks are read, as fs.VARIANTS'
+  both_top5 reads them: on every CV molecule it keeps the right formula as
+  often as reading ten, among fewer candidates, from a third of the items;
 - a fragment heavier than FRAGMENT_SIDE_MASS that loses more than
   LOSS_SIDE_MASS is not read;
 - a molecule listing more than MAX_READ_CANDIDATES formulas is not read and
@@ -83,7 +86,8 @@ INDEX_STEP = 0.01  # Da per bin of the listing table's coarse mass index
 HELD_STEP = 0.05  # Da per bin of a held-counts table's coarse mass index
 EDGE = 1e-7  # Da from a window's edge within which ffm._table_pass's own float tests decide, far past their rounding
 BOUNDARY = 1e-6  # share of twice a tolerance from a class boundary within which a part's mass is summed exactly
-VARIANTS = ("both", "fragments", "losses", "both_top5", "both_top3")  # as fs.VARIANTS: kinds read, top peaks
+PEAKS_READ = 5  # most intense fragment peaks of a spectrum read, as fs.VARIANTS' both_top5
+VARIANTS = ("both", "fragments", "losses", "both_top3")  # kinds read and top peaks, as fs.VARIANTS
 KEEP_SHARES = (0.90, 0.95, 0.97, 0.98, 0.99, 0.995)  # calibration molecules' own formulas each margin keeps
 KEEP_SHARE = 0.97  # the list's margin; the lists themselves hold 99% of formulas
 BLOCK = 256  # molecules per kernel call
@@ -469,6 +473,9 @@ def _items(read_rows, ion, selected_mz, selected_count, charge, ppm, floor, addu
         read_rows: The molecule's read spectra, in their order.
         ion: Each read spectrum's ion: its row of the molecule's distinct gained atoms.
 
+    Clusters span the items of all fs.PEAKS_PER_SPECTRUM peaks; each is read
+    by its best-ranked item among the top PEAKS_READ, if it holds one.
+
     Returns:
         Per representative, grouped by ion: kind, intensity rank, target,
         tolerance, ion, family and genuineness.
@@ -515,8 +522,9 @@ def _items(read_rows, ion, selected_mz, selected_count, charge, ppm, floor, addu
         cluster[item] = clusters
     best = np.full(clusters + 1, -1)
     for item in range(m):  # fs._representatives: the best-ranked, the first on a tie
-        if best[cluster[item]] < 0 or rank[item] < rank[best[cluster[item]]]:
+        if rank[item] < PEAKS_READ and (best[cluster[item]] < 0 or rank[item] < rank[best[cluster[item]]]):
             best[cluster[item]] = item
+    best = best[best >= 0]
     by_ion = np.empty(len(best))
     for i in range(len(best)):
         by_ion[i] = ion[origin[best[i]]]
@@ -994,8 +1002,7 @@ def _score(counts, item_ion, ion_gained, kind, rank, target, tolerance, genuine,
             missed = np.log(1 - g)
             for hits in range(CLASSES):  # fs._scores, less what a miss scores
                 table[hits] = np.log(g / ((hits + 0.5) / (2 * DECOYS + 1)) + 1 - g) - missed
-            member[0], member[1], member[2] = True, kind[i] == 0, kind[i] == 1
-            member[3], member[4] = rank[i] < 5, rank[i] < 3
+            member[0], member[1], member[2], member[3] = True, kind[i] == 0, kind[i] == 1, rank[i] < 3
             for v in range(len(VARIANTS)):
                 if member[v]:
                     base[v] += missed

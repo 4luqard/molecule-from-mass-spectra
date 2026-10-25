@@ -165,6 +165,7 @@ def test_reads_the_items_formula_from_spectrum_reads(molecule):
     """Each cluster of fragments or gaps of one adduct is read once, by its best-ranked item"""
     items, reps, _, _ = _expected_items(molecule)
     fast, _ = _fast_items(molecule)
+    reps = reps[items["rank"][reps] < fsc.PEAKS_READ]
     expected = np.column_stack([items["kind"][reps], items["rank"][reps], items["target"][reps],
                                 items["tolerance"][reps]])
     found = np.column_stack([fast["kind"], fast["rank"], fast["target"], fast["tolerance"]])
@@ -180,6 +181,7 @@ def test_scores_every_candidate_as_formula_from_spectrum_does(table, molecule):
     counts = counts[np.argsort(counts @ ffm.ELEMENT_MASSES, kind="stable")]
     items, reps, molecules, gained = _expected_items(molecule)
     fast, ion_gained = _fast_items(molecule)
+    reps = reps[items["rank"][reps] < fsc.PEAKS_READ]
     order = np.lexsort((items["target"][reps], items["kind"][reps], items["rank"][reps]))
     by_ion = np.lexsort((fast["target"], fast["kind"], fast["rank"]))
     reps, fast = reps[order], {key: values[by_ion] for key, values in fast.items()}
@@ -199,7 +201,7 @@ def test_scores_every_candidate_as_formula_from_spectrum_does(table, molecule):
     np.testing.assert_array_equal(hits[:, ~unread], expected_hits[:, ~unread])
     expected_scores = fs._scores(errors, expected_hits, read, genuine)
     np.testing.assert_allclose(scores[0], expected_scores[:, ~unread].sum(axis=1), rtol=0, atol=1e-9)
-    np.testing.assert_allclose(scores[3], expected_scores[:, ~unread & (read["rank"] < 5)].sum(axis=1), rtol=0,
+    np.testing.assert_allclose(scores[3], expected_scores[:, ~unread & (read["rank"] < 3)].sum(axis=1), rtol=0,
                                atol=1e-9)
     np.testing.assert_array_equal(explained_count, (errors <= read["tolerance"])[:, ~unread].sum(axis=1))
     assert read_count == (~unread).sum()
@@ -308,3 +310,30 @@ def test_reads_the_peaks_formula_from_spectrum_reads(tmp_path):
     found = fsc._read_peaks(tmp_path, rows, precursor)
     for name in ("rows", "mzs", "intensities", "offsets"):
         np.testing.assert_array_equal(getattr(found, name), getattr(expected, name))
+
+
+def test_reads_a_top_cluster_bridged_by_a_weaker_peak_once():
+    """Clusters span all ten peaks' items, then their best is read if in the top PEAKS_READ, as fs.VARIANTS' both_top5"""
+    tolerances = {("Orbitrap/FT", "positive"): (8.0, 5e-4)}
+    filler = 300.0 + np.arange(1, 10) * 7.3  # peaks far from the cluster, and from each other's gaps
+    first = np.concatenate([[200.0], filler])  # 200.0000 strongest
+    second = np.concatenate([[200.0028], filler[:5], [200.0014], filler[5:8]])  # 200.0028 second, 200.0014 eighth
+    second[[0, 1]] = second[[1, 0]]
+    intensities = np.linspace(1.0, 0.1, 10)
+    peaks = fs.Peaks(np.arange(2), np.concatenate([first, second]), np.tile(intensities, 2), np.array([0, 10, 20]))
+    group = pd.DataFrame({"row": np.arange(2), "family": "Orbitrap/FT", "mode": "positive", "adduct": "[M+H]+",
+                          "energy": "20–25 eV"})
+    ions = fsc._reading_ions(pd.Index(["[M+H]+"]))
+    items, _, _ = fs._items(group, peaks, tolerances, ions)
+    expected = fs._representatives(items, items["rank"] < fsc.PEAKS_READ)
+    selected_mz, selected_count = np.zeros((2, fs.PEAKS_PER_SPECTRUM)), np.zeros(2, np.int64)
+    fsc._select_rows(np.arange(2), peaks.mzs, peaks.intensities, peaks.offsets[:-1], peaks.offsets[1:],
+                     np.full(2, 8.0), np.full(2, 5e-4), selected_mz, selected_count)
+    ion, _ = fsc._ions_of(np.arange(2), np.tile(ions["[M+H]+"][1], (2, 1)))
+    kind, rank, target, *_ = fsc._items(np.arange(2), ion, selected_mz, selected_count, np.ones(2, np.int64),
+                                        np.full(2, 8.0), np.full(2, 5e-4), np.zeros(2, np.int64),
+                                        np.full(2, FAMILY["Orbitrap/FT"]), np.zeros((3, 2, fs.PEAKS_PER_SPECTRUM)))
+    near = np.abs(target - (200.0 + ELECTRON_MASS)) < 0.01
+    assert near.sum() == 1 and rank[near][0] == 0
+    found = np.sort(target)
+    np.testing.assert_allclose(found, np.sort(items["target"][expected]), rtol=0, atol=0)
