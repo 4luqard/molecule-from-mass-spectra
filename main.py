@@ -18,8 +18,10 @@ train molecules instead.
 With DENOVO, each molecule also gets one de novo guess (denovo.py): one
 molecule of its first candidate formula, made of two halves of library
 molecules, and one spectrum predicted for it. It comes first when no library
-guess's cosine reaches NOVEL_FIRST_BELOW, and otherwise ranks among them by
-its predicted spectrum's cosine (PLACEMENT).
+guess's cosine reaches NOVEL_FIRST_BELOW, and otherwise second, right after
+the closest library guess (PLACEMENT). Its predicted spectrum's own cosine,
+0.1-0.4 even for the right molecule against measured cosines of 0.6-1,
+ranks it only under the "below" and "cosine" rules.
 
 With FITTED_RANKER, the candidates are instead merged by the competition's
 identity and ranked by the policy scripts/train_ranker.py fits offline
@@ -111,8 +113,9 @@ PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candid
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
 ANALOGS = False  # shortlist library molecules as parents of analogs gaining or losing SUBSTITUENTS; off for now
 DENOVO = True  # guess each molecule one de novo molecule of its first formula (denovo.py), placed by PLACEMENT
-PLACEMENT = "below"  # "cosine": among the library's guesses by its cosine; "last": after them; "below": first
-# when the best library guess's cosine is below NOVEL_FIRST_BELOW, else by its cosine
+PLACEMENT = "second"  # "second": first when the best library guess's cosine is below NOVEL_FIRST_BELOW, else
+# right after it; "below": first then too, else among the library's guesses by its own cosine; "cosine": by its
+# own cosine only; "last": after the library's guesses
 NOVEL_FIRST_BELOW = 0.7  # cosine under which a molecule's best library guess yields first place to its de novo one
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
@@ -865,8 +868,10 @@ def _placed(guesses: list[str], scored: list[tuple[str, str, float]], novel: tup
     smiles, cosine = novel
     placement = PLACEMENT if placement is None else placement
     first_below = NOVEL_FIRST_BELOW if first_below is None else first_below
-    if not scored or placement == "below" and scored[0][2] < first_below:
+    if not scored or placement in ("second", "below") and scored[0][2] < first_below:
         place = 0
+    elif placement == "second":
+        place = 1
     elif placement in ("cosine", "below"):
         place = sum(score >= cosine for _, _, score in scored)
     else:  # "last"

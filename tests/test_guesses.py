@@ -207,12 +207,12 @@ def test_places_a_de_novo_guess_by_its_cosine(monkeypatch):
 
 def test_a_de_novo_guess_comes_first_below_a_close_library_match():
     """Under the default rule luteolin comes first for a spectrum whose best library match, genistein, is only
-    0.55 alike, and by its cosine after apigenin, an exact match"""
+    0.55 alike, and second after apigenin, an exact match, however low its own cosine"""
     train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM)]
     assert _guessed(train, [0], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], (LUTEOLIN[0], 0.1)) == \
         [LUTEOLIN[0], GENISTEIN[0]]
     train.append((APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM))
-    assert _guessed(train, [0, 1], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], (LUTEOLIN[0], 0.6)) == \
+    assert _guessed(train, [0, 1], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], (LUTEOLIN[0], 0.1)) == \
         [APIGENIN[0], LUTEOLIN[0], GENISTEIN[0]]
 
 
@@ -233,11 +233,11 @@ def test_a_de_novo_guess_comes_first_before_random_ones():
 
 @pytest.mark.parametrize("placement, below, cosine, place", [
     ("cosine", 0.75, 0.655, 5), ("cosine", 0.75, 0.1, 25), ("last", 0.75, 0.95, 24), ("below", 0.6, 0.655, 5),
-    ("below", 0.75, 0.0, 0),
+    ("below", 0.75, 0.0, 0), ("second", 0.6, 0.1, 1), ("second", 0.75, 0.1, 0),
 ])
 def test_placement_rules(monkeypatch, placement, below, cosine, place):
     """PLACEMENT puts a de novo guess by its cosine (dropped past the last place), last, or first when the best
-    library guess's cosine, 0.7, is below NOVEL_FIRST_BELOW and else by its cosine"""
+    library guess's cosine, 0.7, is below NOVEL_FIRST_BELOW and else by its cosine ("below") or second"""
     monkeypatch.setattr(main, "PLACEMENT", placement)
     monkeypatch.setattr(main, "NOVEL_FIRST_BELOW", below)
     scored = [(f"C{'C' * i}O", f"KEY{i:011d}", 0.7 - 0.01 * i) for i in range(TOP_K)]
