@@ -1,0 +1,1650 @@
+"""Scores the formula candidates of every molecule outside the holdout with its spectra, within minutes.
+
+formula_from_spectrum.py lists each molecule's candidate formulas and checks
+every one against the molecule's spectra: a candidate explains a fragment
+peak, or the gap between two, when some part of its ion weighs the item's
+mass within the fragment tolerance, and is scored by the log likelihood
+ratio of what it explains and misses, an item counting by how seldom the
+candidate explains decoy masses beside it. It searches each candidate's
+parts on their own: on the 15 ppm lists, a median 435 formulas, its Kaggle
+run died after 9.8 h, short of the 6,000 CV molecules.
+
+Here the same scores come from one search per item, for every molecule of
+the CV folds:
+- an item's parts are searched once, within the bounds of all candidates'
+  ions, among the heteroatom counts some candidate holds; which candidates
+  hold a part is the AND of bitsets, one bit per candidate, of "holds at
+  least k of this element";
+- a fragment heavier than FRAGMENT_SIDE_MASS is searched from what its ion
+  loses instead, when that is lighter than LOSS_SIDE_MASS: each candidate's
+  own ion mass then sets the error, so the candidates, sorted by mass, fall
+  into runs of one decoy window;
+- listing, reading and scoring run in numba over blocks of molecules, so no
+  Python runs per molecule.
+
+It differs from formula_from_spectrum.py, for time, where:
+- a dimer [2M+X] is read as its monomer ion [M+X], which a dimer falls
+  apart into before it fragments; there a dimer's fragment could be a part
+  of both molecules, a search far larger;
+- a fragment heavier than FRAGMENT_SIDE_MASS that loses more than
+  LOSS_SIDE_MASS is not read;
+- a molecule listing more than MAX_READ_CANDIDATES formulas is not read and
+  keeps them all;
+- fragment tolerances are read from single-molecule ions only, as a
+  dimer's peaks, read from its monomer ion, match less cleanly than its
+  instrument measures;
+- a list is not listed past MAX_READ_CANDIDATES: the true formula's
+  verdict and rank by mass are found around its own mass instead;
+- every part of an item counts, where a search there held fs.BUFFER_ROWS.
+The CALIBRATION_SOURCES after each CV fold's first EVALUATION_SOURCES set
+the fragment tolerances, how often items are genuine and the keep margins,
+as there; every other source of the CV folds is scored. The holdout is not
+read, nor is test.parquet.
+"""
+import json
+import math
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numba
+import numpy as np
+import pandas as pd
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+from numba.cpython.unsafe.numbers import trailing_zeros
+
+import formula_from_mass as ffm
+import formula_from_spectrum as fs
+import main
+
+DECOYS = fs.DECOYS_PER_SIDE
+EXPLAINED = 2 * DECOYS  # class of a part within tolerance; classes below it are decoy windows, positive errors first
+CLASSES = EXPLAINED + 1
+N_ION = len(fs.ION_ELEMENTS)  # C H N O P S F Cl Br I Na K
+ION_MASSES = fs.ION_MASSES
+ELEMENT_MASSES = ffm.ELEMENT_MASSES
+RATIO_LOW, RATIO_HIGH = ffm.RATIO_LOW, ffm.RATIO_HIGH
+MISREADS = fs.MISREADS
+ISOTOPE_SHIFTS = fs.ISOTOPE_SHIFTS
+LOSS_LOW, LOSS_HIGH = fs.LOSS_RANGE
+RDBE_FLOORS = fs.RDBE_FLOORS
+GENUINE_FLOOR = fs.GENUINE_BOUNDS[0]  # genuineness of an item no calibration item matches
+CANDIDATE_PPM = fs.CANDIDATE_PPM
+FRAGMENT_SIDE_MASS = 250.0  # Da; heavier fragments are searched from what their ion loses
+LOSS_SIDE_MASS = 120.0  # Da; a fragment heavier than FRAGMENT_SIDE_MASS that loses more is not read
+TABLE_MASS = FRAGMENT_SIDE_MASS + 30.0  # Da of heteroatoms searched: past both sides' windows and candidates' spread
+CLUSTER_GAP = 0.3  # Da between consecutive candidate ions that splits a loss-side search
+MAX_READ_CANDIDATES = 5_000  # a molecule listing more is not read
+INDEX_STEP = 0.01  # Da per bin of the listing table's coarse mass index
+HELD_STEP = 0.05  # Da per bin of a held-counts table's coarse mass index
+EDGE = 1e-7  # Da from a window's edge within which ffm._table_pass's own float tests decide, far past their rounding
+BOUNDARY = 1e-6  # share of twice a tolerance from a class boundary within which a part's mass is summed exactly
+VARIANTS = ("both", "fragments", "losses", "both_top5", "both_top3")  # as fs.VARIANTS: kinds read, top peaks
+KEEP_SHARES = (0.90, 0.95, 0.97, 0.98, 0.99, 0.995)  # calibration molecules' own formulas each margin keeps
+KEEP_SHARE = 0.97  # the list's margin; the lists themselves hold 99% of formulas
+BLOCK = 256  # molecules per kernel call
+ONE = np.uint64(1)
+ALL = ~np.uint64(0)
+RAREST_FIRST = np.array([9, 8, 7, 6, 5, 4, 3, 2])  # ION columns I Br Cl F S P O N
+OUTPUT_DIR = ffm.OUTPUT_DIR
+
+
+# ---- Sorting ----
+# Plain loops, as numba compiles np.argsort, np.searchsorted, np.median and np.unique slowly
+
+@numba.njit(nogil=True)
+def _stable_order(values):
+    """np.argsort(values, kind="stable"), by a bottom-up merge sort."""
+    n = len(values)
+    order = np.arange(n)
+    spare = np.empty(n, np.int64)
+    width = 1
+    while width < n:
+        for start in range(0, n, 2 * width):
+            middle, end = min(start + width, n), min(start + 2 * width, n)
+            i, j, k = start, middle, start
+            while i < middle and j < end:
+                if values[order[j]] < values[order[i]]:
+                    spare[k] = order[j]
+                    j += 1
+                else:
+                    spare[k] = order[i]
+                    i += 1
+                k += 1
+            while i < middle:
+                spare[k] = order[i]
+                i += 1
+                k += 1
+            while j < end:
+                spare[k] = order[j]
+                j += 1
+                k += 1
+        order, spare = spare, order
+        width *= 2
+    return order
+
+
+@numba.njit(nogil=True)
+def _lower_bound(values, value, low, high):
+    """The first place in [low, high) whose value is at least `value`: np.searchsorted's left side."""
+    while low < high:
+        middle = (low + high) >> 1
+        if values[middle] < value:
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+
+@numba.njit(nogil=True)
+def _upper_bound(values, value, low, high):
+    """The first place in [low, high) whose value exceeds `value`: np.searchsorted's right side."""
+    while low < high:
+        middle = (low + high) >> 1
+        if values[middle] <= value:
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+
+@numba.njit(nogil=True)
+def _sorted(values):
+    """A sorted copy of a short array, by insertion."""
+    out = values.copy()
+    for i in range(1, len(out)):
+        value, j = out[i], i - 1
+        while j >= 0 and out[j] > value:
+            out[j + 1] = out[j]
+            j -= 1
+        out[j + 1] = value
+    return out
+
+
+@numba.njit(nogil=True)
+def _median(values):
+    """np.median of a short array."""
+    ordered = _sorted(values)
+    n = len(ordered)
+    return ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+
+
+# ---- Listing ----
+
+def _listing_table(bounds: np.ndarray) -> tuple[np.ndarray, ...]:
+    """What _list_molecule lists from within `bounds`.
+
+    Returns:
+        ffm._heteroatom_table's counts, masses and parity starts; a coarse
+        index, per parity, of the first row at each INDEX_STEP of mass; and
+        _golden_bounds up to bounds' carbons.
+    """
+    counts, masses, _, starts = ffm._heteroatom_table(bounds)
+    grid = np.arange(int(masses.max() / INDEX_STEP) + 2) * INDEX_STEP
+    index = np.stack([starts[parity] + np.searchsorted(masses[starts[parity]:starts[parity + 1]], grid)
+                      for parity in range(2)])
+    return (counts, masses, starts, index, *_golden_bounds(int(bounds[0]), int(max(bounds.max(), bounds[1]))))
+
+
+def _golden_bounds(carbons: int, most: int) -> tuple[np.ndarray, np.ndarray]:
+    """Per element and carbon count, the fewest and most atoms ffm._is_golden's element/C ratios allow.
+
+    Found by its own float division for each count up to `most`, so that
+    comparing counts with them decides exactly as it does.
+    """
+    low = np.zeros((10, carbons + 1), np.int64)
+    high = np.zeros((10, carbons + 1), np.int64)
+    for c in range(1, carbons + 1):
+        for e in range(1, 10):
+            allowed = [n for n in range(most + 1) if not (n / c < RATIO_LOW[e] or n / c > RATIO_HIGH[e])]
+            low[e, c], high[e, c] = (allowed[0], allowed[-1]) if allowed else (1, 0)
+    return low, high
+
+
+@numba.njit(nogil=True)
+def _golden(formula, low, high):
+    """ffm._is_golden of a formula holding carbon, its ratios read from _golden_bounds."""
+    c = formula[0]
+    for e in range(1, 10):
+        if formula[e] < low[e, c] or formula[e] > high[e, c]:
+            return False
+    n, o, p, s = formula[2], formula[3], formula[4], formula[5]
+    if n > 1 and o > 1 and p > 1 and s > 1 and (n >= 10 or o >= 20 or p >= 4 or s >= 3):
+        return False
+    if n > 3 and o > 3 and p > 3 and (n >= 11 or o >= 22 or p >= 6):
+        return False
+    if o > 1 and p > 1 and s > 1 and (o >= 14 or p >= 3 or s >= 3):
+        return False
+    if p > 1 and s > 1 and n > 1 and (p >= 3 or s >= 3 or n >= 4):
+        return False
+    if n > 6 and o > 6 and s > 6 and (n >= 19 or o >= 14 or s >= 8):
+        return False
+    return True
+
+
+@numba.njit(nogil=True)
+def _first_at(masses, end, index, parity, value):
+    """The first row of a parity segment ending at `end` with a mass of at least `value`."""
+    b = int(value / INDEX_STEP) if value > 0 else 0
+    if b >= index.shape[1]:
+        return end
+    row = index[parity, b]
+    while row < end and masses[row] < value:
+        row += 1
+    return row
+
+
+@numba.njit(nogil=True)
+def _list_window(low, high, scan_low, scan_high, bounds, table_counts, table_masses, starts, index, golden_low,
+                 golden_high, near, pooled, true_counts, true_error, out_counts, out_mass, tally, rank_only):
+    """fs._candidates' golden formulas of one merged window [low, high] near a calibrated center, weighing within
+    [scan_low, scan_high], found as ffm._table_pass finds them.
+
+    A formula clearly inside the window is taken without ffm._table_pass's
+    own float tests, which only decide within EDGE of its edges.
+
+    Args:
+        tally: Accumulates how many are listed, how many written to
+            out_counts and out_mass, the true formula's place among those
+            written, how many lie closer to `pooled` than it (with
+            `rank_only`, all that is counted), and whether it is listed.
+
+    Returns:
+        False once more are listed than out_mass holds (never with
+        `rank_only`), and the window was left unfinished.
+    """
+    carbon, hydrogen = ELEMENT_MASSES[0], ELEMENT_MASSES[1]
+    heaviest = 0.0
+    for parity in range(2):
+        if starts[parity + 1] > starts[parity]:
+            heaviest = max(heaviest, table_masses[starts[parity + 1] - 1])
+    most_raising = bounds[2] + bounds[4]
+    formula = np.zeros(10, np.int64)
+    slack = ffm.SEARCH_SLACK
+    for c in range(1, bounds[0] + 1):  # a golden formula holds carbon
+        mass_c = c * carbon
+        if mass_c > scan_high + slack:
+            break
+        first = max(0, math.ceil((scan_low - slack - heaviest - mass_c) / hydrogen), golden_low[1, c])
+        for h in range(first, min(bounds[1], golden_high[1, c]) + 1):
+            base = mass_c + h * hydrogen
+            if base > scan_high + slack or 2 * c + 2 + most_raising - h < 0:
+                break
+            parity = h % 2  # rows whose share of twice the RDBE leaves it even
+            end = starts[parity + 1]
+            row = _first_at(table_masses, end, index, parity, scan_low - base - slack)
+            stop = scan_high - base + slack
+            formula[0], formula[1] = c, h
+            while row < end and table_masses[row] <= stop:
+                halogens = (np.int64(table_counts[row, 4]) + table_counts[row, 5] + table_counts[row, 6]
+                            + table_counts[row, 7])
+                if 2 * c + 2 + np.int64(table_counts[row, 0]) + table_counts[row, 2] - h - halogens < 0:
+                    row += 1
+                    continue
+                mass_n = table_masses[row]
+                approximate = mass_n + base
+                inside = low + EDGE < approximate < high - EDGE
+                if not inside and low - EDGE <= approximate <= high + EDGE:  # ffm._table_pass's own tests
+                    first_c = max(0, math.ceil((low - mass_n - bounds[1] * hydrogen) / carbon))
+                    last_c = min(bounds[0], math.floor((high - mass_n) / carbon))
+                    rest = mass_n + c * carbon
+                    first_h = max(0, math.ceil((low - rest) / hydrogen))
+                    last_h = min(bounds[1], math.floor((high - rest) / hydrogen))
+                    inside = first_c <= c <= last_c and first_h <= h <= last_h
+                if inside:
+                    for j in range(8):
+                        formula[2 + j] = table_counts[row, j]
+                    if _golden(formula, golden_low, golden_high):
+                        mass = 0.0
+                        for e in range(10):
+                            mass += formula[e] * ELEMENT_MASSES[e]
+                        is_near = False
+                        for center in near:  # fs._near
+                            if abs(mass - center) <= center * CANDIDATE_PPM * 1e-6:
+                                is_near = True
+                                break
+                        if is_near:
+                            same = True
+                            for e in range(10):
+                                if formula[e] != true_counts[e]:
+                                    same = False
+                                    break
+                            if same:
+                                tally[4] = 1
+                                if not rank_only and tally[1] < len(out_mass):
+                                    tally[2] = tally[1]
+                            elif abs(mass - pooled) / pooled * 1e6 < true_error:
+                                tally[3] += 1
+                            if not rank_only:
+                                if tally[1] < len(out_mass):
+                                    for e in range(10):
+                                        out_counts[tally[1], e] = formula[e]
+                                    out_mass[tally[1]] = mass
+                                    tally[1] += 1
+                                tally[0] += 1
+                                if tally[0] > len(out_mass):
+                                    return False
+                row += 1
+    return True
+
+
+@numba.njit(nogil=True)
+def _list_molecule(masses, offsets, bounds, table_counts, table_masses, starts, index, golden_low, golden_high,
+                   true_counts, out_counts, out_mass):
+    """fs._candidates' golden formulas listed from the calibrated masses, written to out_counts and out_mass.
+
+    Listing stops once more are listed than out_mass holds; the true
+    formula's verdict and its rank by mass error are then found by
+    listing only around its own mass, and around the pooled mass as far
+    as it lies.
+
+    Returns:
+        How many are listed (len(out_mass) + 1 when listing stopped), the
+        true formula's place among those written (-1 if not listed or not
+        written), whether it is listed, how many listed formulas lie closer
+        to the calibrated pooled mass than it, and that pooled mass.
+    """
+    k = len(masses)
+    calibrated = np.empty(k)
+    for j in range(k):
+        calibrated[j] = masses[j] * (1 - offsets[j] * 1e-6)
+    pooled = _median(masses)
+    pooled_calibrated = _median(calibrated)
+    per_setup = 1 + k + len(MISREADS)
+    centers = np.empty(2 * per_setup)
+    for setup in range(2):
+        mean = pooled if setup == 0 else pooled_calibrated
+        spectra = masses if setup == 0 else calibrated
+        centers[setup * per_setup] = mean
+        for j in range(k):
+            centers[setup * per_setup + 1 + j] = spectra[j]
+        for j in range(len(MISREADS)):
+            centers[setup * per_setup + 1 + k + j] = mean + MISREADS[j]
+    near = _sorted(centers[per_setup:])  # its distinct values, as np.unique has them
+    distinct = 1
+    for j in range(1, len(near)):
+        if near[j] != near[distinct - 1]:
+            near[distinct] = near[j]
+            distinct += 1
+    near = near[:distinct]
+    ordered = _sorted(centers)
+    lows, highs = np.empty(len(ordered)), np.empty(len(ordered))
+    windows = 0
+    for center in ordered:  # ffm._windows
+        low, high = center * (1 - CANDIDATE_PPM * 1e-6), center * (1 + CANDIDATE_PPM * 1e-6)
+        if windows and low <= highs[windows - 1]:
+            highs[windows - 1] = max(highs[windows - 1], high)
+        else:
+            lows[windows], highs[windows] = low, high
+            windows += 1
+    true_mass = 0.0
+    for e in range(10):
+        true_mass += true_counts[e] * ELEMENT_MASSES[e]
+    true_error = abs(true_mass - pooled_calibrated) / pooled_calibrated * 1e6
+    tally = np.zeros(5, np.int64)
+    tally[2] = -1
+    for window in range(windows):
+        if not _list_window(lows[window], highs[window], lows[window], highs[window], bounds, table_counts,
+                            table_masses, starts, index, golden_low, golden_high, near, pooled_calibrated,
+                            true_counts, true_error, out_counts, out_mass, tally, False):
+            break
+    if tally[0] <= len(out_mass):
+        return tally[0], tally[2], tally[4] == 1, tally[3], pooled_calibrated
+    found = np.zeros(5, np.int64)  # around the true formula's own mass
+    for window in range(windows):
+        _list_window(lows[window], highs[window], max(lows[window], true_mass - EDGE),
+                     min(highs[window], true_mass + EDGE), bounds, table_counts, table_masses, starts, index,
+                     golden_low, golden_high, near, pooled_calibrated, true_counts, true_error, out_counts, out_mass,
+                     found, True)
+    ahead = np.zeros(5, np.int64)  # around the pooled mass, as far as the true formula lies
+    if found[4]:
+        reach = true_error * pooled_calibrated * 1e-6 + EDGE
+        for window in range(windows):
+            scan_low, scan_high = max(lows[window], pooled_calibrated - reach), min(highs[window],
+                                                                                  pooled_calibrated + reach)
+            if scan_low <= scan_high:
+                _list_window(lows[window], highs[window], scan_low, scan_high, bounds, table_counts, table_masses,
+                             starts, index, golden_low, golden_high, near, pooled_calibrated, true_counts, true_error,
+                             out_counts, out_mass, ahead, True)
+    return len(out_mass) + 1, -1, found[4] == 1, ahead[3], pooled_calibrated
+
+
+# ---- Peaks and items ----
+
+@numba.njit(nogil=True)
+def _fragment_peaks(mzs, intensities, ppm, floor, out):
+    """fs._fragment_peaks' choice, as m/z written to `out`, most intense first; returns how many."""
+    n = len(mzs)
+    order = _stable_order(mzs)
+    sorted_mz, sorted_intensity = np.empty(n), np.empty(n)
+    for i in range(n):
+        sorted_mz[i], sorted_intensity[i] = mzs[order[i]], intensities[order[i]]
+    keep = np.ones(n, np.bool_)
+    for shift in ISOTOPE_SHIFTS:
+        for peak in range(n):
+            if not keep[peak]:
+                continue
+            tolerance = max(sorted_mz[peak] * ppm * 1e-6, floor)
+            lighter = _lower_bound(sorted_mz, sorted_mz[peak] - shift - tolerance, 0, n)
+            last = _upper_bound(sorted_mz, sorted_mz[peak] - shift + tolerance, 0, n)
+            if last > lighter:
+                top = sorted_intensity[lighter]
+                for i in range(lighter + 1, last):
+                    top = max(top, sorted_intensity[i])
+                if top >= fs.ISOTOPE_SHARE * sorted_intensity[peak]:
+                    keep[peak] = False
+    kept = np.empty(n, np.int64)
+    count = 0
+    for peak in range(n):
+        if keep[peak]:
+            kept[count] = peak
+            count += 1
+    weight = np.empty(count)
+    for i in range(count):
+        weight[i] = -sorted_intensity[kept[i]]
+    chosen = _stable_order(weight)
+    count = min(count, len(out))
+    for i in range(count):
+        out[i] = sorted_mz[kept[chosen[i]]]
+    return count
+
+
+@numba.njit(nogil=True)
+def _select_rows(rows, peak_mzs, peak_intensities, first_peak, end_peak, ppm, floor, out_mz, out_count):
+    """_fragment_peaks of each of `rows`, whose peaks are peak_mzs[first_peak[row]:end_peak[row]]."""
+    for row in rows:
+        span = slice(first_peak[row], end_peak[row])
+        out_count[row] = _fragment_peaks(peak_mzs[span], peak_intensities[span], ppm[row], floor[row], out_mz[row])
+
+
+@numba.njit(nogil=True)
+def _items(read_rows, ion, selected_mz, selected_count, charge, ppm, floor, adduct, family, genuine_table):
+    """fs._items' fragments and gaps of a molecule's read spectra and fs._representatives' choice, by ion.
+
+    Args:
+        read_rows: The molecule's read spectra, in their order.
+        ion: Each read spectrum's ion: its row of the molecule's distinct gained atoms.
+
+    Returns:
+        Per representative, grouped by ion: kind, intensity rank, target,
+        tolerance, ion, family and genuineness.
+    """
+    total = 0
+    for row in read_rows:
+        k = selected_count[row]
+        total += k + k * (k - 1) // 2
+    kind = np.empty(total, np.int64)
+    rank = np.empty(total, np.int64)
+    target = np.empty(total)
+    tolerance = np.empty(total)
+    key = np.empty(total, np.int64)
+    origin = np.empty(total, np.int64)
+    m = 0
+    for spectrum in range(len(read_rows)):  # fs._evidence
+        row = read_rows[spectrum]
+        k = selected_count[row]
+        mzs = selected_mz[row, :k]
+        tolerances = np.maximum(mzs * ppm[row] * 1e-6, floor[row])
+        for i in range(k):
+            kind[m], rank[m], target[m], tolerance[m] = 0, i, mzs[i] + charge[row] * main.ELECTRON_MASS, tolerances[i]
+            key[m], origin[m] = adduct[row] * 2, spectrum
+            m += 1
+        for i in range(k):
+            for j in range(i + 1, k):
+                gap = abs(mzs[i] - mzs[j])
+                if LOSS_LOW <= gap <= LOSS_HIGH:
+                    kind[m], rank[m], target[m] = 1, j, gap
+                    tolerance[m] = math.hypot(tolerances[i], tolerances[j])
+                    key[m], origin[m] = adduct[row] * 2 + 1, spectrum
+                    m += 1
+    order = _stable_order(target[:m])  # fs._clusters: by key, then target
+    by_key = np.empty(m)
+    for i in range(m):
+        by_key[i] = key[order[i]]
+    order = order[_stable_order(by_key)]
+    cluster = np.empty(m, np.int64)
+    clusters = -1
+    for i in range(m):
+        item = order[i]
+        if i == 0 or key[item] != key[order[i - 1]] or target[item] - target[order[i - 1]] > tolerance[item]:
+            clusters += 1
+        cluster[item] = clusters
+    best = np.full(clusters + 1, -1)
+    for item in range(m):  # fs._representatives: the best-ranked, the first on a tie
+        if best[cluster[item]] < 0 or rank[item] < rank[best[cluster[item]]]:
+            best[cluster[item]] = item
+    by_ion = np.empty(len(best))
+    for i in range(len(best)):
+        by_ion[i] = ion[origin[best[i]]]
+    chosen = best[_stable_order(by_ion)]
+    item_family = np.empty(len(chosen), np.int64)
+    genuine = np.empty(len(chosen))
+    for i in range(len(chosen)):
+        item = chosen[i]
+        item_family[i] = family[read_rows[origin[item]]]
+        genuine[i] = genuine_table[item_family[i], kind[item], rank[item]]
+    return (kind[chosen], rank[chosen], target[chosen], tolerance[chosen], ion[origin[chosen]], item_family,
+            genuine)
+
+
+@numba.njit(nogil=True)
+def _ions_of(read_rows, row_gained):
+    """Each read spectrum's row among the distinct gained atoms of the molecule's read spectra, and those atoms."""
+    gained = np.zeros((len(read_rows), N_ION), np.int64)
+    ion = np.empty(len(read_rows), np.int64)
+    distinct = 0
+    for spectrum in range(len(read_rows)):
+        row = read_rows[spectrum]
+        found = -1
+        for d in range(distinct):
+            same = True
+            for e in range(N_ION):
+                if gained[d, e] != row_gained[row, e]:
+                    same = False
+                    break
+            if same:
+                found = d
+                break
+        if found < 0:
+            gained[distinct] = row_gained[row]
+            found = distinct
+            distinct += 1
+        ion[spectrum] = found
+    return ion, gained[:distinct].copy()
+
+
+# ---- Parts ----
+
+@numba.njit(nogil=True)
+def _bitsets(ions, formable, tops, words):
+    """Rows offsets[e] + k: candidates whose ion holds at least k of element e (row offsets[e]: every formable one)."""
+    offsets = np.zeros(N_ION + 1, np.int64)
+    for e in range(N_ION):
+        offsets[e + 1] = offsets[e] + tops[e] + 1
+    bits = np.zeros((offsets[N_ION], words), np.uint64)
+    for c in range(ions.shape[0]):
+        if formable[c]:
+            bit = ONE << np.uint64(c & 63)
+            for e in range(N_ION):
+                bits[offsets[e] + ions[c, e], c >> 6] |= bit
+    for e in range(N_ION):
+        for k in range(tops[e] - 1, -1, -1):
+            for w in range(words):
+                bits[offsets[e] + k, w] |= bits[offsets[e] + k + 1, w]
+    return bits, offsets
+
+
+@numba.njit(nogil=True)
+def _held_counts(bits, offsets, tops, words, top_mass):
+    """Heteroatom counts some candidate's ion holds, lighter than top_mass, and who holds them, sorted by mass.
+
+    A depth-first walk over N O P S F Cl Br I, rarest first, stops at a
+    count no candidate holds, as no candidate holds more.
+
+    Returns:
+        Per row its counts (N O P S F Cl Br I), mass, share of twice the
+        RDBE (N + P - halogens) and holders' bitset.
+    """
+    capacity = 256
+    counts = np.zeros((capacity, 8), np.int64)
+    masses = np.zeros(capacity)
+    holders = np.zeros((capacity, words), np.uint64)
+    stack = np.zeros((9, words), np.uint64)
+    stack[0] = bits[0]
+    current = np.zeros(8, np.int64)
+    level_mass = np.zeros(9)
+    m, level = 0, 0
+    current[0] = -1
+    while level >= 0:
+        current[level] += 1
+        e = RAREST_FIRST[level]
+        v = current[level]
+        mass = level_mass[level] + v * ION_MASSES[e]
+        if v > tops[e] or mass > top_mass:
+            level -= 1
+            continue
+        nonzero = v == 0
+        if v == 0:
+            stack[level + 1] = stack[level]
+        else:
+            row = offsets[e] + v
+            for w in range(words):
+                x = stack[level, w] & bits[row, w]
+                stack[level + 1, w] = x
+                nonzero |= x != 0
+        if not nonzero:
+            level -= 1
+            continue
+        if level < 7:
+            level_mass[level + 1] = mass
+            level += 1
+            current[level] = -1
+            continue
+        if m == capacity:
+            capacity *= 2
+            grown_counts, grown_masses = np.zeros((capacity, 8), np.int64), np.zeros(capacity)
+            grown_holders = np.zeros((capacity, words), np.uint64)
+            grown_counts[:m], grown_masses[:m], grown_holders[:m] = counts[:m], masses[:m], holders[:m]
+            counts, masses, holders = grown_counts, grown_masses, grown_holders
+        for j in range(8):
+            counts[m, 7 - j] = current[j]
+        masses[m] = mass
+        holders[m] = stack[8]
+        m += 1
+    order = _stable_order(masses[:m])
+    sorted_counts, sorted_masses = np.empty((m, 8), np.int64), np.empty(m)
+    raising, sorted_holders = np.empty(m, np.int64), np.empty((m, words), np.uint64)
+    for i in range(m):
+        o = order[i]
+        sorted_counts[i], sorted_masses[i], sorted_holders[i] = counts[o], masses[o], holders[o]
+        raising[i] = counts[o, 0] + counts[o, 2] - counts[o, 4] - counts[o, 5] - counts[o, 6] - counts[o, 7]
+    return sorted_counts, sorted_masses, raising, sorted_holders
+
+
+@numba.njit(nogil=True)
+def _mass_index(masses, top):
+    """The first row of sorted `masses` at each HELD_STEP of mass up to `top`."""
+    index = np.empty(int(top / HELD_STEP) + 2, np.int64)
+    row = 0
+    for b in range(len(index)):
+        while row < len(masses) and masses[row] < b * HELD_STEP:
+            row += 1
+        index[b] = row
+    return index
+
+
+@numba.njit(nogil=True)
+def _first_held(masses, index, value):
+    """The first row of sorted `masses` with a mass of at least `value`, from its _mass_index."""
+    if value <= 0:
+        return 0
+    b = int(value / HELD_STEP)
+    if b >= len(index):
+        return len(masses)
+    row = index[b]
+    while row < len(masses) and masses[row] < value:
+        row += 1
+    return row
+
+
+@numba.njit(nogil=True)
+def _class(error, tolerance):
+    """EXPLAINED within tolerance, as fs._scores reads a float32 error; a decoy window's class; -1 for neither."""
+    if abs(np.float32(error)) <= tolerance:
+        return EXPLAINED
+    decoy = int(abs(error) // (2 * tolerance))
+    if 1 <= decoy <= DECOYS:
+        return decoy - 1 + (DECOYS if error < 0 else 0)
+    return -1
+
+
+@numba.njit(nogil=True)
+def _near_boundary(error, tolerance):
+    """Whether an error found from a part's table mass lies too near a _class boundary to decide its class.
+
+    The table sums a part's heteroatoms in another order than
+    fs._nearest_part, which differs by far less than this margin.
+    """
+    ratio = abs(error) / (2 * tolerance)
+    return abs(ratio - 0.5) < BOUNDARY or abs(ratio - math.floor(ratio + 0.5)) < BOUNDARY
+
+
+@numba.njit(nogil=True)
+def _ordinal(error, tolerance):
+    """A number that rises as error falls, equal within one _class and within each gap between classes."""
+    if abs(np.float32(error)) <= tolerance:
+        return 2 * DECOYS + 2
+    decoy = min(int(abs(error) // (2 * tolerance)), DECOYS + 1)
+    return DECOYS + 1 - decoy if error > 0 else 2 * DECOYS + 3 + decoy
+
+
+@numba.njit(nogil=True)
+def _fragment_side(target, tolerance, floor, tops, bits, offsets, counts, masses, raising, holders, held_index,
+                   classes, ch):
+    """Fills `classes` with the candidates holding a part in each class, every candidate's error being the same."""
+    words = classes.shape[1]
+    window = (2 * DECOYS + 2) * tolerance
+    m = len(masses)
+    most_raising = 0
+    for i in range(m):
+        most_raising = max(most_raising, raising[i]) if i else raising[i]
+    for na in range(tops[10] + 1):
+        for k in range(tops[11] + 1):
+            metal = na * ION_MASSES[10] + k * ION_MASSES[11]
+            low, high = target - window - metal, target + window - metal
+            need = floor + na + k  # a metal counts as a hydrogen does
+            for c in range(tops[0] + 1):
+                mass_c = c * ION_MASSES[0]
+                if mass_c > high:
+                    break
+                for h in range(tops[1] + 1):
+                    base = mass_c + h * ION_MASSES[1]
+                    if base > high or 2 * c + 2 + most_raising - h < need:
+                        break
+                    row = _first_held(masses, held_index, low - base)
+                    stop = high - base
+                    if row >= m or masses[row] > stop:
+                        continue
+                    rc, rh, rna, rk = offsets[0] + c, offsets[1] + h, offsets[10] + na, offsets[11] + k
+                    held_any = False
+                    for w in range(words):
+                        ch[w] = bits[rc, w] & bits[rh, w] & bits[rna, w] & bits[rk, w]
+                        held_any |= ch[w] != 0
+                    if not held_any:  # no candidate holds this many carbons and hydrogens
+                        continue
+                    head = metal + c * ION_MASSES[0] + h * ION_MASSES[1]
+                    while row < m and masses[row] <= stop:
+                        if 2 * c + 2 + raising[row] - h >= need:
+                            error = target - (head + masses[row])
+                            if _near_boundary(error, tolerance):  # the sum fs._nearest_part makes decides
+                                mass = head
+                                for j in range(8):
+                                    mass += counts[row, j] * ION_MASSES[2 + j]
+                                error = target - mass
+                            cls = _class(error, tolerance)
+                            if cls >= 0:
+                                for w in range(words):
+                                    classes[cls, w] |= holders[row, w] & ch[w]
+                        row += 1
+
+
+@numba.njit(nogil=True)
+def _or_range(classes, cls, held, a, b):
+    """classes[cls] |= held over candidates a..b, inclusive."""
+    wa, wb = a >> 6, b >> 6
+    for w in range(wa, wb + 1):
+        mask = ALL
+        if w == wa:
+            mask &= ALL << np.uint64(a & 63)
+        if w == wb and (b & 63) != 63:
+            mask &= (ONE << np.uint64((b & 63) + 1)) - ONE
+        classes[cls, w] |= held[w] & mask
+
+
+@numba.njit(nogil=True)
+def _loss_side(target, tolerance, tops, bits, offsets, counts, masses, raising, holders, held_index, rdbe_bits,
+               rdbe_low, rdbe_high, ion_mass, clusters, classes, ch, held):
+    """Fills `classes` with the candidates whose ion loses a light formula to leave a part in each class.
+
+    A candidate's error is the target less its ion's mass and plus the
+    loss's, so for each loss the candidates of a class, sorted by mass,
+    form a run, found by binary search.
+    """
+    window = (2 * DECOYS + 2) * tolerance
+    m = len(masses)
+    for cluster in range(len(clusters) - 1):
+        c0, c1 = clusters[cluster], clusters[cluster + 1]
+        w0, w1 = c0 >> 6, ((c1 - 1) >> 6) + 1
+        low_all, high_all = ion_mass[c0] - target - window, ion_mass[c1 - 1] - target + window
+        if high_all < 0:
+            continue
+        for na in range(tops[10] + 1):
+            for k in range(tops[11] + 1):
+                metal = na * ION_MASSES[10] + k * ION_MASSES[11]
+                low, high = low_all - metal, high_all - metal
+                for c in range(tops[0] + 1):
+                    mass_c = c * ION_MASSES[0]
+                    if mass_c > high:
+                        break
+                    for h in range(tops[1] + 1):
+                        base = mass_c + h * ION_MASSES[1]
+                        if base > high:
+                            break
+                        row = _first_held(masses, held_index, low - base)
+                        stop = high - base
+                        if row >= m or masses[row] > stop:
+                            continue
+                        rc, rh, rna, rk = offsets[0] + c, offsets[1] + h, offsets[10] + na, offsets[11] + k
+                        held_any = False
+                        for w in range(w0, w1):
+                            ch[w] = bits[rc, w] & bits[rh, w] & bits[rna, w] & bits[rk, w]
+                            held_any |= ch[w] != 0
+                        if not held_any:
+                            continue
+                        head = metal + c * ION_MASSES[0] + h * ION_MASSES[1]
+                        while row < m and masses[row] <= stop:
+                            r = 2 * c + raising[row] - h - na - k  # what the loss takes from twice the RDBE
+                            if r <= rdbe_high:
+                                rr = r - rdbe_low if r > rdbe_low else 0
+                                nonzero = False
+                                for w in range(w0, w1):
+                                    v = holders[row, w] & ch[w] & rdbe_bits[rr, w]
+                                    held[w] = v
+                                    nonzero |= v != 0
+                                if nonzero:
+                                    lost = head
+                                    for j in range(8):
+                                        lost += counts[row, j] * ION_MASSES[2 + j]
+                                    x = target + lost  # the ion mass whose part has no error
+                                    i = _lower_bound(ion_mass, x - window, c0, c1)
+                                    end = _upper_bound(ion_mass, x + window, c0, c1)
+                                    while i < end:
+                                        o = _ordinal(target - (ion_mass[i] - lost), tolerance)
+                                        lo, hi = i, end - 1
+                                        if _ordinal(target - (ion_mass[hi] - lost), tolerance) == o:
+                                            lo = hi
+                                        while lo < hi:
+                                            mid = (lo + hi + 1) >> 1
+                                            if _ordinal(target - (ion_mass[mid] - lost), tolerance) == o:
+                                                lo = mid
+                                            else:
+                                                hi = mid - 1
+                                        cls = _class(target - (ion_mass[i] - lost), tolerance)
+                                        if cls >= 0:
+                                            _or_range(classes, cls, held, i, lo)
+                                        i = lo + 1
+                            row += 1
+
+
+@numba.njit(nogil=True)
+def _rdbe_bitsets(ions, formable, words):
+    """Rows j: candidates whose ion, less a loss taking low + j from twice the RDBE, keeps a part's floor."""
+    n = ions.shape[0]
+    room = np.zeros(n, np.int64)
+    low, high = 1 << 40, -(1 << 40)
+    for c in range(n):
+        room[c] = (2 * ions[c, 0] + 2 + ions[c, 2] + ions[c, 4] - ions[c, 1] - ions[c, 6] - ions[c, 7] - ions[c, 8]
+                   - ions[c, 9] - ions[c, 10] - ions[c, 11]) - RDBE_FLOORS[0]
+        if formable[c]:
+            low, high = min(low, room[c]), max(high, room[c])
+    if high < low:
+        return np.zeros((1, words), np.uint64), 0, -1
+    rdbe_bits = np.zeros((high - low + 1, words), np.uint64)
+    for c in range(n):
+        if formable[c]:
+            rdbe_bits[room[c] - low, c >> 6] |= ONE << np.uint64(c & 63)
+    for j in range(high - low - 1, -1, -1):
+        for w in range(words):
+            rdbe_bits[j, w] |= rdbe_bits[j + 1, w]
+    return rdbe_bits, low, high
+
+
+@numba.njit(nogil=True)
+def _side(target, kind, lightest, heaviest):
+    """0 to search an item's part, 1 its ion's loss, -1 to leave it unread."""
+    if target <= FRAGMENT_SIDE_MASS:
+        return 0
+    if kind == 0 and lightest - target <= LOSS_SIDE_MASS and heaviest - target <= TABLE_MASS - 1:
+        return 1
+    return -1
+
+
+@numba.njit(nogil=True)
+def _gains_heteroatoms(gained):
+    """Whether an adduct adds or takes any of N O P S F Cl Br I."""
+    for e in range(2, 10):
+        if gained[e] != 0:
+            return True
+    return False
+
+
+@numba.njit(nogil=True)
+def _score(counts, item_ion, ion_gained, kind, rank, target, tolerance, genuine, explained_out, hits_out):
+    """Every candidate's summed fs._scores per VARIANTS, and how many items it explains.
+
+    Candidates must be sorted by mass, and items grouped by item_ion, their
+    ion's row of ion_gained. When explained_out has rows, each candidate's
+    explained flag and decoy hits per item are written there, -1 hits for
+    an item not read.
+
+    Returns:
+        The scores, one row per VARIANTS, the explained counts, and how
+        many items were read.
+    """
+    n, items = counts.shape[0], len(target)
+    words = (n + 63) >> 6
+    scores = np.zeros((len(VARIANTS), n))
+    explained_count = np.zeros(n, np.int64)
+    base = np.zeros(len(VARIANTS))
+    classes = np.zeros((CLASSES, words), np.uint64)
+    ch = np.zeros(words, np.uint64)
+    held = np.zeros(words, np.uint64)
+    ions = np.zeros((n, N_ION), np.int64)
+    formable = np.zeros(n, np.bool_)
+    ion_mass = np.zeros(n)
+    tops = np.zeros(N_ION, np.int64)
+    table = np.empty(CLASSES)
+    member = np.zeros(len(VARIANTS), np.bool_)
+    debug = explained_out.shape[0] > 0
+    # How heavy a heteroatom count each ion's items search, and one table of the counts candidates hold, for the
+    # ions gaining no heteroatom: its holders are the candidates themselves, formable or not, and C, H, Na and K
+    # bitsets of each ion then keep its formable ones
+    groups = 0
+    for item in range(items):
+        groups += item == 0 or item_ion[item] != item_ion[item - 1]
+    group_top = np.zeros(groups)
+    shared_top, group = 0.0, -1
+    for item in range(items):
+        ion = item_ion[item]
+        if item == 0 or ion != item_ion[item - 1]:
+            group += 1
+            lightest, heaviest = 0.0, 0.0
+            for e in range(N_ION):
+                lightest += ((np.int64(counts[0, e]) if e < 10 else 0) + ion_gained[ion, e]) * ION_MASSES[e]
+                heaviest += ((np.int64(counts[n - 1, e]) if e < 10 else 0) + ion_gained[ion, e]) * ION_MASSES[e]
+        side = _side(target[item], kind[item], lightest, heaviest)
+        window = (2 * DECOYS + 2) * tolerance[item]
+        if side == 0:
+            group_top[group] = max(group_top[group], min(target[item] + window, TABLE_MASS))
+        elif side == 1:
+            group_top[group] = max(group_top[group], min(heaviest - target[item] + window, TABLE_MASS))
+        if not _gains_heteroatoms(ion_gained[ion]):
+            shared_top = max(shared_top, group_top[group])
+    for c in range(n):
+        for e in range(N_ION):
+            ions[c, e] = np.int64(counts[c, e]) if e < 10 else 0
+            tops[e] = max(tops[e], ions[c, e])
+    formable[:] = True
+    shared_bits, shared_offsets = _bitsets(ions, formable, tops, words)
+    shared = _held_counts(shared_bits, shared_offsets, tops, words, shared_top)
+    shared_index = _mass_index(shared[1], shared_top)
+    item, read, group = 0, 0, -1
+    while item < items:
+        ion, end = item_ion[item], item
+        while end < items and item_ion[end] == ion:
+            end += 1
+        group += 1
+        tops[:] = 0
+        for c in range(n):
+            ok, mass = True, 0.0
+            for e in range(N_ION):
+                v = (np.int64(counts[c, e]) if e < 10 else 0) + ion_gained[ion, e]
+                ions[c, e] = v
+                ok &= v >= 0
+                mass += v * ION_MASSES[e]
+            formable[c], ion_mass[c] = ok, mass
+            if ok:
+                for e in range(N_ION):
+                    tops[e] = max(tops[e], ions[c, e])
+        bits, offsets = _bitsets(ions, formable, tops, words)
+        if _gains_heteroatoms(ion_gained[ion]):
+            het_counts, het_masses, raising, holders = _held_counts(bits, offsets, tops, words, group_top[group])
+            held_index = _mass_index(het_masses, group_top[group])
+        else:
+            het_counts, het_masses, raising, holders = shared
+            held_index = shared_index
+        rdbe_bits, rdbe_low, rdbe_high = _rdbe_bitsets(ions, formable, words)
+        breaks = np.zeros(n + 1, np.int64)
+        count = 1
+        for c in range(1, n):
+            if ion_mass[c] - ion_mass[c - 1] > CLUSTER_GAP:
+                breaks[count] = c
+                count += 1
+        breaks[count] = n
+        clusters = breaks[:count + 1]
+        for i in range(item, end):
+            side = _side(target[i], kind[i], ion_mass[0], ion_mass[n - 1])
+            if side < 0:
+                if debug:
+                    hits_out[:, i] = -1
+                continue
+            read += 1
+            classes[:] = 0
+            if side == 1:
+                _loss_side(target[i], tolerance[i], tops, bits, offsets, het_counts, het_masses, raising, holders,
+                           held_index, rdbe_bits, rdbe_low, rdbe_high, ion_mass, clusters, classes, ch, held)
+            else:
+                _fragment_side(target[i], tolerance[i], RDBE_FLOORS[kind[i]], tops, bits, offsets, het_counts,
+                               het_masses, raising, holders, held_index, classes, ch)
+            g = genuine[i]
+            missed = np.log(1 - g)
+            for hits in range(CLASSES):  # fs._scores, less what a miss scores
+                table[hits] = np.log(g / ((hits + 0.5) / (2 * DECOYS + 1)) + 1 - g) - missed
+            member[0], member[1], member[2] = True, kind[i] == 0, kind[i] == 1
+            member[3], member[4] = rank[i] < 5, rank[i] < 3
+            for v in range(len(VARIANTS)):
+                if member[v]:
+                    base[v] += missed
+            for w in range(words):
+                ex = classes[EXPLAINED, w]
+                if debug:
+                    for b in range(min(64, n - w * 64)):
+                        bit = ONE << np.uint64(b)
+                        explained_out[w * 64 + b, i] = (ex & bit) != 0
+                        hits = 0
+                        for cls in range(EXPLAINED):
+                            hits += (classes[cls, w] & bit) != 0
+                        hits_out[w * 64 + b, i] = hits
+                if ex == 0:
+                    continue
+                p0, p1, p2, p3, p4 = np.uint64(0), np.uint64(0), np.uint64(0), np.uint64(0), np.uint64(0)
+                for cls in range(EXPLAINED):  # bit-sliced count of the decoy windows holding a part
+                    x = classes[cls, w]
+                    t0 = p0 & x
+                    p0 ^= x
+                    t1 = p1 & t0
+                    p1 ^= t0
+                    t2 = p2 & t1
+                    p2 ^= t1
+                    t3 = p3 & t2
+                    p3 ^= t2
+                    p4 ^= t3
+                while ex:
+                    b = np.uint64(trailing_zeros(ex))
+                    hits = ((p0 >> b) & ONE) | (((p1 >> b) & ONE) << ONE) | (((p2 >> b) & ONE) << np.uint64(2)) \
+                        | (((p3 >> b) & ONE) << np.uint64(3)) | (((p4 >> b) & ONE) << np.uint64(4))
+                    c = w * 64 + np.int64(b)
+                    delta = table[np.int64(hits)]
+                    for v in range(len(VARIANTS)):
+                        if member[v]:
+                            scores[v, c] += delta
+                    explained_count[c] += 1
+                    ex &= ex - ONE
+        item = end
+    for v in range(len(VARIANTS)):
+        for c in range(n):
+            scores[v, c] += base[v]
+    return scores, explained_count, read
+
+
+# ---- Calibration ----
+
+@numba.njit(nogil=True)
+def _nearest_error(ion, target, window, rdbe_floor):
+    """fs._nearest_part's error without decoys: the target less the closest part's mass within `window`, else inf.
+
+    A part holds no more of each element than `ion`, a metal counting as a
+    hydrogen, and twice an RDBE of at least `rdbe_floor`; its heteroatoms
+    are summed rarest first and its mass in ION_ELEMENTS order, as
+    ffm._enumerate and fs._nearest_part sum them.
+    """
+    best = np.inf
+    current = np.zeros(8, np.int64)  # I Br Cl F S P O N, as RAREST_FIRST
+    level_mass = np.zeros(9)
+    for na in range(ion[10] + 1):
+        for k in range(ion[11] + 1):
+            metal = na * ION_MASSES[10] + k * ION_MASSES[11]
+            low, high = target - window - metal, target + window - metal
+            need = rdbe_floor + na + k
+            level = 0
+            current[0] = -1
+            while level >= 0:
+                current[level] += 1
+                e = RAREST_FIRST[level]
+                mass = level_mass[level] + current[level] * ION_MASSES[e]
+                if current[level] > ion[e] or mass > high:
+                    level -= 1
+                    continue
+                if level < 7:
+                    level_mass[level + 1] = mass
+                    level += 1
+                    current[level] = -1
+                    continue
+                halogens = current[0] + current[1] + current[2] + current[3]
+                for c in range(ion[0] + 1):
+                    rest = mass + c * ION_MASSES[0]
+                    if rest > high:
+                        break
+                    first_h = max(0, math.ceil((low - rest) / ION_MASSES[1]))
+                    last_h = min(ion[1], math.floor((high - rest) / ION_MASSES[1]))
+                    for h in range(first_h, last_h + 1):
+                        if 2 * c + 2 + current[7] + current[5] - h - halogens < need:
+                            continue
+                        part = (metal + c * ION_MASSES[0] + h * ION_MASSES[1] + current[7] * ION_MASSES[2]
+                                + current[6] * ION_MASSES[3] + current[5] * ION_MASSES[4] + current[4] * ION_MASSES[5]
+                                + current[3] * ION_MASSES[6] + current[2] * ION_MASSES[7] + current[1] * ION_MASSES[8]
+                                + current[0] * ION_MASSES[9])
+                        if abs(target - part) < abs(best):
+                            best = target - part
+    return best
+
+
+@numba.njit(nogil=True)
+def _calibration_kernel(rows, selected_mz, selected_count, charge, ions, out):
+    """_nearest_error of each selected fragment of `rows` within fs.CALIBRATION_SEARCH, as float32, as fs._errors."""
+    ppm, floor = fs.CALIBRATION_SEARCH
+    for row in rows:
+        for j in range(selected_count[row]):
+            mz = selected_mz[row, j]
+            out[row, j] = np.float32(_nearest_error(ions[row], mz + charge[row] * main.ELECTRON_MASS,
+                                                    max(mz * ppm * 1e-6, floor), RDBE_FLOORS[0]))
+
+
+def _calibration_errors(peaks: fs.Peaks, rows: np.ndarray, adducts: np.ndarray, counts: np.ndarray,
+                        families: np.ndarray, modes: np.ndarray, ions: dict) -> pd.DataFrame:
+    """fs._calibration_errors of train's `rows`: each fragment peak's error from the nearest part of its own ion.
+
+    Peaks are chosen as for scoring, with fs.CALIBRATION_SEARCH as the
+    tolerance, and their parts searched as far.
+
+    Args:
+        peaks: Holds the rows' peaks.
+        rows: Train rows, sorted.
+        adducts, counts, families, modes: Each row's adduct, its formula's
+            counts of ffm.ELEMENTS, instrument family and ion mode.
+        ions: _reading_ions.
+    """
+    reading = [ions[adduct] for adduct in adducts]
+    charge = np.array([ion[2] for ion in reading], np.int64)
+    ion_counts = np.zeros((len(rows), N_ION), np.int64)
+    ion_counts[:, :10] = counts
+    ion_counts += np.array([ion[1] for ion in reading], np.int64).reshape(len(rows), N_ION)
+    place = np.searchsorted(peaks.rows, rows)
+    local = np.arange(len(rows))
+    selected_mz = np.zeros((len(rows), fs.PEAKS_PER_SPECTRUM))
+    selected_count = np.zeros(len(rows), np.int64)
+    _select_rows(local, peaks.mzs, peaks.intensities, peaks.offsets[place], peaks.offsets[place + 1],
+                 np.full(len(rows), fs.CALIBRATION_SEARCH[0]), np.full(len(rows), fs.CALIBRATION_SEARCH[1]),
+                 selected_mz, selected_count)
+    errors = np.full((len(rows), fs.PEAKS_PER_SPECTRUM), np.inf, np.float32)
+    chunks = np.array_split(local, main.N_JOBS * 4)
+    with ThreadPoolExecutor(main.N_JOBS) as pool:
+        list(pool.map(lambda chunk: _calibration_kernel(chunk, selected_mz, selected_count, charge, ion_counts,
+                                                        errors), chunks))
+    taken = np.arange(fs.PEAKS_PER_SPECTRUM)[None, :] < selected_count[:, None]
+    frame = pd.DataFrame({"family": np.repeat(families, selected_count), "mode": np.repeat(modes, selected_count),
+                          "target": (selected_mz + charge[:, None] * main.ELECTRON_MASS)[taken],
+                          "error_da": errors[taken]})
+    frame["error_ppm"] = frame["error_da"] / frame["target"] * 1e6
+    return frame
+
+
+# ---- Ranking ----
+
+@numba.njit(nogil=True)
+def _rank(tiers, errors, true):
+    """The true formula's rank by tier, then mass error, as fs._ranking counts it."""
+    ahead = 0
+    for c in range(len(tiers)):
+        if tiers[c] < tiers[true] or (tiers[c] == tiers[true] and errors[c] < errors[true]):
+            ahead += 1
+    return ahead + 1
+
+
+@numba.njit(nogil=True)
+def _summarize(scores, explained_count, read, errors, true, margins, out_gap, out_kept, out_kept_true, out_rank,
+               out_misses):
+    """fs._tiers and fs._ranking of each variant and margin, and of the fewest misses ("count_both")."""
+    n = scores.shape[1]
+    tiers = np.empty(n)
+    for v in range(len(VARIANTS)):
+        best = scores[v].max()
+        if true >= 0:
+            out_gap[v] = best - scores[v, true]
+        for j in range(margins.shape[1]):
+            kept = 0
+            for c in range(n):
+                keep = scores[v, c] >= best - margins[v, j]
+                kept += keep
+                tiers[c] = 0.0 if keep else best - scores[v, c]
+            out_kept[v, j] = kept
+            if true >= 0:
+                out_kept_true[v, j] = scores[v, true] >= best - margins[v, j]
+                out_rank[v, j] = _rank(tiers, errors, true)
+    fewest = read - explained_count.max()
+    kept = 0
+    for c in range(n):
+        tiers[c] = read - explained_count[c]
+        kept += tiers[c] == fewest
+    out_misses[0] = kept
+    if true >= 0:
+        out_misses[1] = tiers[true] == fewest
+        out_misses[2] = _rank(tiers, errors, true)
+
+
+@numba.njit(nogil=True)
+def _score_block(molecules, mol_start, mol_end, mol_bounds, mol_usable, true_counts, row_mass, row_offset, row_read,
+                 row_charge, row_ppm, row_floor, row_adduct, row_family, row_gained, selected_mz, selected_count,
+                 table_counts, table_masses, starts, index, golden_low, golden_high, genuine_table, margins, out_n,
+                 out_listed, out_ahead,
+                 out_pooled, out_read, out_spectra, out_reps, out_reps_read, out_gap, out_kept, out_kept_true,
+                 out_rank, out_misses):
+    """Lists, reads and scores each of `molecules`, writing their fields of the out_ arrays."""
+    listed_counts = np.zeros((MAX_READ_CANDIDATES, 10), np.int16)
+    listed_mass = np.zeros(MAX_READ_CANDIDATES)
+    no_flags = np.zeros((0, 0), np.bool_)
+    no_hits = np.zeros((0, 0), np.int8)
+    for m in molecules:
+        first, last = mol_start[m], mol_end[m]
+        n, true, listed_true, ahead, pooled = _list_molecule(
+            row_mass[first:last], row_offset[first:last], mol_bounds[m], table_counts, table_masses, starts, index,
+            golden_low, golden_high, true_counts[m], listed_counts, listed_mass)
+        out_n[m], out_listed[m], out_ahead[m], out_pooled[m] = n, listed_true, ahead, pooled
+        read_rows = np.empty(last - first, np.int64)
+        spectra = 0
+        for row in range(first, last):
+            if row_read[row]:
+                read_rows[spectra] = row
+                spectra += 1
+        read_rows = read_rows[:spectra]
+        out_spectra[m] = spectra
+        if not mol_usable[m] or n == 0 or n > MAX_READ_CANDIDATES or len(read_rows) == 0:
+            continue
+        ion, gained = _ions_of(read_rows, row_gained)
+        kind, rank, target, tolerance, item_ion, _, genuine = _items(
+            read_rows, ion, selected_mz, selected_count, row_charge, row_ppm, row_floor, row_adduct, row_family,
+            genuine_table)
+        out_reps[m] = len(kind)
+        order = _stable_order(listed_mass[:n])
+        counts, masses = np.empty((n, 10), np.int16), np.empty(n)
+        true_sorted = -1
+        for i in range(n):
+            counts[i], masses[i] = listed_counts[order[i]], listed_mass[order[i]]
+            if order[i] == true:
+                true_sorted = i
+        scores, explained_count, read = _score(counts, item_ion, gained, kind, rank, target, tolerance, genuine,
+                                               no_flags, no_hits)
+        out_read[m], out_reps_read[m] = True, read
+        errors = np.empty(n)
+        for i in range(n):
+            errors[i] = abs(masses[i] - pooled) / pooled * 1e6
+        _summarize(scores, explained_count, read, errors, true_sorted, margins, out_gap[m], out_kept[m],
+                   out_kept_true[m], out_rank[m], out_misses[m])
+
+
+def _block_outputs(molecules: int) -> dict[str, np.ndarray]:
+    """_score_block's out_ arrays for `molecules`, in its order: what an unread molecule keeps until filled."""
+    shape = (molecules, len(VARIANTS), len(KEEP_SHARES))
+    return {"n": np.zeros(molecules, np.int64), "listed": np.zeros(molecules, np.bool_),
+            "ahead": np.zeros(molecules, np.int64), "pooled": np.full(molecules, np.nan),
+            "read": np.zeros(molecules, np.bool_), "spectra": np.zeros(molecules, np.int64),
+            "reps": np.zeros(molecules, np.int64), "reps_read": np.zeros(molecules, np.int64),
+            "gap": np.full((molecules, len(VARIANTS)), np.nan), "kept": np.zeros(shape, np.int64),
+            "kept_true": np.zeros(shape, np.bool_), "rank": np.zeros(shape, np.int64),
+            "misses": np.zeros((molecules, 3), np.int64)}
+
+
+# ---- Data ----
+
+def _reading_ions(adducts: pd.Index) -> dict:
+    """fs._ion of each adduct, a dimer read as its monomer ion: molecules, gained atoms and charge, or None."""
+    ions = {adduct: fs._ion(adduct) for adduct in adducts}
+    return {adduct: None if ion is None else (1, ion[1], ion[2]) for adduct, ion in ions.items()}
+
+
+@numba.njit(nogil=True)
+def _keep_peaks(mzs, intensities, offsets, precursor_mz, out_mzs, out_intensities, out_counts):
+    """fs._peaks' cut of spectra whose peaks are mzs[offsets[i]:offsets[i + 1]]: below the precursor less
+    fs.PRECURSOR_GAP, and at least fs.MIN_INTENSITY of the base peak. Returns how many peaks it kept."""
+    written = 0
+    for row in range(len(offsets) - 1):
+        base = 0.0
+        for i in range(offsets[row], offsets[row + 1]):
+            base = max(base, intensities[i])
+        start = written
+        for i in range(offsets[row], offsets[row + 1]):
+            if mzs[i] < precursor_mz[row] - fs.PRECURSOR_GAP and intensities[i] >= fs.MIN_INTENSITY * base:
+                out_mzs[written], out_intensities[written] = mzs[i], intensities[i]
+                written += 1
+        out_counts[row] = written - start
+    return written
+
+
+def _read_peaks(data_dir: Path, rows: np.ndarray, precursor_mz: np.ndarray) -> fs.Peaks:
+    """fs._peaks of the sorted `rows`, decoding train's row groups on main.N_JOBS threads."""
+    path = data_dir / "train.parquet"
+    metadata = pq.ParquetFile(path).metadata
+    firsts = np.concatenate([[0], np.cumsum([metadata.row_group(g).num_rows for g in range(metadata.num_row_groups)])])
+
+    def read(group: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        local = rows[(rows >= firsts[group]) & (rows < firsts[group + 1])] - firsts[group]
+        if not len(local):
+            return np.zeros(0), np.zeros(0), np.zeros(0, np.int64)
+        table = pq.ParquetFile(path).read_row_group(group, columns=main.PEAK_COLUMNS).take(local)
+        lists = table.column("ms2_mzs").combine_chunks()
+        values = table.column("ms2_normalized_intensities").combine_chunks()
+        offsets = lists.offsets.to_numpy().astype(np.int64)
+        if lists.null_count or values.null_count or not (values.offsets.to_numpy() == offsets).all():
+            raise ValueError("A spectrum's peaks are missing, or its m/z values and intensities differ in number")
+        mzs = lists.values.to_numpy(zero_copy_only=False)
+        intensities = values.values.to_numpy(zero_copy_only=False)
+        kept_mzs, kept_intensities = np.empty(offsets[-1] - offsets[0]), np.empty(offsets[-1] - offsets[0])
+        counts = np.zeros(len(local), np.int64)
+        kept = _keep_peaks(mzs, intensities, offsets, precursor_mz[firsts[group] + local], kept_mzs,
+                           kept_intensities, counts)
+        return kept_mzs[:kept].copy(), kept_intensities[:kept].copy(), counts
+
+    with ThreadPoolExecutor(main.N_JOBS) as pool:
+        parts = list(pool.map(read, range(metadata.num_row_groups)))
+    counts = np.concatenate([part[2] for part in parts])
+    return fs.Peaks(rows, np.concatenate([part[0] for part in parts]), np.concatenate([part[1] for part in parts]),
+                    np.concatenate([[0], np.cumsum(counts)]))
+
+
+@dataclass(frozen=True)
+class Molecules:
+    """The arrays _score_block reads of some molecules' spectra, the molecules in source order, and what describes them."""
+
+    start: np.ndarray  # each molecule's first spectrum
+    end: np.ndarray
+    bounds: np.ndarray  # most atoms of each ELEMENTS its candidates may hold
+    usable: np.ndarray  # whether its formula is one candidates can be
+    true_counts: np.ndarray
+    rows: np.ndarray  # train row of each spectrum
+    mass: np.ndarray
+    offset: np.ndarray  # ppm the spectrum's instrument reads high, as its fold's library has it
+    read: np.ndarray  # whether the spectrum is read: a fragment tolerance of its family and mode, and an ion
+    charge: np.ndarray
+    ppm: np.ndarray
+    floor: np.ndarray
+    adduct: np.ndarray
+    family: np.ndarray  # place in fs.HIGH_RESOLUTION, -1 for other families
+    gained: np.ndarray  # ION_ELEMENTS its adduct adds, a dimer read as its monomer
+    frame: pd.DataFrame  # per molecule: source, fold, place, formula, true mass, library and main family
+
+
+def _molecules(data: ffm.TrainData, libraries: dict, ions: dict, tolerances: dict, rows: np.ndarray) -> Molecules:
+    """Molecules' spectra among train's `rows`, grouped by source, as _score_block reads them."""
+    rows = rows[np.argsort(data.sources[rows], kind="stable")]
+    sources = data.sources[rows]
+    start = np.flatnonzero(np.concatenate([[True], sources[1:] != sources[:-1]]))
+    end = np.concatenate([start[1:], [len(rows)]])
+    first = rows[start]
+    codes = data.formula_codes[first]
+    folds = data.folds[rows]
+    offset = np.zeros(len(rows))
+    for fold in np.unique(folds):
+        here = folds == fold
+        offset[here] = libraries[fold]["offsets"][data.offset_groups[rows[here]]]
+    adducts = data.train["adduct"].cat.codes.to_numpy()[rows]
+    reading = [ions[adduct] for adduct in data.train["adduct"].cat.categories]
+    has_ion = np.array([ion is not None for ion in reading] + [False])  # code -1, a missing adduct, reads last
+    gained = np.array([np.zeros(N_ION, np.int64) if ion is None else ion[1] for ion in reading]
+                      + [np.zeros(N_ION, np.int64)])
+    charge = np.array([0 if ion is None else ion[2] for ion in reading] + [0])
+    families = data.family[rows]
+    modes = data.train["ionization_mode"].to_numpy()[rows].astype(str)
+    ppm, floor = np.full(len(rows), np.nan), np.full(len(rows), np.nan)
+    for (family, mode), (family_ppm, family_floor) in tolerances.items():
+        here = (families == family) & (modes == mode)
+        ppm[here], floor[here] = family_ppm, family_floor
+    family_index = np.full(len(rows), -1, np.int64)
+    for column, family in enumerate(fs.HIGH_RESOLUTION):
+        family_index[families == family] = column
+    owner = np.repeat(np.arange(len(start)), end - start)
+    commonest = (pd.DataFrame({"molecule": owner, "family": families}).value_counts().rename("spectra").reset_index()
+                 .sort_values(["molecule", "spectra", "family"], ascending=[True, False, True])
+                 .drop_duplicates("molecule"))  # Series.mode's choice: the most spectra, the first name on a tie
+    frame = pd.DataFrame({
+        "source": sources[start], "fold": data.folds[first], "place": data.places[first],
+        "formula": data.formulas[codes], "true_mass": data.formula_masses[codes],
+        "spectra": end - start, "library_name": data.train["ingest_lib"].to_numpy()[first].astype(str),
+        "family": commonest["family"].to_numpy()})
+    adducts = adducts.astype(np.int64)
+    return Molecules(
+        start=start, end=end,
+        bounds=np.stack([np.maximum(libraries[fold]["bounds"], fs.BOUND_FLOORS) for fold in data.folds[first]]),
+        usable=data.formula_usable[codes], true_counts=data.formula_counts[codes].astype(np.int64), rows=rows,
+        mass=data.mass[rows], offset=offset, read=has_ion[adducts] & np.isfinite(ppm),
+        charge=charge[adducts].astype(np.int64), ppm=np.nan_to_num(ppm), floor=np.nan_to_num(floor),
+        adduct=np.where(adducts >= 0, adducts, len(reading)).astype(np.int64), family=family_index,
+        gained=gained[adducts].astype(np.int64), frame=frame)
+
+
+def _selected(molecules: Molecules, peaks: fs.Peaks) -> tuple[np.ndarray, np.ndarray]:
+    """Each read spectrum's fs._fragment_peaks, as m/z most intense first, and how many."""
+    place = np.searchsorted(peaks.rows, molecules.rows)
+    read = np.flatnonzero(molecules.read)
+    if len(read) and not (peaks.rows[place[read]] == molecules.rows[read]).all():
+        raise ValueError("A read spectrum's peaks were not read")
+    first = np.zeros(len(molecules.rows), np.int64)
+    end = np.zeros(len(molecules.rows), np.int64)
+    first[read], end[read] = peaks.offsets[place[read]], peaks.offsets[place[read] + 1]
+    selected_mz = np.zeros((len(molecules.rows), fs.PEAKS_PER_SPECTRUM))
+    selected_count = np.zeros(len(molecules.rows), np.int64)
+    chunks = np.array_split(read, main.N_JOBS * 8)
+    with ThreadPoolExecutor(main.N_JOBS) as pool:
+        list(pool.map(lambda chunk: _select_rows(chunk, peaks.mzs, peaks.intensities, first, end, molecules.ppm,
+                                                 molecules.floor, selected_mz, selected_count), chunks))
+    return selected_mz, selected_count
+
+
+def _score_all(molecules: Molecules, selected: tuple, table: tuple, genuine_table: np.ndarray, margins: np.ndarray
+               ) -> dict[str, np.ndarray]:
+    """_score_block's out_ arrays of every molecule, blocks of BLOCK on main.N_JOBS threads.
+
+    A molecule left unread keeps every candidate, ranked by mass error.
+    """
+    out = _block_outputs(len(molecules.start))
+    order = np.argsort(-(molecules.end - molecules.start), kind="stable")  # many spectra first, for balance
+    blocks = [order[i:i + BLOCK] for i in range(0, len(order), BLOCK)]
+
+    def score(block: np.ndarray) -> None:
+        _score_block(block, molecules.start, molecules.end, molecules.bounds, molecules.usable,
+                     molecules.true_counts, molecules.mass, molecules.offset, molecules.read, molecules.charge,
+                     molecules.ppm, molecules.floor, molecules.adduct, molecules.family, molecules.gained, *selected,
+                     *table, genuine_table, margins, *out.values())
+
+    with ThreadPoolExecutor(main.N_JOBS) as pool:
+        for done, _ in enumerate(pool.map(score, blocks), start=1):
+            if done % max(len(blocks) // 10, 1) == 0:
+                ffm._log(f"Scored {min(done * BLOCK, len(order)):,} of {len(order):,} molecules")
+    unread = ~out["read"]
+    rank = np.where(out["listed"], out["ahead"] + 1, 0)
+    out["kept"][unread] = out["n"][unread, None, None]
+    out["kept_true"][unread] = out["listed"][unread, None, None]
+    out["rank"][unread] = rank[unread, None, None]
+    out["misses"][unread] = np.column_stack([out["n"], out["listed"], rank])[unread]
+    return out
+
+
+def _genuineness(molecules: Molecules, selected: tuple) -> pd.DataFrame:
+    """fs._genuineness of the molecules' items, read as _score_block reads them, against their own formulas."""
+    records = []
+    no_genuine = np.zeros((len(fs.HIGH_RESOLUTION), 2, fs.PEAKS_PER_SPECTRUM))
+    for m in range(len(molecules.start)):
+        rows = np.arange(molecules.start[m], molecules.end[m])
+        read_rows = rows[molecules.read[rows]]
+        if not len(read_rows) or not molecules.usable[m]:
+            continue
+        ion, gained = _ions_of(read_rows, molecules.gained)
+        kind, rank, target, tolerance, item_ion, family, _ = _items(
+            read_rows, ion, *selected, molecules.charge, molecules.ppm, molecules.floor, molecules.adduct,
+            molecules.family, no_genuine)
+        explained = np.zeros((1, len(kind)), np.bool_)
+        hits = np.zeros((1, len(kind)), np.int8)
+        _score(molecules.true_counts[m:m + 1].astype(np.int16), item_ion, gained, kind, rank, target, tolerance,
+               np.full(len(kind), 0.5), explained, hits)
+        read = hits[0] >= 0
+        records.append(pd.DataFrame({"family": np.array(fs.HIGH_RESOLUTION)[family[read]], "kind": kind[read],
+                                     "rank": rank[read], "explained": explained[0, read],
+                                     "chance": fs._chance(hits[0, read].astype(np.int64))}))
+    columns = {"family": np.zeros(0, object), "kind": np.zeros(0, np.int64), "rank": np.zeros(0, np.int64),
+               "explained": np.zeros(0, bool), "chance": np.zeros(0)}
+    table = pd.concat([pd.DataFrame(columns), *records], ignore_index=True).groupby(["family", "kind", "rank"]).agg(
+        items=("explained", "size"), explained=("explained", "mean"), chance=("chance", "mean")).reset_index()
+    table["genuine"] = ((table["explained"] - table["chance"]) / (1 - table["chance"])).clip(*fs.GENUINE_BOUNDS)
+    return table
+
+
+def _genuine_table(genuineness: pd.DataFrame) -> np.ndarray:
+    """fs._genuine_lookup as an array: family (fs.HIGH_RESOLUTION), kind and intensity rank."""
+    lookup = fs._genuine_lookup(genuineness)
+    table = np.full((len(fs.HIGH_RESOLUTION), 2, fs.PEAKS_PER_SPECTRUM), GENUINE_FLOOR)
+    for (family, kind, rank), genuine in lookup.items():
+        table[fs.HIGH_RESOLUTION.index(family), kind, rank] = genuine
+    return table
+
+
+def _margins(gaps: np.ndarray) -> np.ndarray:
+    """Per variant, the margin keeping each of KEEP_SHARES of the calibration molecules' own formulas (fs._rules)."""
+    return np.array([[float(pd.Series(gaps[:, v]).quantile(share)) for share in KEEP_SHARES]
+                     for v in range(len(VARIANTS))])
+
+
+def _rankings(frame: pd.DataFrame, out: dict) -> list[str]:
+    """Adds fs._summary's count_, kept_, kept_true_ and rank_ columns of each ranking to frame; returns their names."""
+    names = {"mass": (out["n"], out["listed"], np.where(out["listed"], out["ahead"] + 1, 0))}
+    main_share = KEEP_SHARES.index(KEEP_SHARE)
+    for v, variant in enumerate(VARIANTS):
+        names[variant] = (out["kept"][:, v, main_share], out["kept_true"][:, v, main_share],
+                          out["rank"][:, v, main_share])
+    for j, share in enumerate(KEEP_SHARES):
+        names[f"both_keep{share * 100:g}"] = (out["kept"][:, 0, j], out["kept_true"][:, 0, j], out["rank"][:, 0, j])
+    names["count_both"] = tuple(out["misses"][:, i] for i in range(3))
+    for name, (kept, kept_true, rank) in names.items():
+        frame[f"count_{name}"] = out["n"]
+        frame[f"kept_{name}"] = kept
+        frame[f"kept_true_{name}"] = kept_true.astype(bool)
+        frame[f"rank_{name}"] = rank
+    return list(names)
+
+
+def _compile() -> None:
+    """Compiles the kernels on a tiny molecule, so that compiling overlaps reading the data."""
+    bounds = np.maximum(np.array([20, 40, 3, 3, 0, 0, 0, 0, 0, 0]), np.zeros(10, np.int64))
+    table = _listing_table(bounds)
+    molecules = Molecules(
+        start=np.array([0]), end=np.array([1]), bounds=bounds[None, :].astype(np.int64), usable=np.array([True]),
+        true_counts=np.array([[6, 12, 0, 6, 0, 0, 0, 0, 0, 0]], np.int64), rows=np.array([0]),
+        mass=np.array([main._formula_mass("C6H12O6")]), offset=np.zeros(1), read=np.array([True]), charge=np.array([1]),
+        ppm=np.array([8.0]), floor=np.array([1e-3]), adduct=np.array([0]), family=np.array([1]),
+        gained=np.array([[0, 1] + [0] * (N_ION - 2)], np.int64), frame=pd.DataFrame())
+    peaks = fs.Peaks(np.array([0]), np.array([163.0601, 145.0495, 85.0284, 60.0211]), np.array([1.0, 0.5, 0.3, 0.2]),
+                     np.array([0, 4]))
+    selected = _selected(molecules, peaks)
+    genuine_table = np.full((len(fs.HIGH_RESOLUTION), 2, fs.PEAKS_PER_SPECTRUM), 0.5)
+    _score_all(molecules, selected, table, genuine_table, np.ones((len(VARIANTS), len(KEEP_SHARES))))
+    _genuineness(molecules, selected)
+    errors = np.full((1, fs.PEAKS_PER_SPECTRUM), np.inf, np.float32)
+    ions = np.zeros((1, N_ION), np.int64)
+    ions[0, :10], ions[0, 1] = molecules.true_counts[0], molecules.true_counts[0, 1] + 1
+    _calibration_kernel(np.arange(1), *selected, molecules.charge, ions, errors)
+
+
+def _scored_rows(data: ffm.TrainData, ions: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Train rows of the calibration molecules that calibrate, and of every other CV molecule, with a mass.
+
+    The calibration molecules are fs.CALIBRATION_SOURCES of each fold after
+    its first ffm.EVALUATION_SOURCES, as formula_from_spectrum's, and only
+    their spectra fs._rows deems usable calibrate.
+    """
+    with_mass = np.isfinite(data.mass) & (data.formula_codes >= 0)
+    calibration_place = ((data.places >= ffm.EVALUATION_SOURCES)
+                         & (data.places < ffm.EVALUATION_SOURCES + fs.CALIBRATION_SOURCES))
+    return (np.flatnonzero(fs._rows(data, ions)["calibration"]),
+            np.flatnonzero((data.folds >= 0) & with_mass & ~calibration_place))
+
+
+# ---- Report ----
+
+def _timed(seconds: dict, name: str, started: float) -> float:
+    """Records the seconds since `started` as stage `name`, logs them and returns the time now."""
+    now = time.time()
+    seconds[name] = round(now - started, 1)
+    ffm._log(f"{name}: {seconds[name]:.1f} s")
+    return now
+
+
+def run() -> dict:
+    """Scores every CV molecule's candidate formulas with its spectra; writes formula_scoring_report.json and a table.
+
+    The holdout's spectra are never read; each fold's molecules are listed
+    from the library of the other folds, as formula_from_spectrum does.
+    """
+    started = time.time()
+    seconds = {}
+    compiling = threading.Thread(target=_compile, daemon=True)
+    compiling.start()
+    data_dir = main._data_dir()
+    data = ffm._train_data(data_dir)
+    libraries = ffm._libraries(data)
+    ions = _reading_ions(data.train["adduct"].cat.categories)
+    calibration_rows, evaluation_rows = _scored_rows(data, ions)
+    readable = np.array([ions[adduct] is not None for adduct in data.train["adduct"].cat.categories] + [False])
+    peak_rows = np.union1d(calibration_rows, evaluation_rows[
+        readable[data.train["adduct"].cat.codes.to_numpy()[evaluation_rows]]
+        & np.isin(data.family[evaluation_rows], fs.HIGH_RESOLUTION)])
+    now = _timed(seconds, "read metadata and libraries", started)
+    fold_bounds = np.stack([np.maximum(library["bounds"], fs.BOUND_FLOORS) for library in libraries.values()])
+    if not (fold_bounds[:, 2:] == fold_bounds[0, 2:]).all():
+        raise ValueError("Folds' heteroatom bounds differ, so one listing table does not serve them all")
+    table = _listing_table(fold_bounds.max(axis=0))
+    now = _timed(seconds, "listing table", now)
+
+    peaks = _read_peaks(data_dir, peak_rows, data.mz)
+    ffm._log(f"Kept {len(peaks.mzs):,} peaks of {len(peak_rows):,} spectra that may be fragments")
+    now = _timed(seconds, "read peaks", now)
+
+    compiling.join()
+    now = _timed(seconds, "waited for compiling", now)
+    single = np.array([fs._ion(adduct) is not None and fs._ion(adduct)[0] == 1
+                       for adduct in data.train["adduct"].cat.categories] + [False])
+    tolerance_rows = calibration_rows[single[data.train["adduct"].cat.codes.to_numpy()[calibration_rows]]]
+    calibration = _calibration_errors(
+        peaks, tolerance_rows, data.train["adduct"].to_numpy()[tolerance_rows].astype(str),
+        data.formula_counts[data.formula_codes[tolerance_rows]], data.family[tolerance_rows],
+        data.train["ionization_mode"].to_numpy()[tolerance_rows].astype(str), ions)
+    tolerances = fs._tolerances(calibration, data.train["ionization_mode"].cat.categories)
+    ffm._log("Fragment tolerances: " + ", ".join(f"{family} {mode} {ppm:.1f} ppm, {floor * 1e3:.2f} mDa"
+                                                 for (family, mode), (ppm, floor) in tolerances.items()))
+    now = _timed(seconds, "fragment tolerances", now)
+
+    calibrators = _molecules(data, libraries, ions, tolerances, calibration_rows)
+    evaluated = _molecules(data, libraries, ions, tolerances, evaluation_rows)
+    calibrator_peaks = _selected(calibrators, peaks)
+    evaluated_peaks = _selected(evaluated, peaks)
+    del peaks
+    now = _timed(seconds, "molecules and fragment peaks", now)
+
+    genuineness = _genuineness(calibrators, calibrator_peaks)
+    genuine_table = _genuine_table(genuineness)
+    now = _timed(seconds, "genuineness", now)
+
+    calibrated = _score_all(calibrators, calibrator_peaks, table, genuine_table,
+                            np.zeros((len(VARIANTS), len(KEEP_SHARES))))
+    margins = _margins(calibrated["gap"])
+    ffm._log(f"Margins from {int(np.isfinite(calibrated['gap'][:, 0]).sum()):,} calibration molecules: "
+             + ", ".join(f"{variant} {margins[v, KEEP_SHARES.index(KEEP_SHARE)]:.2f}"
+                         for v, variant in enumerate(VARIANTS)))
+    now = _timed(seconds, "margins", now)
+
+    out = _score_all(evaluated, evaluated_peaks, table, genuine_table, margins)
+    now = _timed(seconds, "scoring", now)
+
+    frame = evaluated.frame
+    frame["usable"] = evaluated.usable
+    frame["pooled_calibrated_mass"] = out["pooled"]
+    frame["read"], frame["spectra_read"] = out["read"], out["spectra"]
+    frame["reps"], frame["reps_read"] = out["reps"], out["reps_read"]
+    for v, variant in enumerate(VARIANTS):
+        frame[f"gap_{variant}"] = out["gap"][:, v]
+    names = _rankings(frame, out)
+    frame["mass_bin"] = pd.cut(frame["true_mass"], ffm.MASS_EDGES, right=False)
+    frame["previous"] = frame["place"] < ffm.EVALUATION_SOURCES  # the molecules formula_from_spectrum scored
+    scored = frame[frame["usable"]]
+    main_names = ("mass", "both", "both_keep95", "both_keep99", "count_both")
+    report = {
+        "run": {"finished_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), "seconds": seconds,
+                "threads": main.N_JOBS, "fragment_side_mass": FRAGMENT_SIDE_MASS, "loss_side_mass": LOSS_SIDE_MASS,
+                "max_read_candidates": MAX_READ_CANDIDATES, "keep_share": KEEP_SHARE, "keep_shares": KEEP_SHARES,
+                "candidate_ppm": CANDIDATE_PPM, "decoys_per_side": DECOYS,
+                "margins": {variant: dict(zip(map(str, KEEP_SHARES), margins[v].tolist()))
+                            for v, variant in enumerate(VARIANTS)},
+                "tolerances": {f"{family} {mode}": {"ppm": ppm, "floor_mda": floor * 1e3}
+                               for (family, mode), (ppm, floor) in tolerances.items()}},
+        "data": {"molecules": int(len(frame)), "scored": int(len(scored)), "spectra": int(len(evaluated.rows)),
+                 "spectra_read": int(scored["spectra_read"].sum()), "read": int(scored["read"].sum()),
+                 "listed_over_cap": int((scored["count_mass"] > MAX_READ_CANDIDATES).sum()),
+                 "calibration_molecules": int(len(calibrators.start)),
+                 "calibration_gaps": int(np.isfinite(calibrated["gap"][:, 0]).sum()),
+                 "reps_per_read_molecule": ffm._distribution(scored.loc[scored["read"], "reps"]),
+                 "reps_read_share": float(scored["reps_read"].sum() / max(scored["reps"].sum(), 1))},
+        "genuineness": genuineness.to_dict(orient="records"),
+        "accuracy": {
+            "overall": {name: fs._summary(scored, name) for name in names},
+            "previous": {name: fs._summary(scored[scored["previous"]], name) for name in names},
+            "read": {name: fs._summary(scored[scored["read"]], name) for name in main_names},
+            "by_mass_bin": fs._grouped(scored, "mass_bin", main_names),
+            "by_family": fs._grouped(scored, "family", main_names),
+            "by_library": fs._grouped(scored, "library_name", main_names),
+        },
+    }
+    report["run"]["seconds"]["total"] = round(time.time() - started, 1)
+    (OUTPUT_DIR / "formula_scoring_report.json").write_text(json.dumps(report, indent=1, default=ffm._json_default)
+                                                             + "\n")
+    frame.drop(columns=["mass_bin"]).to_parquet(OUTPUT_DIR / "formula_scoring_molecules.parquet", index=False)
+    summary = report["accuracy"]["overall"]
+    ffm._log(f"{len(scored):,} molecules: formula listed {summary['mass']['covered']:.4f}, kept "
+             f"{summary['both']['kept_true']:.4f} with candidates {summary['mass']['count']['median']:.0f} -> "
+             f"{summary['both']['kept']['median']:.0f} (median); closest right {summary['mass']['top1']:.3f} -> "
+             f"{summary['both']['top1']:.3f}; {report['run']['seconds']['total']:.0f} s")
+    return report
+
+
+if __name__ == "__main__":
+    run()
