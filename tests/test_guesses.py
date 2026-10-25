@@ -205,15 +205,25 @@ def test_places_a_de_novo_guess_by_its_cosine(monkeypatch):
     assert _guessed(train, [0, 1], spectra, [(LUTEOLIN[0], 0.5)]) == [APIGENIN[0], GENISTEIN[0], LUTEOLIN[0]]
 
 
-def test_a_de_novo_guess_comes_first_below_a_close_library_match():
-    """Under the default rule luteolin comes first for a spectrum whose best library match, genistein, is only
+def test_a_de_novo_guess_comes_first_below_a_close_library_match(monkeypatch):
+    """Under the "after" rule luteolin comes first for a spectrum whose best library match, genistein, is only
     0.55 alike, and right after apigenin, an exact match, however low its own cosine"""
+    monkeypatch.setattr(main, "PLACEMENT", "after")
     train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM)]
     assert _guessed(train, [0], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], [(LUTEOLIN[0], 0.1)]) == \
         [LUTEOLIN[0], GENISTEIN[0]]
     train.append((APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM))
     assert _guessed(train, [0, 1], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], [(LUTEOLIN[0], 0.1)]) == \
         [APIGENIN[0], LUTEOLIN[0], GENISTEIN[0]]
+
+
+def test_a_de_novo_guess_displaces_library_guesses_only_when_confident():
+    """Under the default rule, behind apigenin, an exact match, luteolin comes second at cosine 0.75, and after
+    genistein, in the place the library leaves free, at 0.5"""
+    train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM), (APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
+    spectra = [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
+    assert _guessed(train, [0, 1], spectra, [(LUTEOLIN[0], 0.75)]) == [APIGENIN[0], LUTEOLIN[0], GENISTEIN[0]]
+    assert _guessed(train, [0, 1], spectra, [(LUTEOLIN[0], 0.5)]) == [APIGENIN[0], GENISTEIN[0], LUTEOLIN[0]]
 
 
 def test_never_guesses_a_library_match_again_de_novo():
@@ -231,9 +241,10 @@ def test_a_de_novo_guess_comes_first_before_random_ones():
     assert guesses == [LUTEOLIN[0]] + without[:TOP_K - 1]
 
 
-def test_places_several_de_novo_guesses_behind_a_close_match_once_each():
-    """Two de novo guesses follow apigenin, an exact match, in their order; one that is genistein, a library match,
-    and a repeat of the first are not placed"""
+def test_places_several_de_novo_guesses_behind_a_close_match_once_each(monkeypatch):
+    """Under the "after" rule two de novo guesses follow apigenin, an exact match, in their order; one that is
+    genistein, a library match, and a repeat of the first are not placed"""
+    monkeypatch.setattr(main, "PLACEMENT", "after")
     train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM), (APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
     novel = [(LUTEOLIN[0], 0.3), (Chem.CanonSmiles(GENISTEIN[0]), 0.2), (ACACETIN[0], 0.1), (LUTEOLIN[0], 0.05)]
     assert _guessed(train, [0, 1], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], novel) == \
@@ -255,11 +266,13 @@ def test_places_a_de_novo_guess_after_a_copy_only_before_a_far_match(monkeypatch
     ("cosine", 0.75, 2, 0.655, 5), ("cosine", 0.75, 2, 0.1, 25), ("last", 0.75, 2, 0.95, 24),
     ("below", 0.6, 2, 0.655, 5), ("below", 0.75, 2, 0.0, 0), ("after", 0.6, 1, 0.1, 1), ("after", 0.6, 2, 0.1, 2),
     ("after", 0.75, 2, 0.1, 0), ("copies", 0.75, 2, 0.1, 0), ("copies", 0.6, 2, 0.1, 24),
+    ("confident", 0.75, 2, 0.1, 0), ("confident", 0.6, 2, 0.75, 1), ("confident", 0.6, 2, 0.5, 25),
 ])
 def test_placement_rules(monkeypatch, placement, below, after, cosine, place):
     """PLACEMENT puts a de novo guess by its cosine (dropped past the last place), last, or first when the best
     library guess's cosine, 0.7, is below NOVEL_FIRST_BELOW and else by its cosine ("below"), after the
-    NOVEL_AFTER best ("after") or last ("copies", none of these library guesses being a copy)"""
+    NOVEL_AFTER best ("after"), last ("copies", none of these library guesses being a copy), or second from
+    NOVEL_CONFIDENT on and else in free places only ("confident")"""
     monkeypatch.setattr(main, "PLACEMENT", placement)
     monkeypatch.setattr(main, "NOVEL_FIRST_BELOW", below)
     monkeypatch.setattr(main, "NOVEL_AFTER", after)

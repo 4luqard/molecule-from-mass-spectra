@@ -17,12 +17,12 @@ train molecules instead.
 
 With DENOVO, each molecule also gets a few de novo guesses (denovo.py):
 molecules of its first candidate formulas, each made of two halves of
-library molecules, the few whose predicted spectra are most cosine-similar
-to its own. They come first when no library guess's cosine reaches
-NOVEL_FIRST_BELOW, and otherwise right after the closest library guess
-(PLACEMENT). Their predicted spectra's cosines, 0.1-0.4 even for the right
-molecule against measured cosines of 0.6-1, rank them among each other, and
-among the library's guesses only under the "below" and "cosine" rules.
+library molecules, the few whose spectra, predicted from library spectra of
+molecules holding their halves, are most cosine-similar to its own. They
+come first when no library guess's cosine reaches NOVEL_FIRST_BELOW,
+otherwise right after the closest library guess when their cosine reaches
+NOVEL_CONFIDENT, and otherwise only in places the library leaves free
+(PLACEMENT): on test, every library guess displaced costs.
 
 With FITTED_RANKER, the candidates are instead merged by the competition's
 identity and ranked by the policy scripts/train_ranker.py fits offline
@@ -114,13 +114,16 @@ PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candid
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
 ANALOGS = False  # shortlist library molecules as parents of analogs gaining or losing SUBSTITUENTS; off for now
 DENOVO = True  # guess each molecule a few de novo molecules of its first formulas (denovo.py), placed by PLACEMENT
-PLACEMENT = "after"  # "after": first when the best library guess's cosine is below NOVEL_FIRST_BELOW, else right
-# after the NOVEL_AFTER best; "copies": right after the library guesses with a copy of the molecule's spectrum
-# (cosine COPY_COSINE) when the next one's cosine is below NOVEL_FIRST_BELOW, else last; "below": first then too,
-# else among the library's guesses by their own cosines; "cosine": by their own cosines only; "last": last.
-# Public LB (shortlist alone 0.154): "after" 1 with one guess of the first formula 0.154, "after" 2 with three
-# 0.140, "copies" with one of three formulas 0.145: on test, a library guess displaced costs what de novo earns
+PLACEMENT = "confident"  # "confident": first when the best library guess's cosine is below NOVEL_FIRST_BELOW, else
+# right after it when their best cosine reaches NOVEL_CONFIDENT, else in free places only; "after": first then,
+# else right after the NOVEL_AFTER best; "copies": right after the library guesses with a copy of the molecule's
+# spectrum (cosine COPY_COSINE) when the next one's cosine is below NOVEL_FIRST_BELOW, else last; "below": first
+# then, else among the library's guesses by their own cosines; "cosine": by their own cosines only; "last": last.
+# Public LB (shortlist alone 0.154), guesses from bond-cut spectra: "after" 1 with one guess of the first formula
+# 0.154, "after" 2 with three 0.140, "copies" with one of three formulas 0.145: on test, a library guess
+# displaced costs what de novo earns
 NOVEL_FIRST_BELOW = 0.7  # cosine under which a library guess, not a copy, yields its place to the de novo ones
+NOVEL_CONFIDENT = 0.7  # cosine from which a de novo guess displaces all but the best library guess
 NOVEL_AFTER = 1  # best library guesses the de novo ones follow otherwise, under "after"
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
@@ -866,8 +869,8 @@ def _placed(guesses: list[str], scored: list[tuple[str, str, float]], novel: lis
         novel: Its de novo guesses, best first, and their cosines. One that a library match or an earlier de novo
             guess already is, by InChIKey14, is not placed. A molecule without library matches gets them first.
         placement: PLACEMENT's rule; PLACEMENT if None.
-        first_below: NOVEL_FIRST_BELOW's cosine for the "copies", "after" and "below" rules; NOVEL_FIRST_BELOW if
-            None.
+        first_below: NOVEL_FIRST_BELOW's cosine for the "confident", "copies", "after" and "below" rules;
+            NOVEL_FIRST_BELOW if None.
         after: NOVEL_AFTER's library guesses for the "after" rule; NOVEL_AFTER if None.
     """
     keys, new = {key for _, key, _ in scored}, []
@@ -883,7 +886,14 @@ def _placed(guesses: list[str], scored: list[tuple[str, str, float]], novel: lis
     made = [smiles for smiles, _ in new]
     after = NOVEL_AFTER if after is None else after
     copies = sum(score >= COPY_COSINE for _, _, score in scored)  # the best first, so they lead
-    if placement == "copies":
+    if placement == "confident":
+        if not scored or scored[0][2] < first_below:
+            placed = made + guesses
+        elif new[0][1] >= NOVEL_CONFIDENT:
+            placed = guesses[:1] + made + guesses[1:]
+        else:
+            placed = guesses + made
+    elif placement == "copies":
         if copies == len(scored) or scored[copies][2] < first_below:
             placed = guesses[:copies] + made + guesses[copies:]
         else:
@@ -1269,7 +1279,7 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
     row_vectors = partial(_streamed_vectors, data_dir)
-    novel = _test_novel(data_dir, test, queries) if DENOVO and not FITTED_RANKER else None
+    novel = _test_novel(data_dir, test, queries, row_vectors) if DENOVO and not FITTED_RANKER else None
     if FITTED_RANKER:
         policy, model = _ranking_policy(data_dir)
         chemistry_directory = Path(os.environ.get("RERANKER_POLICY", "data/cache/reranker/policy.json")).parent
@@ -1281,7 +1291,8 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
 
 
-def _test_novel(data_dir: Path, test: pd.DataFrame, queries: sparse.csr_matrix) -> dict[str, list[tuple[str, float]]]:
+def _test_novel(data_dir: Path, test: pd.DataFrame, queries: sparse.csr_matrix, row_vectors: RowVectors
+                ) -> dict[str, list[tuple[str, float]]]:
     """denovo.guesses of the test molecules, guessed from all of train."""
     import denovo
     import formula_from_mass as ffm
@@ -1296,7 +1307,7 @@ def _test_novel(data_dir: Path, test: pd.DataFrame, queries: sparse.csr_matrix) 
                            fs.Peaks(peaks.rows + first, peaks.mzs, peaks.intensities, peaks.offsets))
     rows = first + np.arange(len(meta))
     return denovo.guesses(learned, ffm.QUERY_FOLD, rows, queries, test.groupby("molecule_id", sort=False).indices,
-                          dict(zip(data.sources[rows], meta["molecule_id"])))
+                          dict(zip(data.sources[rows], meta["molecule_id"])), row_vectors)
 
 
 # ---- Validation ----
@@ -1492,7 +1503,7 @@ def _validation_score(
     console.log(f"Guessing {len(scored):,} molecules ({len(rows):,} spectra) from {len(library):,} train spectra")
     if chemistry_cache is None:
         queries = row_vectors(rows)
-        novel = novel_of(rows, spectra, queries) if novel_of is not None else None
+        novel = novel_of(rows, spectra, queries, row_vectors) if novel_of is not None else None
         guesses = _legacy_guesses(train, library, spectra, queries, row_vectors, novel)
     else:
         guesses = _configured_guesses(train, library, spectra, row_vectors(rows), row_vectors,
@@ -1512,14 +1523,15 @@ def _denovo_rules(data_dir: Path, sources: np.ndarray, holdout: np.ndarray, fold
 
 
 def _novel_of(learned, fold: int) -> Callable | None:
-    """The de novo guesses of a fold's scored molecules, from their train rows, spectra and _vectors."""
+    """The de novo guesses of a fold's scored molecules, from their train rows, spectra and _vectors, and train's."""
     if learned is None:
         return None
     import denovo
 
-    def novel(rows: np.ndarray, spectra: pd.DataFrame, queries: sparse.csr_matrix) -> dict:
+    def novel(rows: np.ndarray, spectra: pd.DataFrame, queries: sparse.csr_matrix, row_vectors: RowVectors) -> dict:
         by_molecule = spectra.groupby("molecule_id", sort=False).indices
-        return denovo.guesses(learned, fold, rows, queries, by_molecule, {source: source for source in by_molecule})
+        return denovo.guesses(learned, fold, rows, queries, by_molecule, {source: source for source in by_molecule},
+                              row_vectors)
     return novel
 
 

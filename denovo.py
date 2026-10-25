@@ -47,10 +47,13 @@ EVIDENCE_FLOOR = 0.002  # Da it may always lie from one
 LINK_WEIGHT = 1.0  # intensity of the joining bond's predicted ions
 BOND_WEIGHT = 0.25  # of other acyclic single bonds' ions
 PRECURSOR_WEIGHT = 0.5  # of the precursor ion
-FORMULAS = 1  # a molecule's first formulas its candidates are made of (3 lifts CV, but not the public LB)
-SPLITS = 1  # best ways each formula splits into a head's and a tail's formula
-ISOMERS = 1  # commonest isomers of each half per split
+FORMULAS = 3  # a molecule's first formulas its candidates are made of
+SPLITS = 3  # best ways each formula splits into a head's and a tail's formula
+ISOMERS = 4  # commonest isomers of each half per split
 GUESSES = 1  # candidates of highest predicted cosine guessed per molecule; on test each one more costs a place
+PROFILE_MOLECULES = 3  # library molecules holding a half whose spectra make its profile
+PROFILE_SPECTRA = 2  # positive-mode spectra of each
+PROFILE_MARGIN = 0.5  # Da past a half's cleavage ion its profile keeps
 SPLIT_CHUNK = 2_000  # molecules per task of the process pool that splits them
 HYDROGEN = main.MONOISOTOPIC_MASSES["H"]
 ELECTRON = main.ELECTRON_MASS
@@ -320,6 +323,44 @@ def vectors(spectra: list[tuple[np.ndarray, np.ndarray]]) -> sparse.csr_matrix:
     return out
 
 
+def holders(halves: Halves, spectra_of: pd.Series) -> dict:
+    """Each half's first PROFILE_MOLECULES library molecules (InChIKey14 codes) with spectra in `spectra_of`."""
+    out = {}
+    for side in (halves.head, halves.tail):
+        frame = pd.DataFrame({"half": side, "molecule": halves.molecule}).drop_duplicates()
+        frame = frame[frame["molecule"].isin(spectra_of.index)]
+        for half, molecules in frame.groupby("half")["molecule"]:
+            out[half] = molecules.to_numpy()[:PROFILE_MOLECULES]
+    return out
+
+
+def profile(spectra: sparse.csr_matrix, ion: float) -> sparse.csr_matrix:
+    """A half's profile: the mean of its holders' `spectra` (main._vectors), cut at its cleavage `ion` plus
+    PROFILE_MARGIN, where the fragments of its other half begin to dominate."""
+    keep = spectra.indices <= (ion + PROFILE_MARGIN) / main.BIN_WIDTH
+    out = sparse.csr_matrix((spectra.data[keep] / spectra.shape[0], spectra.indices[keep], [0, int(keep.sum())]),
+                            shape=(1, main.N_BINS))
+    out.sum_duplicates()
+    return out
+
+
+def halfwise(parts: list, mass: float, positive: bool) -> sparse.csr_matrix:
+    """One spectrum predicted for a molecule from its halves' profiles (None for a half without one) and its
+    [M+H]+ or [M-H]- ion at PRECURSOR_WEIGHT of their strongest bin, as a unit vector."""
+    parts = [part for part in parts if part is not None and part.nnz]
+    total = sum(parts[1:], parts[0]) if parts else sparse.csr_matrix((1, main.N_BINS), dtype=np.float32)
+    ion = mass + (HYDROGEN - ELECTRON if positive else ELECTRON - HYDROGEN)
+    strongest = float(total.data.max()) if total.nnz else 1.0
+    total = total + sparse.csr_matrix(([PRECURSOR_WEIGHT * strongest], ([0], [min(int(ion / main.BIN_WIDTH),
+                                                                                  main.N_BINS - 1)])),
+                                      shape=(1, main.N_BINS))
+    total = sparse.csr_matrix(total, dtype=np.float32)
+    total.sum_duplicates()
+    total.data /= np.float32(np.linalg.norm(total.data))
+    total.indices = total.indices.astype(np.int32)
+    return total
+
+
 # ---- Formulas ----
 
 @dataclass(frozen=True)
@@ -330,6 +371,8 @@ class Rules:
     genuine_table: np.ndarray
     margins: np.ndarray
     blocks: Blocks
+    holders: dict  # each half's library molecules whose spectra make its profile
+    spectra_of: pd.Series  # each library molecule's first PROFILE_SPECTRA positive-mode train rows
 
 
 @dataclass(frozen=True)
@@ -382,6 +425,7 @@ def learn(data_dir: Path, data: ffm.TrainData, folds: tuple[int, ...], guessed_r
                          np.concatenate([peaks.intensities, query_peaks.intensities]),
                          np.concatenate([peaks.offsets[:-1], peaks.offsets[-1] + query_peaks.offsets]))
     adduct_codes = data.train["adduct"].cat.codes.to_numpy()
+    positive = data.train["ionization_mode"].to_numpy().astype(str) == "positive"
     single = np.array([fs._ion(adduct) is not None and fs._ion(adduct)[0] == 1
                        for adduct in data.train["adduct"].cat.categories] + [False])
     rules = {}
@@ -399,8 +443,12 @@ def learn(data_dir: Path, data: ffm.TrainData, folds: tuple[int, ...], guessed_r
         calibrated = fsc._score_all(calibrators, selected, lists, genuine_table,
                                     np.zeros((len(fsc.VARIANTS), len(fsc.KEEP_SHARES))))
         library_molecules = np.unique(data.molecule_codes[library_rows[fold]])
+        library = library_rows[fold][positive[library_rows[fold]]]
+        spectra_of = (pd.DataFrame({"row": library, "molecule": data.molecule_codes[library]})
+                      .groupby("molecule").head(PROFILE_SPECTRA).groupby("molecule")["row"].apply(np.asarray))
         rules[fold] = Rules(tolerances, genuine_table, fsc._margins(calibrated["gap"]),
-                            blocks(halves_, library_molecules[library_molecules >= 0]))
+                            blocks(halves_, library_molecules[library_molecules >= 0]),
+                            holders(halves_, spectra_of), spectra_of)
     _log(f"Learned the de novo rules of folds {list(folds)} in {time.time() - started:.0f} s")
     return Learned(data, libraries, policies, lists, ions, peaks, rules)
 
@@ -421,14 +469,16 @@ def ranked_formulas(learned: Learned, fold: int, rows: np.ndarray) -> tuple[np.n
 
 
 def guesses(learned: Learned, fold: int, rows: np.ndarray, queries: sparse.csr_matrix, query_rows: dict,
-            molecule_of_source: dict) -> dict:
+            molecule_of_source: dict, row_vectors) -> dict:
     """Each molecule's GUESSES de novo guesses, best first, and their cosines to the molecule's spectra.
 
     A molecule's candidates are the pairs of its FORMULAS first formulas'
-    SPLITS best splits, up to ISOMERS isomers of each half (candidates);
-    each is joined, its spectrum predicted, and the GUESSES of highest
-    cosine to the molecule's spectra are kept, earlier candidates first on a
-    tie.
+    SPLITS best splits, up to ISOMERS isomers of each half (candidates).
+    Each is joined and its spectrum predicted from its halves' profiles
+    (halfwise), or by cutting its bonds (predicted) when neither half has
+    one; the GUESSES of highest cosine to the molecule's spectra are kept,
+    earlier candidates first on a tie. Every profile's spectra are embedded
+    at once, by `row_vectors`.
 
     Args:
         learned: learn's output, holding `fold`.
@@ -437,16 +487,18 @@ def guesses(learned: Learned, fold: int, rows: np.ndarray, queries: sparse.csr_m
         queries: main._vectors of the spectra main ranks the molecules by.
         query_rows: Each molecule's rows in `queries`, by molecule id.
         molecule_of_source: The molecule id of each source of `rows`.
+        row_vectors: main._vectors of ascending train rows.
 
     Returns:
         Per molecule id with a candidate: its guesses' SMILES and cosines.
     """
     started = time.time()
-    data, peaks, blocks_ = learned.data, learned.peaks, learned.rules[fold].blocks
+    data, peaks, rules = learned.data, learned.peaks, learned.rules[fold]
+    halves_ = rules.blocks.halves
     sources, formulas, found = ranked_formulas(learned, fold, rows)
     by_source = pd.Series(rows).groupby(data.sources[rows]).apply(np.asarray)
     positive = data.train["ionization_mode"].to_numpy().astype(str) == "positive"
-    novel, candidates_made = {}, 0
+    planned = []  # per molecule: its id, whether it is read in positive mode, and its candidates
     for source, ranked, has in zip(sources, formulas, found):
         tops = []
         for row in by_source[source]:
@@ -455,23 +507,43 @@ def guesses(learned: Learned, fold: int, rows: np.ndarray, queries: sparse.csr_m
                 mz, intensity = peaks.of(row)
                 tops.append(mz[np.argsort(-intensity, kind="stable")[:EVIDENCE_PEAKS]])
         top = np.sort(np.concatenate(tops)) if tops else np.zeros(0)
-        made = {}  # each candidate's SMILES once, in candidate order
+        made = {}  # each candidate's SMILES once, in candidate order, with its halves and mass
         for formula in ranked[:FORMULAS][has[:FORMULAS]]:
-            for head, tail, _, _ in candidates(blocks_, formula, top, SPLITS, ISOMERS):
-                smiles = join(blocks_.halves.smiles[head], blocks_.halves.smiles[tail])
-                if smiles is not None:
-                    made.setdefault(smiles, None)
-        if not made:
-            continue
-        made = list(made)
-        guessed = vectors([predicted(smiles, bool(positive[by_source[source][0]])) for smiles in made])
-        molecule_id = molecule_of_source[source]
+            for head, tail, _, _ in candidates(rules.blocks, formula, top, SPLITS, ISOMERS):
+                smiles = join(halves_.smiles[head], halves_.smiles[tail])
+                if smiles is not None and smiles not in made:
+                    made[smiles] = (head, tail, float(formula @ ffm.ELEMENT_MASSES))
+        if made:
+            planned.append((molecule_of_source[source], bool(positive[by_source[source][0]]), made))
+    halves_used = {half for _, _, made in planned for head, tail, _ in made.values() for half in (head, tail)}
+    library_rows = np.unique(np.concatenate(
+        [rules.spectra_of[m] for half in halves_used for m in rules.holders.get(half, [])] + [np.zeros(0, np.int64)]))
+    library = row_vectors(library_rows) if len(library_rows) else None
+    heads = {head for _, _, made in planned for head, _, _ in made.values()}
+    profiles = {}
+    for half in halves_used:
+        own = [rules.spectra_of[m] for m in rules.holders.get(half, [])]
+        if own:  # the head's acylium or sulfonylium, the tail's protonated amine
+            ion = halves_.masses[half] + (0 if half in heads else 2 * HYDROGEN) - ELECTRON
+            profiles[half] = profile(library[np.searchsorted(library_rows, np.concatenate(own))], ion)
+    novel, candidates_made = {}, 0
+    for molecule_id, positive_mode, made in planned:
+        smiles = list(made)
+        made_vectors = []
+        for candidate, (head, tail, mass) in zip(smiles, made.values()):
+            parts = [profiles.get(head), profiles.get(tail)]
+            made_vectors.append(halfwise(parts, mass, positive_mode) if any(part is not None for part in parts)
+                                else vectors([predicted(candidate, positive_mode)]))
+        guessed = sparse.vstack(made_vectors, format="csr")
+        guessed.indices = guessed.indices.astype(np.int32)
+        guessed.data = guessed.data.astype(np.float32)
         own = np.asarray(query_rows[molecule_id])
-        cosines = main._dots(guessed, queries, np.repeat(np.arange(len(made)), len(own)),
-                             np.tile(own, len(made))).reshape(len(made), len(own)).max(axis=1)
+        cosines = main._dots(guessed, queries, np.repeat(np.arange(len(smiles)), len(own)),
+                             np.tile(own, len(smiles))).reshape(len(smiles), len(own)).max(axis=1)
         best = np.argsort(-cosines, kind="stable")[:GUESSES]
-        novel[molecule_id] = [(made[i], float(cosines[i])) for i in best]
-        candidates_made += len(made)
-    _log(f"Guessed {len(novel):,} of {len(sources):,} molecules de novo from {candidates_made:,} candidates "
-         f"({int(found[:, 0].sum()):,} with a first formula) in {time.time() - started:.0f} s")
+        novel[molecule_id] = [(smiles[i], float(cosines[i])) for i in best]
+        candidates_made += len(smiles)
+    _log(f"Guessed {len(novel):,} of {len(sources):,} molecules de novo from {candidates_made:,} candidates and "
+         f"{len(profiles):,} half profiles ({int(found[:, 0].sum()):,} with a first formula) in "
+         f"{time.time() - started:.0f} s")
     return novel

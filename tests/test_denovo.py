@@ -120,6 +120,44 @@ def test_predicts_the_cleavage_ions_of_an_amide():
     np.testing.assert_allclose(negative, mzs - 2 * (HYDROGEN - ELECTRON))
 
 
+def _embedded(*spectra):
+    """main._vectors of spectra given as {m/z: intensity}"""
+    return main._vectors(pa.table({"ms2_mzs": [list(s) for s in spectra],
+                                   "ms2_normalized_intensities": [list(s.values()) for s in spectra]}))
+
+
+def test_profiles_a_half_by_its_holders_spectra_below_its_ion():
+    """A half's profile is the mean of its holders' spectra, without what lies past its ion and PROFILE_MARGIN"""
+    spectra = _embedded({57.03: 1.0, 86.10: 0.5, 150.0: 0.8}, {57.03: 0.5, 120.0: 1.0})
+    found = denovo.profile(spectra, ion=86.0)
+    expected = np.asarray(spectra.mean(axis=0)).ravel()
+    expected[int((86.0 + denovo.PROFILE_MARGIN) / main.BIN_WIDTH) + 1:] = 0
+    np.testing.assert_allclose(found.toarray().ravel(), expected, rtol=1e-6)
+    assert found.indices.max() * main.BIN_WIDTH <= 86.0 + denovo.PROFILE_MARGIN
+
+
+def test_predicts_a_molecule_from_its_halves_profiles_and_its_ion():
+    """Two profiles and the [M+H]+ ion at half the strongest bin make one unit vector; a half without a profile
+    adds nothing"""
+    head = denovo.profile(_embedded({57.03: 1.0}), ion=57.03)
+    tail = denovo.profile(_embedded({86.10: 1.0, 69.07: 0.25}), ion=86.10)
+    mass = main._formula_mass("C8H15NO")
+    found = denovo.halfwise([head, None, tail], mass, positive=True).toarray().ravel()
+    expected = (head + tail).toarray().ravel()
+    expected[int((mass + HYDROGEN - ELECTRON) / main.BIN_WIDTH)] += denovo.PRECURSOR_WEIGHT * expected.max()
+    np.testing.assert_allclose(found, expected / np.linalg.norm(expected), rtol=1e-6)
+
+
+def test_holds_each_half_by_library_molecules_with_spectra():
+    """A half's holders are the library molecules holding it that have spectra, at most PROFILE_MOLECULES"""
+    halves = denovo.halves_of(np.arange(len(LIBRARY)), LIBRARY)
+    spectra_of = pd.Series({0: np.array([10]), 1: np.array([11]), 4: np.array([14, 15])})
+    holders = denovo.holders(halves, spectra_of)
+    acetyl = int(np.flatnonzero(halves.smiles == "C[C:1]=O")[0])
+    assert sorted(holders[acetyl].tolist()) == [0, 4]
+    assert all(set(m.tolist()) <= {0, 1, 4} and len(m) <= denovo.PROFILE_MOLECULES for m in holders.values())
+
+
 def test_predicted_spectra_embed_as_main_embeds_spectra():
     """A predicted spectrum's vector is main._vectors' of the same peaks"""
     spectra = [denovo.predicted(smiles, positive=True) for smiles in LIBRARY[:3]]
