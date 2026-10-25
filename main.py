@@ -19,10 +19,12 @@ With DENOVO, each molecule also gets a few de novo guesses (denovo.py):
 molecules of its first candidate formulas, each made of two halves of
 library molecules, the few whose spectra, predicted from library spectra of
 molecules holding their halves, are most cosine-similar to its own. They
-come first when no library guess's cosine reaches NOVEL_FIRST_BELOW,
-otherwise right after the closest library guess when their cosine reaches
-NOVEL_CONFIDENT, and otherwise only in places the library leaves free
-(PLACEMENT): on test, every library guess displaced costs.
+come right after the library guesses holding a copy of its spectrum
+(COPY_COSINE), first when there is none, when their cosine beats the next
+library guess's, and otherwise only in places the library leaves free
+(PLACEMENT): a library guess whose spectrum a de novo guess's predicted one
+beats was right for none of 117 such CV molecules, and on test every other
+library guess displaced costs.
 
 With FITTED_RANKER, the candidates are instead merged by the competition's
 identity and ranked by the policy scripts/train_ranker.py fits offline
@@ -114,8 +116,10 @@ PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candid
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
 ANALOGS = False  # shortlist library molecules as parents of analogs gaining or losing SUBSTITUENTS; off for now
 DENOVO = True  # guess each molecule a few de novo molecules of its first formulas (denovo.py), placed by PLACEMENT
-PLACEMENT = "confident"  # "confident": first when the best library guess's cosine is below NOVEL_FIRST_BELOW, else
-# right after it when their best cosine reaches NOVEL_CONFIDENT, else in free places only; "after": first then,
+PLACEMENT = "beaten"  # "beaten": right after the library guesses holding a copy of the molecule's spectrum (cosine
+# COPY_COSINE) when their best cosine beats the next library guess's, else in free places only; "confident": first
+# when the best library guess's cosine is below NOVEL_FIRST_BELOW, else right after it when their best cosine
+# reaches NOVEL_CONFIDENT, else in free places only; "after": first then,
 # else right after the NOVEL_AFTER best; "copies": right after the library guesses with a copy of the molecule's
 # spectrum (cosine COPY_COSINE) when the next one's cosine is below NOVEL_FIRST_BELOW, else last; "below": first
 # then, else among the library's guesses by their own cosines; "cosine": by their own cosines only; "last": last.
@@ -886,7 +890,12 @@ def _placed(guesses: list[str], scored: list[tuple[str, str, float]], novel: lis
     made = [smiles for smiles, _ in new]
     after = NOVEL_AFTER if after is None else after
     copies = sum(score >= COPY_COSINE for _, _, score in scored)  # the best first, so they lead
-    if placement == "confident":
+    if placement == "beaten":
+        if copies == len(scored) or new[0][1] >= scored[copies][2]:
+            placed = guesses[:copies] + made + guesses[copies:]
+        else:
+            placed = guesses + made
+    elif placement == "confident":
         if not scored or scored[0][2] < first_below:
             placed = made + guesses
         elif new[0][1] >= NOVEL_CONFIDENT:
