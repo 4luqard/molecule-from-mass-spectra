@@ -12,6 +12,7 @@ sys.path.insert(0, parent_dir)
 
 import formula_from_mass as ffm
 import formula_from_spectrum as fs
+import formula_lists as fl
 import formula_scoring as fsc
 from main import ELECTRON_MASS, _formula_mass
 
@@ -33,7 +34,8 @@ CHARGES = {"positive": 1, "negative": -1}
 
 @pytest.fixture(scope="module")
 def table():
-    return fsc._listing_table(BOUNDS)
+    """_fold_lists of a policy that adds nothing: no library, windows or hypotheses."""
+    return fsc._fold_lists(fl.policy_of({}, {}, np.zeros((0, len(ffm.ELEMENTS)), np.int64), BOUNDS), BOUNDS)
 
 
 @pytest.fixture(scope="module")
@@ -91,8 +93,10 @@ def _expected_list(masses, offset_ppm, formula):
 
 def _fast_list(table, masses, offset_ppm, formula, capacity=400_000):
     out_counts, out_mass = np.zeros((capacity, 10), np.int16), np.zeros(capacity)
-    listed = fsc._list_molecule(masses, np.full(len(masses), offset_ppm), BOUNDS, *table,
-                                _counts(formula).astype(np.int64), out_counts, out_mass)
+    none = np.zeros(len(masses))
+    listed = fsc._list_molecule(masses, np.full(len(masses), offset_ppm), none, none, np.zeros(0), np.zeros(0),
+                                np.zeros(0, np.bool_), BOUNDS, *table, _counts(formula).astype(np.int64), out_counts,
+                                out_mass, np.empty(fsc.LOOKUP_ROOM, np.int64), np.empty(fsc.LOOKUP_ROOM, np.int64))
     return listed, out_counts[:min(listed[0], capacity)], out_mass[:min(listed[0], capacity)]
 
 
@@ -107,16 +111,20 @@ def _rows_by_mass(counts):
     ("C27H30O16", [2.0], 1.0),  # rutin, 610 Da
 ])
 def test_lists_the_golden_formulas_formula_from_spectrum_lists(table, formula, errors_ppm, offset_ppm):
-    """The kernel lists the same golden formulas near the calibrated masses, and places the true one alike"""
+    """With a policy that adds nothing, the kernel lists the golden formulas near the calibrated masses, past
+    formula_lists.ODD_MAX_MASS those alone, and places the true one alike"""
     masses = _formula_mass(formula) * (1 + np.array(errors_ppm) * 1e-6)
     candidates, members, true = _expected_list(masses, offset_ppm, formula)
     (listed, place, listed_true, ahead, pooled), counts, masses_listed = _fast_list(table, masses, offset_ppm, formula)
-    assert listed == members.sum()
-    np.testing.assert_array_equal(_rows_by_mass(counts), _rows_by_mass(candidates["counts"][members]))
+    keys = set((counts.astype(np.int64) @ ffm.KEY_WEIGHTS).tolist())
+    assert keys >= set((candidates["counts"][members].astype(np.int64) @ ffm.KEY_WEIGHTS).tolist())
+    if masses.min() > fl.ODD_MAX_MASS:
+        assert listed == members.sum()
+        np.testing.assert_array_equal(_rows_by_mass(counts), _rows_by_mass(candidates["counts"][members]))
+        errors = np.abs(candidates["mass"] - pooled) / pooled * 1e6
+        assert ahead == (members & (errors < errors[true])).sum()
     assert pooled == candidates["pooled"]["_calibrated"]
     assert listed_true == (true >= 0)
-    errors = np.abs(candidates["mass"] - pooled) / pooled * 1e6
-    assert ahead == (members & (errors < errors[true])).sum()
     assert (counts[place] == _counts(formula)).all()
 
 
@@ -252,10 +260,12 @@ def test_scores_a_block_of_molecules_as_its_parts_do(table, molecule):
     genuine_table = np.full((3, 2, fs.PEAKS_PER_SPECTRUM), 0.4)
     margins = np.full((len(fsc.VARIANTS), len(fsc.KEEP_SHARES)), 5.0)
     out = fsc._block_outputs(1)
+    none = np.zeros(len(SPECTRA))
     fsc._score_block(np.array([0]), np.array([0]), np.array([len(SPECTRA)]), BOUNDS[None, :], np.array([True]),
                      true_counts[None, :], masses, np.zeros(len(SPECTRA)), np.ones(len(SPECTRA), dtype=bool),
                      arrays["charge"], arrays["ppm"], arrays["floor"], arrays["adduct"], arrays["family"],
-                     arrays["gained"], arrays["selected_mz"], arrays["selected_count"], *table, genuine_table,
+                     arrays["gained"], none, none, np.zeros(len(SPECTRA) + 1, np.int64), np.zeros(0), np.zeros(0),
+                     np.zeros(0, np.bool_), arrays["selected_mz"], arrays["selected_count"], table, genuine_table,
                      margins, *out.values())
     (listed, place, _, ahead, pooled), counts, listed_mass = _fast_list(table, masses, 0.0, MOLECULE)
     order = np.argsort(listed_mass, kind="stable")
