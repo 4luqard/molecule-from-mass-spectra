@@ -58,35 +58,54 @@ def _blocks():
     return denovo.blocks(denovo.halves_of(np.arange(len(LIBRARY)), LIBRARY), np.arange(len(LIBRARY)))
 
 
-def test_picks_the_commonest_halves_without_peaks():
-    """With no peaks, C8H15NO is acetyl, held by two library molecules, on cyclohexylamine, not propionyl on
+def _first(blocks, formula, peaks):
+    """The SMILES' InChIKey14 of the first candidate making `formula`, or None"""
+    pairs = denovo.candidates(blocks, formula, peaks, partitions=1, isomers=1)
+    return _inchikey14(denovo.join(blocks.halves.smiles[pairs[0][0]], blocks.halves.smiles[pairs[0][1]])) \
+        if pairs else None
+
+
+def test_takes_the_commonest_halves_first_without_peaks():
+    """With no peaks, C8H15NO is first acetyl, held by two library molecules, on cyclohexylamine, not propionyl on
     cyclopentylamine, each held by one"""
-    blocks = _blocks()
-    head, tail = denovo.pick(blocks, C8H15NO, np.zeros(0))
-    assert _inchikey14(denovo.join(blocks.halves.smiles[head], blocks.halves.smiles[tail])) == \
-        _inchikey14("CC(=O)NC1CCCCC1")
+    assert _first(_blocks(), C8H15NO, np.zeros(0)) == _inchikey14("CC(=O)NC1CCCCC1")
 
 
-def test_picks_the_pair_whose_cleavage_ions_the_peaks_hold():
+def test_takes_first_the_pair_whose_cleavage_ions_the_peaks_hold():
     """Peaks at propionyl's acylium and cyclopentylamine's protonated ion make C8H15NO N-cyclopentylpropanamide"""
-    blocks = _blocks()
     peaks = np.array([57.03349, 86.09643])  # C3H5O+, C5H12N+
-    head, tail = denovo.pick(blocks, C8H15NO, peaks)
-    assert _inchikey14(denovo.join(blocks.halves.smiles[head], blocks.halves.smiles[tail])) == \
-        _inchikey14("CCC(=O)NC1CCCC1")
+    assert _first(_blocks(), C8H15NO, peaks) == _inchikey14("CCC(=O)NC1CCCC1")
 
 
-def test_picks_nothing_no_pair_makes():
+def test_makes_nothing_no_pair_makes():
     """No two library halves make C2H6O"""
-    assert denovo.pick(_blocks(), np.array([2, 6, 0, 1, 0, 0, 0, 0, 0, 0]), np.zeros(0)) is None
+    assert _first(_blocks(), np.array([2, 6, 0, 1, 0, 0, 0, 0, 0, 0]), np.zeros(0)) is None
 
 
 def test_reads_only_the_library_molecules_halves():
     """Without the molecules holding propionyl and cyclopentylamine, peaks at their ions cannot pick them"""
-    halves = denovo.halves_of(np.arange(len(LIBRARY)), LIBRARY)
-    blocks = denovo.blocks(halves, np.array([0, 1, 4]))
-    head, tail = denovo.pick(blocks, C8H15NO, np.array([57.03349, 86.09643]))
-    assert _inchikey14(denovo.join(halves.smiles[head], halves.smiles[tail])) == _inchikey14("CC(=O)NC1CCCCC1")
+    blocks = denovo.blocks(denovo.halves_of(np.arange(len(LIBRARY)), LIBRARY), np.array([0, 1, 4]))
+    assert _first(blocks, C8H15NO, np.array([57.03349, 86.09643])) == _inchikey14("CC(=O)NC1CCCCC1")
+
+
+def test_lists_every_pair_of_the_best_splits():
+    """C8H15NO splits as acetyl and cyclohexylamine or propionyl and cyclopentylamine; the split whose ions the peaks
+    hold comes first, and each split lists its one head and tail"""
+    blocks = _blocks()
+    pairs = denovo.candidates(blocks, C8H15NO, np.array([57.03349, 86.09643]), partitions=5, isomers=3)
+    made = [_inchikey14(denovo.join(blocks.halves.smiles[h], blocks.halves.smiles[t])) for h, t, _, _ in pairs]
+    assert made == [_inchikey14("CCC(=O)NC1CCCC1"), _inchikey14("CC(=O)NC1CCCCC1")]
+    assert [evidence for _, _, evidence, _ in pairs] == [2, 0]
+
+
+def test_lists_isomeric_halves_commonest_first():
+    """Two isomeric heads of one formula, methyl-benzoyl held twice and phenylacetyl once, both join the tail"""
+    library = ["Cc1ccc(C(=O)NC2CC2)cc1", "Cc1ccc(C(=O)NCC)cc1", "O=C(Cc1ccccc1)NCCC"]
+    blocks = denovo.blocks(denovo.halves_of(np.arange(3), library), np.arange(3))
+    formula = _counts("Cc1ccc(C(=O)NC2CC2)cc1")  # C11H13NO
+    pairs = denovo.candidates(blocks, formula, np.zeros(0), partitions=5, isomers=5)
+    made = [_inchikey14(denovo.join(blocks.halves.smiles[h], blocks.halves.smiles[t])) for h, t, _, _ in pairs]
+    assert made[:2] == [_inchikey14("Cc1ccc(C(=O)NC2CC2)cc1"), _inchikey14("O=C(Cc1ccccc1)NC1CC1")]
 
 
 def test_predicts_the_cleavage_ions_of_an_amide():

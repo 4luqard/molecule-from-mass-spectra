@@ -201,18 +201,18 @@ def test_places_a_de_novo_guess_by_its_cosine(monkeypatch):
     monkeypatch.setattr(main, "PLACEMENT", "cosine")
     train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM), (APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
     spectra = [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
-    assert _guessed(train, [0, 1], spectra, (LUTEOLIN[0], 0.6)) == [APIGENIN[0], LUTEOLIN[0], GENISTEIN[0]]
-    assert _guessed(train, [0, 1], spectra, (LUTEOLIN[0], 0.5)) == [APIGENIN[0], GENISTEIN[0], LUTEOLIN[0]]
+    assert _guessed(train, [0, 1], spectra, [(LUTEOLIN[0], 0.6)]) == [APIGENIN[0], LUTEOLIN[0], GENISTEIN[0]]
+    assert _guessed(train, [0, 1], spectra, [(LUTEOLIN[0], 0.5)]) == [APIGENIN[0], GENISTEIN[0], LUTEOLIN[0]]
 
 
 def test_a_de_novo_guess_comes_first_below_a_close_library_match():
     """Under the default rule luteolin comes first for a spectrum whose best library match, genistein, is only
     0.55 alike, and second after apigenin, an exact match, however low its own cosine"""
     train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM)]
-    assert _guessed(train, [0], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], (LUTEOLIN[0], 0.1)) == \
+    assert _guessed(train, [0], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], [(LUTEOLIN[0], 0.1)]) == \
         [LUTEOLIN[0], GENISTEIN[0]]
     train.append((APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM))
-    assert _guessed(train, [0, 1], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], (LUTEOLIN[0], 0.1)) == \
+    assert _guessed(train, [0, 1], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], [(LUTEOLIN[0], 0.1)]) == \
         [APIGENIN[0], LUTEOLIN[0], GENISTEIN[0]]
 
 
@@ -220,15 +220,24 @@ def test_never_guesses_a_library_match_again_de_novo():
     """A de novo guess that is already a library match, as a tautomer-free InChIKey14, adds nothing"""
     train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM), (APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
     spectra = [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
-    assert _guessed(train, [0, 1], spectra, (Chem.CanonSmiles(GENISTEIN[0]), 0.9)) == [APIGENIN[0], GENISTEIN[0]]
+    assert _guessed(train, [0, 1], spectra, [(Chem.CanonSmiles(GENISTEIN[0]), 0.9)]) == [APIGENIN[0], GENISTEIN[0]]
 
 
 def test_a_de_novo_guess_comes_first_before_random_ones():
     """Luteolin with no library match of its mass gets its de novo guess first, then 24 random library molecules"""
     train = [(flavonoid, "[M+H]+", 271.0601, FLAVONOID_SPECTRUM) for flavonoid in FLAVONOIDS]
     without = _guessed(train, range(30), [("[M+H]+", 800.4130, DEPSIPEPTIDE_SPECTRUM)])
-    guesses = _guessed(train, range(30), [("[M+H]+", 800.4130, DEPSIPEPTIDE_SPECTRUM)], (LUTEOLIN[0], 0.1))
+    guesses = _guessed(train, range(30), [("[M+H]+", 800.4130, DEPSIPEPTIDE_SPECTRUM)], [(LUTEOLIN[0], 0.1)])
     assert guesses == [LUTEOLIN[0]] + without[:TOP_K - 1]
+
+
+def test_places_several_de_novo_guesses_behind_a_close_match_once_each():
+    """Two de novo guesses follow apigenin, an exact match, in their order; one that is genistein, a library match,
+    and a repeat of the first are not placed"""
+    train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM), (APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
+    novel = [(LUTEOLIN[0], 0.3), (Chem.CanonSmiles(GENISTEIN[0]), 0.2), (ACACETIN[0], 0.1), (LUTEOLIN[0], 0.05)]
+    assert _guessed(train, [0, 1], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], novel) == \
+        [APIGENIN[0], LUTEOLIN[0], ACACETIN[0], GENISTEIN[0]]
 
 
 @pytest.mark.parametrize("placement, below, cosine, place", [
@@ -241,7 +250,7 @@ def test_placement_rules(monkeypatch, placement, below, cosine, place):
     monkeypatch.setattr(main, "PLACEMENT", placement)
     monkeypatch.setattr(main, "NOVEL_FIRST_BELOW", below)
     scored = [(f"C{'C' * i}O", f"KEY{i:011d}", 0.7 - 0.01 * i) for i in range(TOP_K)]
-    placed = _placed([smiles for smiles, _, _ in scored], scored, ("c1ccccc1", cosine))
+    placed = _placed([smiles for smiles, _, _ in scored], scored, [("c1ccccc1", cosine)])
     assert len(placed) == TOP_K
     assert (placed.index("c1ccccc1") if "c1ccccc1" in placed else TOP_K) == place
 

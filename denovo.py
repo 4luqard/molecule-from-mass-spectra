@@ -1,19 +1,21 @@
-"""One de novo guess per molecule from its first formula, ranked by the cosine of one predicted spectrum.
+"""A few de novo guesses per molecule from its first formulas, chosen by the cosine of their predicted spectra.
 
 A walking skeleton of guessing the molecules a library does not hold:
-1. formula: formula_lists lists a molecule's candidate formulas and
-   formula_scoring cuts them by its spectra; the first, the kept formula
-   closest to its measured mass, is taken;
-2. SMILES: one molecule of that formula, two halves of library molecules
-   joined at an acyclic amide or sulfonamide bond. Of the pairs whose
-   formulas add up to it, the one whose two cleavage ions (the head's
-   acylium or sulfonylium, the tail's protonated amine) are most often among
-   the molecule's most intense peaks is taken, then the one whose halves
-   the most library molecules hold;
-3. spectrum: one spectrum predicted for it, the ions of cutting each
+1. formulas: formula_lists lists a molecule's candidate formulas and
+   formula_scoring cuts them by its spectra; its FORMULAS first, the kept
+   formulas closest to its measured mass first, are taken;
+2. SMILES: molecules of those formulas, two halves of library molecules
+   joined at an acyclic amide or sulfonamide bond. Each formula's SPLITS
+   best ways into a head's and a tail's formula are taken, those whose two
+   cleavage ions (the head's acylium or sulfonylium, the tail's protonated
+   amine) the molecule's most intense peaks hold most first, then those
+   whose halves the most library molecules hold, each with up to ISOMERS
+   isomers of each half;
+3. spectra: one spectrum predicted for each, the ions of cutting each
    acyclic single bond, the joining bond's the strongest;
-4. ranking: its cosine to the molecule's spectra, the measure main.py
-   ranks the library's molecules by.
+4. ranking: the GUESSES candidates whose predicted spectra are most
+   cosine-similar to the molecule's spectra are guessed, the measure
+   main.py ranks the library's molecules by.
 
 Each CV fold reads its formula rules and halves from the other folds, as
 main.py's library is: the formula lists' rules from their spectra, the
@@ -45,6 +47,10 @@ EVIDENCE_FLOOR = 0.002  # Da it may always lie from one
 LINK_WEIGHT = 1.0  # intensity of the joining bond's predicted ions
 BOND_WEIGHT = 0.25  # of other acyclic single bonds' ions
 PRECURSOR_WEIGHT = 0.5  # of the precursor ion
+FORMULAS = 3  # a molecule's first formulas its candidates are made of
+SPLITS = 3  # best ways each formula splits into a head's and a tail's formula
+ISOMERS = 4  # commonest isomers of each half per split
+GUESSES = 3  # candidates of highest predicted cosine guessed per molecule
 SPLIT_CHUNK = 2_000  # molecules per task of the process pool that splits them
 HYDROGEN = main.MONOISOTOPIC_MASSES["H"]
 ELECTRON = main.ELECTRON_MASS
@@ -194,28 +200,32 @@ def halves(data: ffm.TrainData, data_dir: Path) -> Halves:
 @dataclass(frozen=True)
 class Blocks:
     """A library's halves: per LINKS kind and side, each formula key's commonest half and how many library
-    molecules hold that half, the keys ascending."""
+    molecules hold that half, the keys ascending; and every half of each key, commonest first."""
 
     halves: Halves
     sides: tuple  # per kind: (head keys, head half, its molecules, tail keys, tail half, its molecules)
+    isomers: tuple  # per kind: the same six arrays over every half, by key then commonness
 
 
 def blocks(halves: Halves, library_molecules: np.ndarray) -> Blocks:
     """The Blocks of the library holding `library_molecules` (InChIKey14 codes)."""
     mine = np.isin(halves.molecule, library_molecules)
-    sides = []
+    sides, isomers = [], []
     for k in range(len(LINKS)):
         kind = mine & (halves.kind == k)
-        side = []
+        side, every = [], []
         for column in (halves.head, halves.tail):
             held = pd.DataFrame({"half": column[kind], "molecule": halves.molecule[kind]}).drop_duplicates()
             molecules = held.groupby("half").size()
             frame = pd.DataFrame({"half": molecules.index.to_numpy(), "n": molecules.to_numpy()})
             frame["key"] = halves.keys[frame["half"].to_numpy()]
-            top = frame.sort_values(["key", "n", "half"], ascending=[True, False, True]).drop_duplicates("key")
+            frame = frame.sort_values(["key", "n", "half"], ascending=[True, False, True])
+            top = frame.drop_duplicates("key")
             side += [top["key"].to_numpy(), top["half"].to_numpy(), top["n"].to_numpy()]
+            every += [frame["key"].to_numpy(), frame["half"].to_numpy(), frame["n"].to_numpy()]
         sides.append(tuple(side))
-    return Blocks(halves, tuple(sides))
+        isomers.append(tuple(every))
+    return Blocks(halves, tuple(sides), tuple(isomers))
 
 
 def _held(ions: np.ndarray, peaks: np.ndarray) -> np.ndarray:
@@ -228,30 +238,40 @@ def _held(ions: np.ndarray, peaks: np.ndarray) -> np.ndarray:
     return nearest <= np.maximum(ions * EVIDENCE_PPM * 1e-6, EVIDENCE_FLOOR)
 
 
-def pick(blocks: Blocks, formula: np.ndarray, peaks: np.ndarray) -> tuple[int, int] | None:
-    """The head and tail, indices into blocks.halves.smiles, of the pair making `formula` whose cleavage ions
-    `peaks` (ascending m/z of positive-mode peaks) hold most, then whose halves most library molecules hold.
+def candidates(blocks: Blocks, formula: np.ndarray, peaks: np.ndarray, partitions: int, isomers: int
+               ) -> list[tuple[int, int, int, float]]:
+    """Pairs making `formula`: the `partitions` best ways to split it into a head's and a tail's formula of one
+    LINKS kind, those whose two cleavage ions `peaks` (ascending m/z of positive-mode peaks) hold most first, then
+    those whose commonest halves the most library molecules hold; each with up to `isomers` of its heads and of
+    its tails, the commonest first. A split's head can only hold as many atoms of each element as the formula.
 
-    None when no head and tail of one kind add up to the formula.
+    Returns:
+        Each pair's head, tail, how many of its two cleavage ions `peaks` hold, and the log of how many library
+        molecules hold each half, summed; the best split's pairs first.
     """
-    halves, key, best = blocks.halves, int(np.asarray(formula) @ ffm.KEY_WEIGHTS), None
-    for head_keys, head_half, head_n, tail_keys, tail_half, tail_n in blocks.sides:
+    halves, key, splits = blocks.halves, int(np.asarray(formula) @ ffm.KEY_WEIGHTS), []
+    for (head_keys, head_half, head_n, tail_keys, tail_half, tail_n), every in zip(blocks.sides, blocks.isomers):
         if not len(head_keys) or not len(tail_keys):
             continue
-        fits = np.flatnonzero((halves.counts[head_half] <= formula).all(axis=1))  # no element borrows a bit
+        fits = np.flatnonzero((halves.counts[head_half] <= formula).all(axis=1))
         wanted = key - head_keys[fits]
         place = np.minimum(np.searchsorted(tail_keys, wanted), len(tail_keys) - 1)
         found = tail_keys[place] == wanted
         heads, tails = fits[found], place[found]
-        if not len(heads):
-            continue
         evidence = (_held(halves.masses[head_half[heads]] - ELECTRON, peaks).astype(int)
                     + _held(halves.masses[tail_half[tails]] + 2 * HYDROGEN - ELECTRON, peaks))
         prior = np.log(head_n[heads]) + np.log(tail_n[tails])
-        i = np.lexsort((-prior, -evidence))[0]
-        if best is None or (evidence[i], prior[i]) > best[:2]:
-            best = (evidence[i], prior[i], int(head_half[heads[i]]), int(tail_half[tails[i]]))
-    return None if best is None else best[2:]
+        splits += [(e, p, head_keys[h], tail_keys[t], every) for e, p, h, t in zip(evidence, prior, heads, tails)]
+    splits.sort(key=lambda split: (-split[0], -split[1]))
+    pairs = []
+    for evidence, _, head_key, tail_key, (all_head_keys, all_heads, all_head_n, all_tail_keys, all_tails,
+                                           all_tail_n) in splits[:partitions]:
+        h = slice(np.searchsorted(all_head_keys, head_key), np.searchsorted(all_head_keys, head_key, "right"))
+        t = slice(np.searchsorted(all_tail_keys, tail_key), np.searchsorted(all_tail_keys, tail_key, "right"))
+        for head, n_head in list(zip(all_heads[h], all_head_n[h]))[:isomers]:
+            for tail, n_tail in list(zip(all_tails[t], all_tail_n[t]))[:isomers]:
+                pairs.append((int(head), int(tail), int(evidence), float(np.log(n_head) + np.log(n_tail))))
+    return pairs
 
 
 # ---- Predicted spectra ----
@@ -385,11 +405,12 @@ def learn(data_dir: Path, data: ffm.TrainData, folds: tuple[int, ...], guessed_r
     return Learned(data, libraries, policies, lists, ions, peaks, rules)
 
 
-def first_formulas(learned: Learned, fold: int, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Each molecule's first formula among the given rows of `fold`, grouped by source.
+def ranked_formulas(learned: Learned, fold: int, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Each molecule's fsc.FIRST_FORMULAS first formulas among the given rows of `fold`, grouped by source.
 
     Returns:
-        Each molecule's source, its first formula's atoms of each ffm.ELEMENTS, and whether it has one.
+        Each molecule's source, its first formulas' atoms of each ffm.ELEMENTS, as its cut ranks them, and
+        whether it has each.
     """
     rules = learned.rules[fold]
     molecules = fsc._molecules(learned.data, learned.libraries, learned.policies, learned.ions, rules.tolerances,
@@ -401,7 +422,13 @@ def first_formulas(learned: Learned, fold: int, rows: np.ndarray) -> tuple[np.nd
 
 def guesses(learned: Learned, fold: int, rows: np.ndarray, queries: sparse.csr_matrix, query_rows: dict,
             molecule_of_source: dict) -> dict:
-    """Each molecule's de novo guess and its cosine to the molecule's spectra.
+    """Each molecule's GUESSES de novo guesses, best first, and their cosines to the molecule's spectra.
+
+    A molecule's candidates are the pairs of its FORMULAS first formulas'
+    SPLITS best splits, up to ISOMERS isomers of each half (candidates);
+    each is joined, its spectrum predicted, and the GUESSES of highest
+    cosine to the molecule's spectra are kept, earlier candidates first on a
+    tie.
 
     Args:
         learned: learn's output, holding `fold`.
@@ -412,37 +439,39 @@ def guesses(learned: Learned, fold: int, rows: np.ndarray, queries: sparse.csr_m
         molecule_of_source: The molecule id of each source of `rows`.
 
     Returns:
-        Per molecule id with a guess: its SMILES and cosine.
+        Per molecule id with a candidate: its guesses' SMILES and cosines.
     """
     started = time.time()
     data, peaks, blocks_ = learned.data, learned.peaks, learned.rules[fold].blocks
-    sources, formulas, found = first_formulas(learned, fold, rows)
+    sources, formulas, found = ranked_formulas(learned, fold, rows)
     by_source = pd.Series(rows).groupby(data.sources[rows]).apply(np.asarray)
     positive = data.train["ionization_mode"].to_numpy().astype(str) == "positive"
-    made, predicted_spectra, ids = [], [], []
-    for source, formula, has in zip(sources, formulas, found):
-        if not has:
-            continue
+    novel, candidates_made = {}, 0
+    for source, ranked, has in zip(sources, formulas, found):
         tops = []
         for row in by_source[source]:
             place = np.searchsorted(peaks.rows, row)
             if positive[row] and place < len(peaks.rows) and peaks.rows[place] == row:
                 mz, intensity = peaks.of(row)
                 tops.append(mz[np.argsort(-intensity, kind="stable")[:EVIDENCE_PEAKS]])
-        pair = pick(blocks_, formula, np.sort(np.concatenate(tops)) if tops else np.zeros(0))
-        smiles = None if pair is None else join(blocks_.halves.smiles[pair[0]], blocks_.halves.smiles[pair[1]])
-        if smiles is None:
+        top = np.sort(np.concatenate(tops)) if tops else np.zeros(0)
+        made = {}  # each candidate's SMILES once, in candidate order
+        for formula in ranked[:FORMULAS][has[:FORMULAS]]:
+            for head, tail, _, _ in candidates(blocks_, formula, top, SPLITS, ISOMERS):
+                smiles = join(blocks_.halves.smiles[head], blocks_.halves.smiles[tail])
+                if smiles is not None:
+                    made.setdefault(smiles, None)
+        if not made:
             continue
-        made.append(smiles)
-        predicted_spectra.append(predicted(smiles, bool(positive[by_source[source][0]])))
-        ids.append(molecule_of_source[source])
-    novel = {}
-    if made:
-        guessed = vectors(predicted_spectra)
-        for i, (molecule_id, smiles) in enumerate(zip(ids, made)):
-            own = query_rows[molecule_id]
-            cosine = main._dots(guessed, queries, np.full(len(own), i), np.asarray(own)).max()
-            novel[molecule_id] = (smiles, float(cosine))
-    _log(f"Guessed {len(novel):,} of {len(sources):,} molecules de novo ({int(found.sum()):,} with a first formula) "
-         f"in {time.time() - started:.0f} s")
+        made = list(made)
+        guessed = vectors([predicted(smiles, bool(positive[by_source[source][0]])) for smiles in made])
+        molecule_id = molecule_of_source[source]
+        own = np.asarray(query_rows[molecule_id])
+        cosines = main._dots(guessed, queries, np.repeat(np.arange(len(made)), len(own)),
+                             np.tile(own, len(made))).reshape(len(made), len(own)).max(axis=1)
+        best = np.argsort(-cosines, kind="stable")[:GUESSES]
+        novel[molecule_id] = [(made[i], float(cosines[i])) for i in best]
+        candidates_made += len(made)
+    _log(f"Guessed {len(novel):,} of {len(sources):,} molecules de novo from {candidates_made:,} candidates "
+         f"({int(found[:, 0].sum()):,} with a first formula) in {time.time() - started:.0f} s")
     return novel

@@ -15,13 +15,14 @@ spectra predicted from those molecules' by fixed transfer, half of each peak
 moved by the substituent's mass. A molecule with no guess gets TOP_K random
 train molecules instead.
 
-With DENOVO, each molecule also gets one de novo guess (denovo.py): one
-molecule of its first candidate formula, made of two halves of library
-molecules, and one spectrum predicted for it. It comes first when no library
-guess's cosine reaches NOVEL_FIRST_BELOW, and otherwise second, right after
-the closest library guess (PLACEMENT). Its predicted spectrum's own cosine,
-0.1-0.4 even for the right molecule against measured cosines of 0.6-1,
-ranks it only under the "below" and "cosine" rules.
+With DENOVO, each molecule also gets a few de novo guesses (denovo.py):
+molecules of its first candidate formulas, each made of two halves of
+library molecules, the few whose predicted spectra are most cosine-similar
+to its own. They come first when no library guess's cosine reaches
+NOVEL_FIRST_BELOW, and otherwise right after the closest library guess
+(PLACEMENT). Their predicted spectra's cosines, 0.1-0.4 even for the right
+molecule against measured cosines of 0.6-1, place them among the library's
+guesses only under the "below" and "cosine" rules.
 
 With FITTED_RANKER, the candidates are instead merged by the competition's
 identity and ranked by the policy scripts/train_ranker.py fits offline
@@ -112,7 +113,7 @@ N_JOBS = min(4, os.cpu_count() or 1)  # leave the same bound locally and on Kagg
 PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candidate ranking
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
 ANALOGS = False  # shortlist library molecules as parents of analogs gaining or losing SUBSTITUENTS; off for now
-DENOVO = True  # guess each molecule one de novo molecule of its first formula (denovo.py), placed by PLACEMENT
+DENOVO = True  # guess each molecule a few de novo molecules of its first formulas (denovo.py), placed by PLACEMENT
 PLACEMENT = "second"  # "second": first when the best library guess's cosine is below NOVEL_FIRST_BELOW, else
 # right after it; "below": first then too, else among the library's guesses by its own cosine; "cosine": by its
 # own cosine only; "last": after the library's guesses
@@ -851,32 +852,44 @@ def _inchikey14(smiles: str) -> str | None:
     return Chem.MolToInchiKey(molecule)[:14] if molecule is not None else None
 
 
-def _placed(guesses: list[str], scored: list[tuple[str, str, float]], novel: tuple[str, float] | None,
+def _placed(guesses: list[str], scored: list[tuple[str, str, float]], novel: list[tuple[str, float]] | None,
             placement: str | None = None, first_below: float | None = None) -> list[str]:
-    """A molecule's guesses with its de novo one placed among them, at most TOP_K.
+    """A molecule's guesses with its de novo ones placed among them, at most TOP_K.
 
     Args:
         guesses: Its guesses: its library matches, or random library molecules when it has none.
         scored: Its library matches as _scored_distinct gives them.
-        novel: Its de novo guess and that guess's cosine; None, or a molecule a library match already is,
-            places nothing. A molecule without library matches gets it first.
+        novel: Its de novo guesses, best first, and their cosines. One that a library match or an earlier de novo
+            guess already is, by InChIKey14, is not placed. A molecule without library matches gets them first.
         placement: PLACEMENT's rule; PLACEMENT if None.
-        first_below: NOVEL_FIRST_BELOW's cosine for the "below" rule; NOVEL_FIRST_BELOW if None.
+        first_below: NOVEL_FIRST_BELOW's cosine for the "second" and "below" rules; NOVEL_FIRST_BELOW if None.
     """
-    if novel is None or _inchikey14(novel[0]) in {key for _, key, _ in scored} | {None}:
+    keys, new = {key for _, key, _ in scored}, []
+    for smiles, cosine in novel or []:
+        key = _inchikey14(smiles)
+        if key is not None and key not in keys:
+            keys.add(key)
+            new.append((smiles, cosine))
+    if not new:
         return guesses
-    smiles, cosine = novel
     placement = PLACEMENT if placement is None else placement
     first_below = NOVEL_FIRST_BELOW if first_below is None else first_below
+    made = [smiles for smiles, _ in new]
     if not scored or placement in ("second", "below") and scored[0][2] < first_below:
-        place = 0
+        placed = made + guesses
     elif placement == "second":
-        place = 1
-    elif placement in ("cosine", "below"):
-        place = sum(score >= cosine for _, _, score in scored)
+        placed = guesses[:1] + made + guesses[1:]
+    elif placement in ("cosine", "below"):  # merged by cosine, a library guess first on a tie
+        placed, i = [], 0
+        for smiles, cosine in sorted(new, key=lambda pair: -pair[1]):
+            while i < len(scored) and scored[i][2] >= cosine:
+                placed.append(guesses[i])
+                i += 1
+            placed.append(smiles)
+        placed += guesses[i:]
     else:  # "last"
-        place = min(len(guesses), TOP_K - 1)
-    return (guesses[:place] + [smiles] + guesses[place:])[:TOP_K]
+        placed = guesses[:TOP_K - len(made)] + made
+    return placed[:TOP_K]
 
 
 def _legacy_guesses(
@@ -885,7 +898,7 @@ def _legacy_guesses(
     spectra: pd.DataFrame,
     queries: sparse.csr_matrix,
     row_vectors: RowVectors,
-    novel: dict[str, tuple[str, float]] | None = None,
+    novel: dict[str, list[tuple[str, float]]] | None = None,
 ) -> dict[str, list[str]]:
     """Guesses each molecule's shortlisted library molecules and their analogs, ranked together by spectral cosine.
 
@@ -894,7 +907,7 @@ def _legacy_guesses(
     match. Analogs rank among the molecules shortlisted as they are by their
     parents' spectra _transferred by the mass they gain. A molecule with no
     guess gets TOP_K random library molecules instead. A molecule's de novo
-    guess, if any, is then _placed among its guesses.
+    guesses, if any, are then _placed among its guesses.
 
     Args:
         train: Every train spectrum, with TRAIN_COLUMNS.
@@ -902,7 +915,7 @@ def _legacy_guesses(
         spectra: The molecules' spectra, with "molecule_id", "adduct" and "precursor_mz".
         queries: _vectors of `spectra`, row for row.
         row_vectors: _vectors of train rows.
-        novel: Each molecule's de novo guess and its cosine, as denovo.guesses gives them; None guesses none.
+        novel: Each molecule's de novo guesses and their cosines, as denovo.guesses gives them; None guesses none.
 
     Returns:
         Each molecule's TOP_K guessed SMILES, best first.
@@ -913,10 +926,10 @@ def _legacy_guesses(
     fallbacks = sum(not scored for _, scored in made.values())
     library_smiles = set(library["normalized_smiles"].unique())
     analogs = sum(guess not in library_smiles for _, scored in made.values() for guess, _, _ in scored)
-    placed = sum(molecule_id in (novel or {}) and novel[molecule_id][0] in guesses[molecule_id] for molecule_id in made)
+    placed = sum(smiles in guesses[molecule_id] for molecule_id, made_ in (novel or {}).items() for smiles, _ in made_)
     console.log(
         f"Ranked {len(guesses):,} molecules, {fallbacks:,} of them by random fallback; {analogs:,} guesses are analogs"
-        + (f"; {placed:,} of {len(novel):,} de novo guesses placed" if novel is not None else "")
+        + (f"; {placed:,} de novo guesses placed for {len(novel):,} molecules" if novel is not None else "")
     )
     return guesses
 
@@ -1255,7 +1268,7 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
 
 
-def _test_novel(data_dir: Path, test: pd.DataFrame, queries: sparse.csr_matrix) -> dict[str, tuple[str, float]]:
+def _test_novel(data_dir: Path, test: pd.DataFrame, queries: sparse.csr_matrix) -> dict[str, list[tuple[str, float]]]:
     """denovo.guesses of the test molecules, guessed from all of train."""
     import denovo
     import formula_from_mass as ffm
