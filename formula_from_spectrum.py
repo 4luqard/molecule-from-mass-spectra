@@ -1026,5 +1026,45 @@ def run() -> dict:
     return report
 
 
+def _listed(group: pd.DataFrame, library: dict, true_key: int) -> dict:
+    """Whether _candidates lists a molecule's formula among its calibrated masses' golden ones, and how many."""
+    candidates = _candidates(group, library, true_key)
+    listed = candidates["golden"] & candidates["listed"]["_calibrated"]
+    return {"listed": bool(candidates["true"] >= 0 and listed[candidates["true"]]), "candidates": int(listed.sum())}
+
+
+def _list_summary(records: pd.DataFrame) -> dict:
+    """How many molecules have their formula listed, and the lists' sizes."""
+    return {"n": int(len(records)), "listed": float(records["listed"].mean()),
+            "missed": int((~records["listed"]).sum()), "candidates": ffm._distribution(records["candidates"])}
+
+
+def run_lists(name: str) -> dict:
+    """Scores _candidates' formula lists on the "evaluated" or "holdout" molecules; writes formula_lists_<name>.json.
+
+    No peak is read. The holdout is listed from the library of all folds,
+    and only its totals are kept.
+    """
+    started = time.time()
+    data = ffm._train_data(main._data_dir())
+    libraries = ffm._libraries(data, (*range(main.N_FOLDS), -1))
+    masks = _rows(data, {adduct: _ion(adduct) for adduct in data.train["adduct"].cat.categories})
+    groups = [group for _, group in ffm._spectra(data, np.flatnonzero(masks[name])).groupby("source")
+              if data.formula_usable[group["formula"].iat[0]]]
+
+    def listed(group: pd.DataFrame) -> dict:
+        library = libraries[int(group["fold"].iat[0])]
+        return _listed(group, library, int(data.formula_keys[group["formula"].iat[0]]))
+
+    with ThreadPoolExecutor(main.N_JOBS) as pool:
+        summary = _list_summary(pd.DataFrame(list(pool.map(listed, groups))))
+    ffm._log(f"{name}: formula listed for {summary['listed']:.4f} of {summary['n']:,} molecules, "
+             f"{summary['candidates']['median']:.0f} candidates (median)")
+    report = {"molecules": name, **summary, "candidate_ppm": CANDIDATE_PPM, "misreads_da": MISREADS.tolist(),
+              "bound_floors": BOUND_FLOORS.tolist(), "seconds": round(time.time() - started)}
+    (OUTPUT_DIR / f"formula_lists_{name}.json").write_text(json.dumps(report, indent=1) + "\n")
+    return report
+
+
 if __name__ == "__main__":
     run()
