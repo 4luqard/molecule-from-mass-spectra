@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
+import io
 import json
+import lzma
 import os
 from pathlib import Path
 import subprocess
 import sys
 
 import numpy as np
+import pyarrow.parquet as pq
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,8 +45,11 @@ def test_stages_all_local_modules_without_a_selected_policy(tmp_path):
     """A fresh setup stages runnable sources offline and leaves heuristics as the default."""
     result, stage_dir, _, working_dir = _stage(tmp_path)
     assert result.returncode == 0, result.stderr
-    for name in ("main.py", "reranker.py", "spectral_features.py"):
+    for name in ("main.py", "reranker.py", "spectral_features.py", "formula_from_mass.py", "formula_from_spectrum.py",
+                 "formula_lists.py", "formula_scoring.py", "denovo.py"):
         assert (working_dir / name).read_bytes() == (ROOT / name).read_bytes()
+    sources = np.load(io.BytesIO(lzma.decompress((working_dir / "train_sources.npy.xz").read_bytes())))
+    assert len(sources) == pq.ParquetFile(ROOT / "data/raw/train.parquet").metadata.num_rows
     assert not (working_dir / "data/cache/reranker/policy.json").exists()
     assert not (working_dir / "data/cache/reranker/model.json").exists()
     notebook = json.loads((stage_dir / "main.ipynb").read_text())

@@ -77,20 +77,35 @@ download() {
 
 #######################################
 # Stages main.py and its local modules as an offline notebook, with the
-# selected policy and (only when selected) model embedded byte for byte.
-# The first cell restores files into Kaggle's working directory; the next
-# runs main.py, whose RDKit installation precedes local module imports.
+# selected policy and (only when selected) model embedded byte for byte,
+# and the train sources main._cached_train_sources cached, xz-packed, which
+# the de novo guesses' formula rules read their calibration folds from.
+# Files are lzma-packed to stay below Kaggle's push limit. The first cell
+# restores them into Kaggle's working directory; the next runs main.py,
+# whose RDKit installation precedes local module imports.
 #######################################
 stage_kernel() {
   mkdir -p "${KERNEL_DIR}"
-  python3 - "${REPO_ROOT}" "${RANKER_DIR}" > "${KERNEL_DIR}/main.ipynb" <<'PYTHON'
+  python3 - "${REPO_ROOT}" "${RANKER_DIR}" "${DATA_DIR}" > "${KERNEL_DIR}/main.ipynb" <<'PYTHON'
 import base64
+import io
 import json
+import lzma
 from pathlib import Path
 import sys
 
-root, ranker_dir = map(Path, sys.argv[1:])
-files = {name: (root / name).read_bytes() for name in ("main.py", "reranker.py", "spectral_features.py")}
+import numpy as np
+import pyarrow.parquet as pq
+
+root, ranker_dir, data_dir = map(Path, sys.argv[1:])
+MODULES = ("main.py", "reranker.py", "spectral_features.py", "formula_from_mass.py", "formula_from_spectrum.py",
+           "formula_lists.py", "formula_scoring.py", "denovo.py")
+files = {name: (root / name).read_bytes() for name in MODULES}
+cached = sorted((data_dir.parent / "cache/train_sources").glob("*.npy"), key=lambda path: path.stat().st_mtime)
+rows = pq.ParquetFile(data_dir / "train.parquet").metadata.num_rows
+if not cached or len(np.load(cached[-1], mmap_mode="r")) != rows:
+    raise SystemExit("Run main.py locally first: staging packs the train sources main._cached_train_sources caches")
+files["train_sources.npy.xz"] = lzma.compress(cached[-1].read_bytes())
 policy_path = ranker_dir / "policy.json"
 if policy_path.exists():
     policy_bytes = policy_path.read_bytes()
@@ -102,9 +117,11 @@ if policy_path.exists():
             raise SystemExit(f"Selected model policy requires {model_path}; fit the ranker before staging")
         files["data/cache/reranker/model.json"] = model_path.read_bytes()
 
-payload = {name: base64.b64encode(content).decode("ascii") for name, content in files.items()}
-bootstrap = '''# Restore the exact local sources and selected ranking artifacts for offline execution.
+payload = {name: base64.b64encode(content if name.endswith(".xz") else lzma.compress(content)).decode("ascii")
+           for name, content in files.items()}
+bootstrap = '''# Restore the exact local sources, train sources and selected ranking artifacts for offline execution.
 import base64
+import lzma
 from pathlib import Path
 import sys
 
@@ -112,7 +129,8 @@ _packaged_files = PAYLOAD
 for _name, _content in _packaged_files.items():
     _path = Path(_name)
     _path.parent.mkdir(parents=True, exist_ok=True)
-    _path.write_bytes(base64.b64decode(_content))
+    _data = base64.b64decode(_content)
+    _path.write_bytes(_data if _name.endswith(".xz") else lzma.decompress(_data))
 for _name in ("data/cache/reranker/policy.json", "data/cache/reranker/model.json"):
     if _name not in _packaged_files:
         Path(_name).unlink(missing_ok=True)
