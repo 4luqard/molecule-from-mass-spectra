@@ -207,14 +207,14 @@ def test_places_a_de_novo_guess_by_its_cosine(monkeypatch):
 
 def test_a_de_novo_guess_comes_first_below_a_close_library_match():
     """Under the default rule luteolin comes first for a spectrum whose best library match, genistein, is only
-    0.55 alike, and after the two best library guesses once apigenin, an exact match, is one, however low its own
+    0.55 alike, and right after apigenin, a copy of the spectrum, when genistein follows, however low its own
     cosine"""
     train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM)]
     assert _guessed(train, [0], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], [(LUTEOLIN[0], 0.1)]) == \
         [LUTEOLIN[0], GENISTEIN[0]]
     train.append((APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM))
     assert _guessed(train, [0, 1], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], [(LUTEOLIN[0], 0.1)]) == \
-        [APIGENIN[0], GENISTEIN[0], LUTEOLIN[0]]
+        [APIGENIN[0], LUTEOLIN[0], GENISTEIN[0]]
 
 
 def test_never_guesses_a_library_match_again_de_novo():
@@ -233,23 +233,33 @@ def test_a_de_novo_guess_comes_first_before_random_ones():
 
 
 def test_places_several_de_novo_guesses_behind_a_close_match_once_each():
-    """Two de novo guesses follow the two library guesses, apigenin an exact match, in their order; one that is
-    genistein, a library match, and a repeat of the first are not placed"""
+    """Two de novo guesses follow apigenin, a copy of the spectrum, in their order; one that is genistein, a library
+    match, and a repeat of the first are not placed"""
     train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM), (APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
     novel = [(LUTEOLIN[0], 0.3), (Chem.CanonSmiles(GENISTEIN[0]), 0.2), (ACACETIN[0], 0.1), (LUTEOLIN[0], 0.05)]
     assert _guessed(train, [0, 1], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], novel) == \
-        [APIGENIN[0], GENISTEIN[0], LUTEOLIN[0], ACACETIN[0]]
+        [APIGENIN[0], LUTEOLIN[0], ACACETIN[0], GENISTEIN[0]]
+
+
+@pytest.mark.parametrize("second, place", [(0.55, 1), (0.9, 24)])
+def test_places_a_de_novo_guess_after_a_copy_only_before_a_far_match(second, place):
+    """Behind a copy of the spectrum (cosine 1.0), a de novo guess comes second when the next library guess is 0.55
+    alike, and last when it is 0.9 alike"""
+    scored = [("CO", "KEY00000000000", 1.0)] + [(f"C{'C' * i}O", f"KEY{i:011d}", second - 0.01 * i)
+                                                 for i in range(1, TOP_K)]
+    placed = _placed([smiles for smiles, _, _ in scored], scored, [("c1ccccc1", 0.2)])
+    assert len(placed) == TOP_K and placed.index("c1ccccc1") == place and placed[0] == "CO"
 
 
 @pytest.mark.parametrize("placement, below, after, cosine, place", [
     ("cosine", 0.75, 2, 0.655, 5), ("cosine", 0.75, 2, 0.1, 25), ("last", 0.75, 2, 0.95, 24),
     ("below", 0.6, 2, 0.655, 5), ("below", 0.75, 2, 0.0, 0), ("after", 0.6, 1, 0.1, 1), ("after", 0.6, 2, 0.1, 2),
-    ("after", 0.75, 2, 0.1, 0),
+    ("after", 0.75, 2, 0.1, 0), ("copies", 0.75, 2, 0.1, 0), ("copies", 0.6, 2, 0.1, 24),
 ])
 def test_placement_rules(monkeypatch, placement, below, after, cosine, place):
     """PLACEMENT puts a de novo guess by its cosine (dropped past the last place), last, or first when the best
-    library guess's cosine, 0.7, is below NOVEL_FIRST_BELOW and else by its cosine ("below") or after the
-    NOVEL_AFTER best ("after")"""
+    library guess's cosine, 0.7, is below NOVEL_FIRST_BELOW and else by its cosine ("below"), after the
+    NOVEL_AFTER best ("after") or last ("copies", none of these library guesses being a copy)"""
     monkeypatch.setattr(main, "PLACEMENT", placement)
     monkeypatch.setattr(main, "NOVEL_FIRST_BELOW", below)
     monkeypatch.setattr(main, "NOVEL_AFTER", after)
