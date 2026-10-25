@@ -18,13 +18,11 @@ train molecules instead.
 With DENOVO, each molecule also gets a few de novo guesses (denovo.py):
 molecules of its first candidate formulas, each made of two halves of
 library molecules, the few whose predicted spectra are most cosine-similar
-to its own. They come right after the library guesses holding a copy of the
-molecule's spectrum (COPY_COSINE), first when there is none, when no other
-library guess's cosine reaches NOVEL_FIRST_BELOW, and otherwise last
-(PLACEMENT): on test, a guess displaced from its place costs more than the
-de novo guesses earn. Their predicted spectra's cosines, 0.1-0.4 even for the
-right molecule against measured cosines of 0.6-1, rank them among each other,
-and among the library's guesses only under the "below" and "cosine" rules.
+to its own. They come first when no library guess's cosine reaches
+NOVEL_FIRST_BELOW, and otherwise right after the closest library guess
+(PLACEMENT). Their predicted spectra's cosines, 0.1-0.4 even for the right
+molecule against measured cosines of 0.6-1, rank them among each other, and
+among the library's guesses only under the "below" and "cosine" rules.
 
 With FITTED_RANKER, the candidates are instead merged by the competition's
 identity and ranked by the policy scripts/train_ranker.py fits offline
@@ -116,12 +114,14 @@ PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candid
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
 ANALOGS = False  # shortlist library molecules as parents of analogs gaining or losing SUBSTITUENTS; off for now
 DENOVO = True  # guess each molecule a few de novo molecules of its first formulas (denovo.py), placed by PLACEMENT
-PLACEMENT = "copies"  # "copies": right after the library guesses with a copy of the molecule's spectrum (cosine
-# COPY_COSINE) when the next one's cosine is below NOVEL_FIRST_BELOW, else last; "after": first when the best
-# library guess's cosine is below NOVEL_FIRST_BELOW, else right after the NOVEL_AFTER best; "below": first then
-# too, else among the library's guesses by their own cosines; "cosine": by their own cosines only; "last": last
+PLACEMENT = "after"  # "after": first when the best library guess's cosine is below NOVEL_FIRST_BELOW, else right
+# after the NOVEL_AFTER best; "copies": right after the library guesses with a copy of the molecule's spectrum
+# (cosine COPY_COSINE) when the next one's cosine is below NOVEL_FIRST_BELOW, else last; "below": first then too,
+# else among the library's guesses by their own cosines; "cosine": by their own cosines only; "last": last.
+# Public LB (shortlist alone 0.154): "after" 1 with one guess of the first formula 0.154, "after" 2 with three
+# 0.140, "copies" with one of three formulas 0.145: on test, a library guess displaced costs what de novo earns
 NOVEL_FIRST_BELOW = 0.7  # cosine under which a library guess, not a copy, yields its place to the de novo ones
-NOVEL_AFTER = 2  # best library guesses the de novo ones follow otherwise, under "after"
+NOVEL_AFTER = 1  # best library guesses the de novo ones follow otherwise, under "after"
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",

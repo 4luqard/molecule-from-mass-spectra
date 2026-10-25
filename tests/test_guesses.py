@@ -207,8 +207,7 @@ def test_places_a_de_novo_guess_by_its_cosine(monkeypatch):
 
 def test_a_de_novo_guess_comes_first_below_a_close_library_match():
     """Under the default rule luteolin comes first for a spectrum whose best library match, genistein, is only
-    0.55 alike, and right after apigenin, a copy of the spectrum, when genistein follows, however low its own
-    cosine"""
+    0.55 alike, and right after apigenin, an exact match, however low its own cosine"""
     train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM)]
     assert _guessed(train, [0], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], [(LUTEOLIN[0], 0.1)]) == \
         [LUTEOLIN[0], GENISTEIN[0]]
@@ -233,8 +232,8 @@ def test_a_de_novo_guess_comes_first_before_random_ones():
 
 
 def test_places_several_de_novo_guesses_behind_a_close_match_once_each():
-    """Two de novo guesses follow apigenin, a copy of the spectrum, in their order; one that is genistein, a library
-    match, and a repeat of the first are not placed"""
+    """Two de novo guesses follow apigenin, an exact match, in their order; one that is genistein, a library match,
+    and a repeat of the first are not placed"""
     train = [(GENISTEIN, "[M+H]+", 271.0601, GENISTEIN_SPECTRUM), (APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM)]
     novel = [(LUTEOLIN[0], 0.3), (Chem.CanonSmiles(GENISTEIN[0]), 0.2), (ACACETIN[0], 0.1), (LUTEOLIN[0], 0.05)]
     assert _guessed(train, [0, 1], [("[M+H]+", 271.0601, APIGENIN_SPECTRUM)], novel) == \
@@ -242,9 +241,10 @@ def test_places_several_de_novo_guesses_behind_a_close_match_once_each():
 
 
 @pytest.mark.parametrize("second, place", [(0.55, 1), (0.9, 24)])
-def test_places_a_de_novo_guess_after_a_copy_only_before_a_far_match(second, place):
-    """Behind a copy of the spectrum (cosine 1.0), a de novo guess comes second when the next library guess is 0.55
-    alike, and last when it is 0.9 alike"""
+def test_places_a_de_novo_guess_after_a_copy_only_before_a_far_match(monkeypatch, second, place):
+    """By the "copies" rule, behind a copy of the spectrum (cosine 1.0), a de novo guess comes second when the next
+    library guess is 0.55 alike, and last when it is 0.9 alike"""
+    monkeypatch.setattr(main, "PLACEMENT", "copies")
     scored = [("CO", "KEY00000000000", 1.0)] + [(f"C{'C' * i}O", f"KEY{i:011d}", second - 0.01 * i)
                                                  for i in range(1, TOP_K)]
     placed = _placed([smiles for smiles, _, _ in scored], scored, [("c1ccccc1", 0.2)])
