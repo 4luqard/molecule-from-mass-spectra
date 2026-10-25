@@ -97,6 +97,7 @@ PEAKS_READ = 5  # most intense fragment peaks of a spectrum read, as fs.VARIANTS
 VARIANTS = ("both", "fragments", "losses", "both_top3")  # kinds read and top peaks, as fs.VARIANTS
 KEEP_SHARES = (0.90, 0.95, 0.97, 0.98, 0.99, 0.995)  # calibration molecules' own formulas each margin keeps
 KEEP_SHARE = 0.97  # the list's margin; the lists themselves hold 99% of formulas
+MAIN_SHARE = KEEP_SHARES.index(KEEP_SHARE)
 BLOCK = 256  # molecules per kernel call
 ONE = np.uint64(1)
 ALL = ~np.uint64(0)
@@ -1627,9 +1628,14 @@ def _score_block(molecules, mol_start, mol_end, mol_bounds, mol_usable, true_cou
                  row_charge, row_ppm, row_floor, row_adduct, row_family, row_gained, row_look, row_enumeration,
                  row_hypotheses, hyp_center, hyp_window, hyp_neighbours, selected_mz, selected_count, lists,
                  genuine_table, margins, out_n, out_listed, out_ahead, out_pooled, out_read, out_spectra, out_reps,
-                 out_reps_read, out_gap, out_kept, out_kept_true, out_rank, out_misses):
+                 out_reps_read, out_gap, out_kept, out_kept_true, out_rank, out_misses, out_top, out_top_found):
     """Lists, reads and scores each of `molecules`, of one fold whose _fold_lists are `lists`, writing their fields
-    of the out_ arrays."""
+    of the out_ arrays.
+
+    out_top is a molecule's first formula: the one closest to its pooled
+    calibrated mass among those both's main margin keeps, or among all it
+    lists when it is not read; none (out_top_found false) when it lists
+    none or more than MAX_READ_CANDIDATES."""
     listed_counts = np.zeros((MAX_READ_CANDIDATES, 10), np.int16)
     listed_mass = np.zeros(MAX_READ_CANDIDATES)
     hits, hit_kinds = np.empty(LOOKUP_ROOM, np.int64), np.empty(LOOKUP_ROOM, np.int64)
@@ -1651,7 +1657,14 @@ def _score_block(molecules, mol_start, mol_end, mol_bounds, mol_usable, true_cou
                 spectra += 1
         read_rows = read_rows[:spectra]
         out_spectra[m] = spectra
-        if not mol_usable[m] or n == 0 or n > MAX_READ_CANDIDATES or len(read_rows) == 0:
+        if n == 0 or n > MAX_READ_CANDIDATES:
+            continue
+        if not mol_usable[m] or len(read_rows) == 0:
+            closest = 0
+            for i in range(1, n):
+                if abs(listed_mass[i] - pooled) < abs(listed_mass[closest] - pooled):
+                    closest = i
+            out_top[m], out_top_found[m] = listed_counts[closest], True
             continue
         ion, gained = _ions_of(read_rows, row_gained)
         kind, rank, target, tolerance, item_ion, _, genuine = _items(
@@ -1673,6 +1686,11 @@ def _score_block(molecules, mol_start, mol_end, mol_bounds, mol_usable, true_cou
             errors[i] = abs(masses[i] - pooled) / pooled * 1e6
         _summarize(scores, explained_count, read, errors, true_sorted, margins, out_gap[m], out_kept[m],
                    out_kept_true[m], out_rank[m], out_misses[m])
+        best, first = scores[0].max(), -1
+        for i in range(n):
+            if scores[0, i] >= best - margins[0, MAIN_SHARE] and (first < 0 or errors[i] < errors[first]):
+                first = i
+        out_top[m], out_top_found[m] = counts[first], True
 
 
 def _block_outputs(molecules: int) -> dict[str, np.ndarray]:
@@ -1684,7 +1702,8 @@ def _block_outputs(molecules: int) -> dict[str, np.ndarray]:
             "reps": np.zeros(molecules, np.int64), "reps_read": np.zeros(molecules, np.int64),
             "gap": np.full((molecules, len(VARIANTS)), np.nan), "kept": np.zeros(shape, np.int64),
             "kept_true": np.zeros(shape, np.bool_), "rank": np.zeros(shape, np.int64),
-            "misses": np.zeros((molecules, 3), np.int64)}
+            "misses": np.zeros((molecules, 3), np.int64), "top": np.zeros((molecules, 10), np.int16),
+            "top_found": np.zeros(molecules, np.bool_)}
 
 
 # ---- Data ----
@@ -1713,9 +1732,10 @@ def _keep_peaks(mzs, intensities, offsets, precursor_mz, out_mzs, out_intensitie
     return written
 
 
-def _read_peaks(data_dir: Path, rows: np.ndarray, precursor_mz: np.ndarray) -> fs.Peaks:
-    """fs._peaks of the sorted `rows`, decoding train's row groups on main.N_JOBS threads."""
-    path = data_dir / "train.parquet"
+def _read_peaks(data_dir: Path, rows: np.ndarray, precursor_mz: np.ndarray, name: str = "train.parquet"
+                ) -> fs.Peaks:
+    """fs._peaks of the sorted `rows` of data_dir's `name`, decoding its row groups on main.N_JOBS threads."""
+    path = data_dir / name
     metadata = pq.ParquetFile(path).metadata
     firsts = np.concatenate([[0], np.cumsum([metadata.row_group(g).num_rows for g in range(metadata.num_row_groups)])])
 
@@ -1776,7 +1796,10 @@ class Molecules:
 def _molecules(data: ffm.TrainData, libraries: dict, policies: dict, ions: dict, tolerances: dict, rows: np.ndarray
                ) -> Molecules:
     """Molecules' spectra among train's `rows`, grouped by source, as _score_block reads them, each fold's spectra
-    windowed and read at the hypotheses of its policy."""
+    windowed and read at the hypotheses of its policy.
+
+    A molecule without a formula, as a test molecule, is read and ranked
+    with no true formula to find."""
     rows = rows[np.argsort(data.sources[rows], kind="stable")]
     sources = data.sources[rows]
     start = np.flatnonzero(np.concatenate([[True], sources[1:] != sources[:-1]]))
@@ -1809,7 +1832,8 @@ def _molecules(data: ffm.TrainData, libraries: dict, policies: dict, ions: dict,
                  .drop_duplicates("molecule"))  # Series.mode's choice: the most spectra, the first name on a tie
     frame = pd.DataFrame({
         "source": sources[start], "fold": data.folds[first], "place": data.places[first],
-        "formula": data.formulas[codes], "true_mass": data.formula_masses[codes],
+        "formula": np.where(codes >= 0, np.asarray(data.formulas, dtype=object)[codes], None),
+        "true_mass": np.where(codes >= 0, data.formula_masses[codes], np.nan),
         "spectra": end - start, "library_name": data.train["ingest_lib"].to_numpy()[first].astype(str),
         "family": commonest["family"].to_numpy()})
     adducts = adducts.astype(np.int64)
@@ -1833,7 +1857,8 @@ def _molecules(data: ffm.TrainData, libraries: dict, policies: dict, ions: dict,
     return Molecules(
         start=start, end=end,
         bounds=np.stack([np.maximum(libraries[fold]["bounds"], fs.BOUND_FLOORS) for fold in data.folds[first]]),
-        usable=data.formula_usable[codes], true_counts=data.formula_counts[codes].astype(np.int64), rows=rows,
+        usable=np.where(codes >= 0, data.formula_usable[codes], True),
+        true_counts=np.where(codes[:, None] >= 0, data.formula_counts[codes], 0).astype(np.int64), rows=rows,
         mass=data.mass[rows], offset=offset, read=has_ion[adducts] & np.isfinite(ppm),
         charge=charge[adducts].astype(np.int64), ppm=np.nan_to_num(ppm), floor=np.nan_to_num(floor),
         adduct=np.where(adducts >= 0, adducts, len(reading)).astype(np.int64), family=family_index,

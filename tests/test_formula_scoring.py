@@ -281,6 +281,26 @@ def test_scores_a_block_of_molecules_as_its_parts_do(table, molecule):
     assert (out["n"][0], out["ahead"][0], out["reps_read"][0]) == (listed, ahead, read)
     for name in ("gap", "kept", "kept_true", "rank", "misses"):
         np.testing.assert_array_equal(out[name], expected[name])
+    kept = np.flatnonzero(scores[0] >= scores[0].max() - margins[0, fsc.MAIN_SHARE])
+    assert out["top_found"][0] and (out["top"][0] == counts[order][kept[np.argmin(errors[kept])]]).all()
+
+
+def test_takes_an_unread_molecules_closest_formula_first(table, molecule):
+    """A molecule none of whose spectra is read has the listed formula closest to its pooled mass first"""
+    masses = np.full(len(SPECTRA), _formula_mass(MOLECULE) * (1 + 2e-6))
+    arrays = molecule["arrays"]
+    out = fsc._block_outputs(1)
+    none = np.zeros(len(SPECTRA))
+    fsc._score_block(np.array([0]), np.array([0]), np.array([len(SPECTRA)]), BOUNDS[None, :], np.array([True]),
+                     np.zeros((1, 10), np.int64), masses, np.zeros(len(SPECTRA)), np.zeros(len(SPECTRA), dtype=bool),
+                     arrays["charge"], arrays["ppm"], arrays["floor"], arrays["adduct"], arrays["family"],
+                     arrays["gained"], none, none, np.zeros(len(SPECTRA) + 1, np.int64), np.zeros(0), np.zeros(0),
+                     np.zeros(0, np.bool_), arrays["selected_mz"], arrays["selected_count"], table,
+                     np.full((3, 2, fs.PEAKS_PER_SPECTRUM), 0.4), np.full((len(fsc.VARIANTS), len(fsc.KEEP_SHARES)), 5.0),
+                     *out.values())
+    (listed, _, _, _, pooled), counts, listed_mass = _fast_list(table, masses, 0.0, MOLECULE)
+    assert not out["read"][0] and out["top_found"][0]
+    assert (out["top"][0] == counts[np.argmin(np.abs(listed_mass[:listed] - pooled))]).all()
 
 
 def test_reads_a_dimer_as_its_monomer_ion():
