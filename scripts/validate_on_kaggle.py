@@ -40,8 +40,9 @@ KERNEL_DIR = REPO_ROOT / "build" / "validation"
 RUNS_DIR = REPO_ROOT / "runs"
 INPUT_DIR = Path("/kaggle/input")  # where Kaggle mounts the kernel's last output, holding its warm caches
 CACHE_ROOT = Path("/tmp/cache")  # main's data/cache/, data/raw/ being /tmp/raw/ on Kaggle
-KEPT_CACHES = {"halves": 3, "peaks": 3}  # CACHE_ROOT's directories carried to the next run, the newest files of each:
-# denovo.halves' splits of train molecules and denovo.learn's peaks of the rows it reads, one per version of their code
+KEPT_CACHES = {"halves": 3, "peaks": 3, "analogs": 18, "learned": 2}  # CACHE_ROOT's directories carried to the next run, the newest files of each:
+# denovo.halves' splits of train molecules, denovo.learn's peaks of the rows it reads and its rules, and main's analog
+# parent rankings of each split, one per version of their code and data
 CACHE_DIR = "validation-cache"  # the output directory keeping warm caches for the next run
 OUTPUT_FILES = r"^runs/|\.log$"  # the output a run's records need, leaving the caches on Kaggle
 POLL_SECONDS = 10
