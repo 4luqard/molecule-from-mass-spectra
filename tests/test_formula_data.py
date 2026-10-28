@@ -41,6 +41,48 @@ def test_numbers_every_instrument_and_mode_group_apart(tmp_path, monkeypatch):
     np.testing.assert_allclose(offsets[data.offset_groups], data.error, atol=1e-9)
 
 
+def _molecules_train(tmp_path, libraries):
+    """One spectrum of each of len(libraries) molecules, from those libraries"""
+    n = len(libraries)
+    pd.DataFrame({
+        "inchikey14": [f"K{i:013d}" for i in range(n)], "molecular_formula": ["C6H12O6"] * n,
+        "adduct": ["[M+H]+"] * n, "precursor_mz": np.full(n, 181.0707), "instrument_type": ["timsTOF"] * n,
+        "collision_energy_ev": [[20.0]] * n, "ingest_lib": libraries, "ionization_mode": ["positive"] * n,
+    }).to_parquet(tmp_path / "train.parquet")
+
+
+def test_validation_keeps_test_like_sources_apart_as_main_does(tmp_path):
+    """Test-like sources get the holdout's fold and no place; every other source keeps its fold and place"""
+    n = 3_000
+    sources = np.arange(n)
+    libraries = np.where(sources % 10 == 0, main.TEST_LIKE, "gnps")
+    _molecules_train(tmp_path, ["gnps"] * n)
+    without = ffm._train_data(tmp_path, sources)
+    _molecules_train(tmp_path, libraries)
+    data = ffm._train_data(tmp_path, sources)
+    test_like = libraries == main.TEST_LIKE
+    assert (data.folds[test_like] == -1).all() and (data.places[test_like] == -1).all()
+    assert (data.folds[~test_like] == without.folds[~test_like]).all()
+    assert (data.places[~test_like] == without.places[~test_like]).all()
+    holdout, folds = main._splits(sources, np.random.default_rng(main.SEED), apart=sources[test_like])
+    for fold, fold_sources in enumerate(folds):
+        assert sorted(sources[data.folds == fold]) == sorted(fold_sources)
+
+
+def test_submissions_keep_every_train_source_in_its_fold(tmp_path):
+    """With test rows appended, train's test-like sources stay in their folds: a submission learns from them all"""
+    n = 3_000
+    sources = np.arange(n)
+    _molecules_train(tmp_path, ["gnps"] * n)
+    without = ffm._train_data(tmp_path, sources)
+    _molecules_train(tmp_path, np.where(sources % 10 == 0, main.TEST_LIKE, "gnps"))
+    queries = pd.DataFrame({"molecule_id": ["m_1"], "adduct": ["[M+H]+"], "precursor_mz": [181.0707],
+                            "instrument_type": ["timsTOF"], "collision_energy_ev": [[20.0]],
+                            "ionization_mode": ["positive"]})
+    data = ffm._train_data(tmp_path, sources, queries)
+    assert (data.folds[:n] == without.folds).all() and (data.places[:n] == without.places).all()
+
+
 def test_appends_query_rows_without_a_formula(tmp_path):
     """Test spectra join train's rows as sources of QUERY_FOLD, without a formula, train's codes unchanged"""
     train = pd.DataFrame({

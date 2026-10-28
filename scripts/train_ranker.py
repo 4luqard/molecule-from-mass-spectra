@@ -343,7 +343,10 @@ def main() -> None:
     row_vectors = pipeline._train_vectors(data_dir)
     sources = pipeline._cached_train_sources(data_dir, train)
     metadata_seconds = time.perf_counter() - start
-    holdout, folds = pipeline._splits(sources, np.random.default_rng(pipeline.SEED))
+    libraries = pd.read_parquet(data_dir / "train.parquet", columns=["ingest_lib"],
+                                read_dictionary=["ingest_lib"])["ingest_lib"].to_numpy()
+    test_like = pipeline._test_like(sources, libraries)  # held out as validation holds them out
+    holdout, folds = pipeline._splits(sources, np.random.default_rng(pipeline.SEED), apart=test_like)
     _, first = np.unique(sources, return_index=True)
     answer_by_source = dict(zip(sources[first], train["normalized_smiles"].iloc[first].astype(str)))
     holdout_keys = {pipeline._canonical_identity(answer_by_source[source], chemistry) for source in holdout}
@@ -361,7 +364,7 @@ def main() -> None:
     all_queries = np.concatenate([holdout[:args.holdout_queries], *scored_folds])
     # A query used to evaluate one ranker fold must not enter the spectral
     # references used to construct another fold's fitting examples.
-    forbidden_query_sources = np.unique(np.concatenate([holdout, *scored_folds]))
+    forbidden_query_sources = np.unique(np.concatenate([holdout, test_like, *scored_folds]))
     fold_exclusions = [np.union1d(forbidden_query_sources, fold) for fold in folds]
     identities_started = time.perf_counter()
     identity_sources = _identity_sources(train, sources, [answer_by_source[source] for source in all_queries], chemistry)

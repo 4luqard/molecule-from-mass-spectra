@@ -12,22 +12,24 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from scripts.compare_runs import (
-    ALPHA, Comparison, bootstrap_changes, compare, lb_spread, main, paired, sign_flip_p, verdict,
+    ALPHA, TEST_LIKE, TEST_LIKE_SPLIT, Comparison, bootstrap_changes, compare, lb_interval, main, paired, sign_flip_p,
+    verdict,
 )
 
-SPLITS = ("fold1", "fold2", "fold3", "holdout")
+SPLITS = {"fold1": 400, "fold2": 400, "fold3": 400, "holdout": 400, TEST_LIKE_SPLIT: 250}  # molecules of each
 PER_SPLIT = 400
 
 
 def _record(seed: int = 0) -> pd.DataFrame:
-    """A run's records: PER_SPLIT molecules of each split, two in three from enveda-180, most of them missed"""
+    """A run's records: the molecules of each of SPLITS, TEST_LIKE's in their split, most of them missed"""
     rng = np.random.default_rng(seed)
-    n = PER_SPLIT * len(SPLITS)
+    n = sum(SPLITS.values())
+    splits = np.repeat(list(SPLITS), list(SPLITS.values()))
     ranks = rng.choice([0, 1, 2, 3, 5, 10, 25], size=n, p=[0.85, 0.07, 0.03, 0.02, 0.01, 0.01, 0.01])
     return pd.DataFrame({
-        "split": np.repeat(SPLITS, PER_SPLIT), "molecule": np.arange(n),
+        "split": splits, "molecule": np.arange(n),
         "inchikey14": [f"K{molecule:013d}" for molecule in range(n)],
-        "library": np.where(np.arange(n) % 3 == 0, "gnps", "enveda-180"),
+        "library": np.where(splits == TEST_LIKE_SPLIT, TEST_LIKE, np.where(np.arange(n) % 3, "enveda-180", "gnps")),
         "reciprocal_rank": np.where(ranks > 0, 1 / np.maximum(ranks, 1), 0.0),
     })
 
@@ -40,12 +42,17 @@ def _moved(record: pd.DataFrame, rows, reciprocal_rank) -> pd.DataFrame:
 
 
 def _cv(pairs: pd.DataFrame) -> pd.DataFrame:
-    return pairs[pairs["split"] != "holdout"]
+    return pairs[pairs["split"].str.startswith("fold")]
 
 
 def _cv_rows(record: pd.DataFrame, reciprocal_rank: float, count: int) -> pd.Index:
     """The first `count` CV molecules the record ranks at reciprocal_rank"""
-    return record.index[(record["reciprocal_rank"] == reciprocal_rank) & (record["split"] != "holdout")][:count]
+    return _split_rows(record, reciprocal_rank, count, "fold")
+
+
+def _split_rows(record: pd.DataFrame, reciprocal_rank: float, count: int, split: str) -> pd.Index:
+    """The first `count` molecules of the splits named `split...` the record ranks at reciprocal_rank"""
+    return record.index[(record["reciprocal_rank"] == reciprocal_rank) & record["split"].str.startswith(split)][:count]
 
 
 def test_identical_runs_show_no_change():
@@ -116,7 +123,7 @@ def test_sign_flips_are_drawn_when_many_molecules_moved():
 def test_bootstrap_keeps_every_split_whole():
     """Resampling within splits keeps each split's size, so a change all of fold1 shares never varies"""
     changes = np.r_[np.ones(PER_SPLIT), np.zeros(2 * PER_SPLIT)]
-    strata = np.repeat(SPLITS[:3], PER_SPLIT)
+    strata = np.repeat(["fold1", "fold2", "fold3"], PER_SPLIT)
     np.testing.assert_allclose(bootstrap_changes(changes, strata, np.random.default_rng(0), resamples=500), 1 / 3)
 
 
@@ -126,7 +133,7 @@ def test_chance_is_rarely_called_an_improvement():
     rng = np.random.default_rng(1)
     improved = 0
     for _ in range(100):
-        rows = rng.choice(np.flatnonzero(record["split"] != "holdout"), 20, replace=False)
+        rows = rng.choice(np.flatnonzero(record["split"].str.startswith("fold")), 20, replace=False)
         other = rng.choice([0.0, 1.0, 1 / 2, 1 / 3, 1 / 5, 1 / 10, 1 / 25], 20)
         swapped = rng.random(20) < 0.5
         baseline, candidate = _moved(record, rows[swapped], other[swapped]), _moved(record, rows[~swapped],
@@ -152,17 +159,35 @@ def test_runs_with_other_answers_are_refused():
         paired(record, other)
 
 
-def test_pairs_group_molecules_by_closeness_to_test():
-    """enveda-180's synthetic compounds are grouped apart from the other libraries' molecules"""
+def test_the_test_like_split_heads_the_verdict(tmp_path):
+    """A gain only on CV molecules is real overall but no gain where the test set's molecules are like"""
+    from scripts.compare_runs import report
     record = _record()
-    groups = paired(record, record)["group"]
-    assert (groups == np.where(record["library"] == "enveda-180", "enveda-180", "other libraries")).all()
+    cv_only = _moved(record, _cv_rows(record, 0.0, 40), 1.0)
+    text = report(_save(tmp_path / "baseline", record), _save(tmp_path / "cv-only", cv_only))
+    assert f"Verdict: NO CHANGE on the 250 molecules of {TEST_LIKE}" in text
+    assert "Overall: IMPROVED. The CV changes +0.0333" in text
+    assert f"no molecule of {TEST_LIKE} moved" in text
+    test_like = _moved(record, _split_rows(record, 0.0, 30, TEST_LIKE_SPLIT), 1.0)
+    text = report(tmp_path / "baseline", _save(tmp_path / "test-like", test_like))
+    assert f"Verdict: IMPROVED on the 250 molecules of {TEST_LIKE}, the closest to the test set: +0.1200" in text
+    assert "Overall: NO CHANGE." in text
 
 
-def test_lb_spread_shrinks_with_the_root_of_its_molecules():
-    """A leaderboard of a quarter as many molecules spreads a change twice as far"""
+def test_lb_range_widens_as_the_leaderboard_shrinks():
+    """A leaderboard of a quarter as many molecules spreads a change about twice as far"""
     changes = np.random.default_rng(0).choice([0.0, 0.5, -0.5, 1.0], 1_000)
-    assert lb_spread(changes, 100) == pytest.approx(2 * lb_spread(changes, 400))
+    (low, high), (small_low, small_high) = lb_interval(changes, 400), lb_interval(changes, 100)
+    assert low < changes.mean() < high
+    assert 1.7 < (small_high - small_low) / (high - low) < 2.3
+
+
+def test_lb_range_of_a_few_movers_is_skewed():
+    """3 gains of 0.5 among 250 molecules: a leaderboard of 400 shows a gain, though a smaller one than a normal
+    approximation's lower bound allows for, and never a loss"""
+    changes = np.r_[np.full(3, 0.5), np.zeros(247)]
+    low, high = lb_interval(changes, 400)
+    assert 0 <= low < changes.mean() < high
 
 
 def _comparison(verdict_wanted: str, scope: str = "CV") -> Comparison:
@@ -222,7 +247,7 @@ def test_a_holdout_only_run_is_decided_by_its_holdout(tmp_path):
 def test_main_reports_the_verdict_and_saves_it(tmp_path, capsys):
     """The command prints the verdict and saves its report in the candidate's run directory"""
     record = _record()
-    moved = _moved(record, record.index[record["reciprocal_rank"] == 0.0][:120], 1.0)
+    moved = _moved(record, _split_rows(record, 0.0, 30, TEST_LIKE_SPLIT), 1.0)
     baseline, candidate = _save(tmp_path / "baseline", record), _save(tmp_path / "candidate", moved)
     assert main([str(baseline), str(candidate)]) == 0
     output = capsys.readouterr().out

@@ -112,6 +112,9 @@ READ_AHEAD = 1  # row groups decoded in a thread ahead of the one in use; a seco
 COPY_COSINE = 0.99  # spectra of a molecule this cosine-similar across libraries are copies of one record
 N_FOLDS = 3  # CV folds, run locally only
 VALIDATION_MOLECULES = 400  # molecules held out, and scored in each CV fold; scoring a whole fold takes hours
+TEST_LIKE = "enveda-np-examples"  # "the closest library to the test set": common natural products measured on the
+# test set's instruments and processed by its pipeline (the competition's data page)
+TEST_LIKE_SPLIT = "np"  # the validation split of TEST_LIKE's molecules, held out of every library as the holdout is
 RUNS_DIR = Path("runs")  # where _validate saves each run's per-molecule scores, which scripts/compare_runs.py tests
 VALIDATION_PROCESSES = 1  # splits _validate scores at once, each in a forked process: Kaggle's 30 GB hold 4
 CODE_FILES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denovo.py", "formula_from_mass.py",
@@ -1388,21 +1391,32 @@ def _sources(molecules: pd.Series, libraries: pd.Series, row_vectors: RowVectors
 
 
 def _splits(
-    sources: np.ndarray, rng: np.random.Generator, n_folds: int = N_FOLDS
+    sources: np.ndarray, rng: np.random.Generator, n_folds: int = N_FOLDS, apart: np.ndarray | None = None
 ) -> tuple[np.ndarray, list[np.ndarray]]:
-    """Splits the sources at random into a holdout and n_folds CV folds.
+    """Splits the sources at random into a holdout and n_folds CV folds, keeping the `apart` ones out of both.
 
     Args:
         sources: _sources of every train spectrum.
         rng: Draws the split.
         n_folds: Number of CV folds.
+        apart: Sources in neither, such as _test_like's. They are taken out
+            once the split is drawn, so every other source is where it would
+            be without them.
 
     Returns:
-        The VALIDATION_MOLECULES held-out sources, and each fold's sources;
-        every source is in exactly one of them.
+        The VALIDATION_MOLECULES held-out sources, less any kept apart, and
+        each fold's sources; every other source is in exactly one of them.
     """
     shuffled = rng.permutation(np.unique(sources))
-    return shuffled[:VALIDATION_MOLECULES], np.array_split(shuffled[VALIDATION_MOLECULES:], n_folds)
+    holdout, folds = shuffled[:VALIDATION_MOLECULES], np.array_split(shuffled[VALIDATION_MOLECULES:], n_folds)
+    if apart is None:
+        return holdout, folds
+    return holdout[~np.isin(holdout, apart)], [fold[~np.isin(fold, apart)] for fold in folds]
+
+
+def _test_like(sources: np.ndarray, libraries: np.ndarray) -> np.ndarray:
+    """The sources holding a spectrum of TEST_LIKE, which validation scores as a split of their own."""
+    return np.unique(sources[np.asarray(libraries) == TEST_LIKE])
 
 
 class _Unmemoized(Exception):
@@ -1661,12 +1675,17 @@ def _save_run(directory: Path, records: pd.DataFrame) -> None:
     (directory / "run.json").write_text(json.dumps(summary, indent=1) + "\n")
 
 
-def _denovo_rules(data_dir: Path, sources: np.ndarray, holdout: np.ndarray, folds: list[np.ndarray]):
-    """denovo.learn's rules of every CV fold and the holdout (fold -1), the scored molecules' peaks read."""
+def _denovo_rules(data_dir: Path, sources: np.ndarray, holdout: np.ndarray, folds: list[np.ndarray],
+                  test_like: np.ndarray):
+    """denovo.learn's rules of every CV fold and the holdout (fold -1), the scored molecules' peaks read.
+
+    formula_from_mass keeps the test-like sources apart as _splits does, in
+    fold -1 with the holdout, so the holdout's rules guess them too.
+    """
     import denovo
     import formula_from_mass as ffm
 
-    scored = np.concatenate([holdout, *(fold_sources[:VALIDATION_MOLECULES] for fold_sources in folds)])
+    scored = np.concatenate([holdout, test_like, *(fold_sources[:VALIDATION_MOLECULES] for fold_sources in folds)])
     return denovo.learn(data_dir, ffm._train_data(data_dir, sources), (*range(len(folds)), -1),
                         np.flatnonzero(np.isin(sources, scored)))
 
@@ -1715,13 +1734,16 @@ def _cached_train_sources(data_dir: Path, train: pd.DataFrame) -> np.ndarray:
 
 
 def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) -> None:
-    """Logs the competition's score of each CV fold, their mean, and last the holdout's, and saves the run.
+    """Logs each CV fold's score, their mean, the holdout's and the test-like split's, and saves the run.
 
-    Train is split by _sources, the holdout first. Each fold is guessed from
-    the other folds and the holdout from all of them, so no score sees the
-    spectra it guesses or copies of them. Copy groups have a versioned array
-    cache; the metric's RDKit calls are memoized in cache.csv. With
-    FITTED_RANKER, a frozen offline policy is scored on the holdout only.
+    Train is split by _sources, the holdout first. TEST_LIKE's sources are
+    kept apart as a split of their own (TEST_LIKE_SPLIT), out of every
+    library as the holdout is. Each fold is guessed from the other folds, and
+    the holdout and the test-like split from all of them, so no score sees
+    the spectra it guesses or copies of them. Copy groups have a versioned
+    array cache; the metric's RDKit calls are memoized in cache.csv. With
+    FITTED_RANKER, a frozen offline policy is scored on the holdout and the
+    test-like split only.
     VALIDATION_PROCESSES splits are scored at once, in forked processes.
     Every scored molecule's reciprocal rank is saved by _save_run to
     `run_dir`, by default a new directory of RUNS_DIR named by the time and
@@ -1733,10 +1755,15 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     memos = {name: cache.cache.setdefault(name, {}) for name in METRIC_MEMOS}
     row_vectors = _train_vectors(data_dir)
     sources = _cached_train_sources(data_dir, train)
-    holdout, folds = _splits(sources, np.random.default_rng(SEED))
-    console.log(f"Held out {len(holdout):,} of {sources.max() + 1:,} sources; {len(folds)} folds hold the rest")
+    libraries = pd.read_parquet(data_dir / "train.parquet", columns=["ingest_lib"],
+                                read_dictionary=["ingest_lib"])["ingest_lib"].to_numpy()
+    test_like = _test_like(sources, libraries)
+    holdout, folds = _splits(sources, np.random.default_rng(SEED), apart=test_like)
+    console.log(f"Held out {len(holdout):,} of {sources.max() + 1:,} sources and the {len(test_like):,} of "
+                f"{TEST_LIKE}; {len(folds)} folds hold the rest")
     policy, model = _ranking_policy(data_dir) if FITTED_RANKER else ({}, None)
-    learned = _denovo_rules(data_dir, sources, holdout, folds) if DENOVO and not FITTED_RANKER else None
+    learned = _denovo_rules(data_dir, sources, holdout, folds, test_like) if DENOVO and not FITTED_RANKER else None
+    apart = np.concatenate([holdout, test_like])  # in no split's library
     policy_path = Path(os.environ.get("RERANKER_POLICY", data_dir.parent / "cache/reranker/policy.json"))
     jobs = {}
     with ChemistryCache(policy_path.parent / "chemistry.sqlite") if FITTED_RANKER else nullcontext() as chemistry_cache:
@@ -1746,24 +1773,25 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
                         f"Selected CV MRR@25: {policy.get('selected_cv_mrr', 'see report')}")
         else:
             for fold, fold_sources in enumerate(folds, 1):
-                held_out, scored = np.concatenate([holdout, fold_sources]), fold_sources[:VALIDATION_MOLECULES]
+                held_out, scored = np.concatenate([apart, fold_sources]), fold_sources[:VALIDATION_MOLECULES]
                 jobs[f"fold{fold}"] = partial(_validation_ranks, train, sources, held_out, scored, row_vectors, memos,
                                               chemistry_cache=chemistry_cache, novel_of=_novel_of(learned, fold - 1))
-        jobs["holdout"] = partial(_validation_ranks, train, sources, holdout, holdout, row_vectors, memos,
+        for split, scored in (("holdout", holdout), (TEST_LIKE_SPLIT, test_like)):
+            jobs[split] = partial(_validation_ranks, train, sources, apart, scored, row_vectors, memos,
                                   policy=policy, model=model, chemistry_cache=chemistry_cache,
                                   novel_of=_novel_of(learned, -1))
         # A forked process cannot share the chemistry cache's SQLite connection.
         ranks = _run_jobs(jobs, memos, VALIDATION_PROCESSES if chemistry_cache is None else 1)
-    scores = [split_ranks.mean() for split, split_ranks in ranks.items() if split != "holdout"]
+    scores = [split_ranks.mean() for split, split_ranks in ranks.items() if split.startswith("fold")]
     for fold, score in enumerate(scores, 1):
         console.log(f"Fold {fold}/{len(folds)} MRR@25: {score:.4f}")
     if scores:
         console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
     console.log(f"Holdout MRR@25: {ranks['holdout'].mean():.4f}")
+    console.log(f"{TEST_LIKE} MRR@25: {ranks[TEST_LIKE_SPLIT].mean():.4f}")
     cache.save()
-    libraries = pd.read_parquet(data_dir / "train.parquet", columns=["ingest_lib"], read_dictionary=["ingest_lib"])
     run_dir = run_dir or RUNS_DIR / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{_code_key()[:8]}"
-    _save_run(run_dir, _molecule_records(train, sources, libraries["ingest_lib"].to_numpy(), ranks))
+    _save_run(run_dir, _molecule_records(train, sources, libraries, ranks))
     console.log(f"Saved every scored molecule's reciprocal rank to {run_dir}")
 
 

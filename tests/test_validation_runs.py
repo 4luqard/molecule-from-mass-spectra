@@ -121,28 +121,36 @@ class _Cache:
 
 @pytest.mark.parametrize("processes", [1, 4])
 def test_validate_saves_every_split(tmp_path, monkeypatch, processes):
-    """_validate saves the reciprocal rank of every molecule each CV fold and the holdout score, in turn or at once"""
+    """_validate saves the reciprocal rank of every molecule the CV folds, the holdout and the test-like split score,
+    test-like molecules held out of every library as the holdout's are, whether the splits run in turn or at once"""
     sources = np.repeat(np.arange(1_300), 2)
     train = pd.DataFrame({"inchikey14": pd.Categorical([f"K{source:013d}" for source in sources])})
-    pd.DataFrame({"ingest_lib": np.where(sources % 2, "gnps", "enveda-180")}).to_parquet(tmp_path / "train.parquet")
+    libraries = np.where(sources % 25 == 0, main.TEST_LIKE, np.where(sources % 2, "gnps", "enveda-180"))
+    pd.DataFrame({"ingest_lib": libraries}).to_parquet(tmp_path / "train.parquet")
+    test_like = np.unique(sources[libraries == main.TEST_LIKE])
+
+    def ranks(train, sources, held_out, scored, *args, **kwargs):
+        assert np.isin(test_like, held_out).all() and np.isin(scored, held_out).all()
+        return pd.Series(scored % 3 / 2, scored)
+
     monkeypatch.setattr(main, "DENOVO", False)
     monkeypatch.setattr(main, "FITTED_RANKER", False)
     monkeypatch.setattr(main, "VALIDATION_PROCESSES", processes)
     monkeypatch.setattr(main, "_train_vectors", lambda data_dir: None)
     monkeypatch.setattr(main, "_cached_train_sources", lambda data_dir, train: sources)
-    monkeypatch.setattr(main, "_validation_ranks",
-                        lambda train, sources, held_out, scored, *args, **kwargs: pd.Series(scored % 3 / 2, scored))
+    monkeypatch.setattr(main, "_validation_ranks", ranks)
     monkeypatch.setitem(sys.modules, "cache", types.SimpleNamespace(GlobalCache=_Cache))
     main._validate(tmp_path, train, tmp_path / "run")
     records = pd.read_parquet(tmp_path / "run" / "molecules.parquet")
-    holdout, folds = _splits(sources, np.random.default_rng(SEED))
-    expected = {"holdout": holdout} | {f"fold{k}": fold[:VALIDATION_MOLECULES] for k, fold in enumerate(folds, 1)}
+    holdout, folds = _splits(sources, np.random.default_rng(SEED), apart=test_like)
+    expected = {"holdout": holdout, main.TEST_LIKE_SPLIT: test_like} | {
+        f"fold{k}": fold[:VALIDATION_MOLECULES] for k, fold in enumerate(folds, 1)}
     assert {split: sorted(group.molecule) for split, group in records.groupby("split")} == {
         split: sorted(molecules) for split, molecules in expected.items()}
     np.testing.assert_allclose(records.reciprocal_rank, records.molecule % 3 / 2)
-    assert (records.library == np.where(records.molecule % 2, "gnps", "enveda-180")).all()
+    assert (records.library == np.where(records.molecule % 25 == 0, main.TEST_LIKE,
+                                        np.where(records.molecule % 2, "gnps", "enveda-180"))).all()
     assert (records.inchikey14 == [f"K{molecule:013d}" for molecule in records.molecule]).all()
-
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

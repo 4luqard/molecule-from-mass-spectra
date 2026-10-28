@@ -7,9 +7,10 @@ the same molecules differ only where a molecule's rank changed, so they are comp
 - a paired sign-flip test gives its p-value: were the change chance, each molecule's change would as likely have
   had the other sign.
 A scope is IMPROVED (or WORSE) when its interval excludes 0 and its p-value is under ALPHA, NO CHANGE when no
-molecule moved, and NOT PROVEN otherwise. The CV decides; the holdout, read once a version is chosen, can only
-object (CONFLICT). The molecules of libraries unlike the test set (UNLIKE_TEST) are reported apart from the others,
-and from those others how far a leaderboard of LB_MOLECULES molecules would spread such a change by chance alone.
+molecule moved, and NOT PROVEN otherwise. The verdict is the test-like split's: TEST_LIKE's molecules, the closest to
+the test set, held out of every library as the holdout is; from their changes comes how far a leaderboard of
+LB_MOLECULES molecules would spread such a change by chance alone. The overall verdict is the CV's, which the
+holdout, read once a version is chosen, can only object to (CONFLICT).
 A candidate chosen as the best of several tried against one baseline must clear ALPHA divided by their number
 (--tried), as the best of several chance changes looks better than any one of them.
 
@@ -18,7 +19,6 @@ The report is printed and saved in the candidate's run directory as vs-<baseline
 """
 import argparse
 import json
-import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,9 +33,8 @@ CHUNK = 1_000  # resamples or flips drawn at once, bounding their memory
 TOLERANCE = 1e-9  # reciprocal-rank sums that differ by less are equal: they differ only in summation order
 SEED = 0  # draws every scope's resamples and flips, so a report repeats exactly
 LB_MOLECULES = 400  # hidden test molecules; the public leaderboard scores a share of them, its size unpublished
-UNLIKE_TEST = ("enveda-180",)  # synthetic drug-like screening compounds, "a different region of chemical space from
-# the test molecules" (the competition's data page); the test set is natural products, as most other libraries are
-OTHER_LIBRARIES = "other libraries"
+TEST_LIKE = "enveda-np-examples"  # main.TEST_LIKE: "the closest library to the test set" (the data page)
+TEST_LIKE_SPLIT = "np"  # main.TEST_LIKE_SPLIT, the split of its molecules
 
 
 @dataclass(frozen=True)
@@ -79,8 +78,7 @@ def paired(baseline: pd.DataFrame, candidate: pd.DataFrame) -> pd.DataFrame:
     """Each molecule's reciprocal ranks in both runs, in the baseline's order.
 
     Returns:
-        Columns "split", "molecule", "library", "group" (the library if in
-        UNLIKE_TEST, else OTHER_LIBRARIES), "baseline", "candidate" and
+        Columns "split", "molecule", "library", "baseline", "candidate" and
         "change", the candidate's reciprocal rank less the baseline's.
 
     Raises:
@@ -97,10 +95,8 @@ def paired(baseline: pd.DataFrame, candidate: pd.DataFrame) -> pd.DataFrame:
     answers = merged["inchikey14_baseline"] != merged["inchikey14_candidate"]
     if answers.any():
         raise ValueError(f"The runs gave {answers.sum()} molecules other answers: other train sources.")
-    library = merged["library_baseline"]
     return pd.DataFrame({
-        "split": merged["split"], "molecule": merged["molecule"], "library": library,
-        "group": library.where(library.isin(UNLIKE_TEST), OTHER_LIBRARIES),
+        "split": merged["split"], "molecule": merged["molecule"], "library": merged["library_baseline"],
         "baseline": merged["reciprocal_rank_baseline"], "candidate": merged["reciprocal_rank_candidate"],
         "change": merged["reciprocal_rank_candidate"] - merged["reciprocal_rank_baseline"],
     })
@@ -165,9 +161,20 @@ def verdict(cv: Comparison | None, holdout: Comparison | None) -> str:
     return decisive.verdict
 
 
-def lb_spread(changes: np.ndarray, molecules: int = LB_MOLECULES) -> float:
-    """Standard error of a change in MRR@25 on `molecules` test molecules that each change as these did."""
-    return float(np.std(changes, ddof=1) / math.sqrt(molecules))
+def lb_interval(changes: np.ndarray, molecules: int = LB_MOLECULES, resamples: int = RESAMPLES
+                ) -> tuple[float, float]:
+    """The 95% range of the change in MRR@25 of `molecules` test molecules that each change as one of these did.
+
+    Drawn by resampling the changes, as a few molecules' changes are too
+    skewed for a normal approximation.
+    """
+    rng, totals = np.random.default_rng(SEED), np.zeros(resamples)
+    if changes.any():
+        for start in range(0, resamples, CHUNK):
+            draws = rng.integers(0, len(changes), size=(min(CHUNK, resamples - start), molecules))
+            totals[start:start + len(draws)] = changes[draws].sum(axis=1)
+    low, high = np.percentile(totals / molecules, [2.5, 97.5])
+    return float(low), float(high)
 
 
 def _p(p: float) -> str:
@@ -213,7 +220,7 @@ def _describe(result: Comparison) -> str:
 
 
 def report(baseline_run: Path, candidate_run: Path, lb_molecules: int = LB_MOLECULES, tried: int = 1) -> str:
-    """The comparison of two runs: every scope's change, the verdict, and how far the leaderboard spreads it.
+    """The comparison of two runs: every scope's change, the verdicts, and how far the leaderboard spreads it.
 
     The candidate was the best of `tried` tried against the baseline, so
     its every scope must clear ALPHA / tried.
@@ -233,42 +240,40 @@ def report(baseline_run: Path, candidate_run: Path, lb_molecules: int = LB_MOLEC
     lines += ["", f"{'scope':<30}{'molecules':>9}  baseline  candidate   change  {_width(alpha) + ' interval':<20}"
                   f"        p    up  down  verdict"]
     folds = pairs["split"].str.startswith("fold")
-    scopes = {"CV": pairs[folds], "holdout": pairs[~folds]}
+    scopes = {"CV": pairs[folds], "holdout": pairs[pairs["split"] == "holdout"],
+              f"{TEST_LIKE_SPLIT} ({TEST_LIKE})": pairs[pairs["split"] == TEST_LIKE_SPLIT]}
     results = {}
     for name, scope in scopes.items():
-        if not len(scope):
-            continue
-        results[name] = compare(scope, name, alpha=alpha)
-        lines.append(_row(results[name]))
-        parts = [(split, part) for split, part in scope.groupby("split", sort=False)] if name == "CV" else []
-        parts += [(group, part) for group, part in scope.groupby("group", sort=True)]
-        lines += [_row(compare(part, label, alpha=alpha), indent=2) for label, part in parts]
-    close = pairs[pairs["group"] == OTHER_LIBRARIES]
-    if len(close):
-        lines.append(_row(compare(close, f"{OTHER_LIBRARIES}, all splits", alpha=alpha)))
+        if len(scope):
+            results[name] = compare(scope, name, alpha=alpha)
+            lines.append(_row(results[name]))
+            if name == "CV":
+                lines += [_row(compare(part, split, alpha=alpha), indent=2)
+                          for split, part in scope.groupby("split", sort=False)]
     cv, holdout = results.get("CV"), results.get("holdout")
-    decision = verdict(cv, holdout)
-    decisive = cv or holdout
-    lines += ["", f"Verdict: {decision}. {'The CV' if cv else 'The holdout'} changes {_describe(decisive)}."]
+    test_like = results.get(f"{TEST_LIKE_SPLIT} ({TEST_LIKE})")
+    overall = verdict(cv, holdout) if cv or holdout else None
+    lines.append("")
+    if test_like:
+        lines.append(f"Verdict: {test_like.verdict} on the {test_like.molecules:,} molecules of {TEST_LIKE}, the "
+                     f"closest to the test set: {_describe(test_like)}.")
+    if overall:
+        decisive = cv or holdout
+        lines.append(f"{'Overall' if test_like else 'Verdict'}: {overall}. {'The CV' if cv else 'The holdout'} changes "
+                     f"{_describe(decisive)}.")
     if cv and holdout:
         holdout_says = {"IMPROVED": "proves a gain", "WORSE": "proves a loss", "NO CHANGE": "changes nothing"}.get(
             holdout.verdict, "proves nothing alone")
         lines.append(f"The holdout {holdout_says}: {_describe(holdout)}.")
-    if len(close):
-        result = compare(close, OTHER_LIBRARIES, alpha=alpha)
-        spread = 2 * lb_spread(close["change"].to_numpy(), lb_molecules)
-        visible = abs(result.change) > spread
-        lines.append(f"Closer to test, the {len(close):,} molecules of libraries other than {', '.join(UNLIKE_TEST)} "
-                     f"(CV and holdout): {result.verdict}, {_describe(result)}.")
-        moved = scopes["CV" if cv else "holdout"].query("change != 0")
-        if decision in ("IMPROVED", "WORSE") and result.verdict != decision:
-            lines.append(f"{np.sum(moved['group'] != OTHER_LIBRARIES)} of the {len(moved)} molecules that moved are "
-                         f"{', '.join(UNLIKE_TEST)}'s, unlike the test set's natural products, so the leaderboard "
-                         f"may not show this change.")
-        lines.append(f"Leaderboard: {lb_molecules} test molecules changing as these did would show "
-                     f"{result.change:+.4f} +- {spread:.4f} (95%) by chance alone, which "
-                     + ("it can tell from no change." if visible else "it cannot tell from no change.")
-                     + " It shows 3 decimals and the public part scores only a share of the molecules.")
+    if test_like and not test_like.up and not test_like.down:
+        lines.append(f"Leaderboard: no molecule of {TEST_LIKE} moved, so its test molecules found in public "
+                     f"libraries should not move either.")
+    elif test_like:
+        low, high = lb_interval(scopes[test_like.scope]["change"].to_numpy(), lb_molecules)
+        lines.append(f"Leaderboard: were {lb_molecules} test molecules to change as these did, it would move by "
+                     f"{low:+.4f} to {high:+.4f} (95%)"
+                     + (", so a flat or lower score would not show the change is not real." if low <= 0 else ".")
+                     + " It shows 3 decimals, and its public part scores only a share of the molecules.")
     return "\n".join(lines)
 
 
