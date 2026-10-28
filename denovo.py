@@ -70,6 +70,11 @@ def _log(message: str) -> None:
     ffm._log(message)
 
 
+def _cache_dir(data_dir: Path) -> Path:
+    """Where caches of data_dir's data are kept: next to it, or in /tmp when it is Kaggle's read-only input."""
+    return Path("/tmp/cache") if data_dir.resolve().is_relative_to(main.KAGGLE_INPUT) else data_dir.parent / "cache"
+
+
 # ---- Halves ----
 
 def _side(molecule: Chem.Mol, start: int, banned: int) -> set[int]:
@@ -218,7 +223,7 @@ def halves(data: ffm.TrainData, data_dir: Path) -> Halves:
     first = first[first.index >= 0]
     smiles = pd.read_parquet(data_dir / "train.parquet", columns=["normalized_smiles"])["normalized_smiles"]
     molecules, texts = first.index.to_numpy(), smiles.to_numpy()[first.to_numpy()].tolist()
-    path = data_dir.parent / "cache" / "halves" / f"{_halves_key(molecules, texts)}.pickle"
+    path = _cache_dir(data_dir) / "halves" / f"{_halves_key(molecules, texts)}.pickle"
     cached = path.is_file()
     if cached:
         out = pickle.loads(path.read_bytes())
@@ -452,7 +457,7 @@ def learn(data_dir: Path, data: ffm.TrainData, folds: tuple[int, ...], guessed_r
     ions = fsc._reading_ions(data.train["adduct"].cat.categories)
     calibration_rows, _ = fsc._scored_rows(data, ions)
     peaks = fsc._read_peaks(data_dir, np.union1d(calibration_rows, guessed_rows), data.mz,
-                            cache=data_dir.parent / "cache" / "peaks")  # the same rows each validation run
+                            cache=_cache_dir(data_dir) / "peaks")  # the same rows each validation run
     if query_peaks is not None:
         peaks = fs.Peaks(np.concatenate([peaks.rows, query_peaks.rows]),
                          np.concatenate([peaks.mzs, query_peaks.mzs]),
