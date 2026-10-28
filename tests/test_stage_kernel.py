@@ -57,7 +57,8 @@ def test_stages_all_local_modules_without_a_selected_policy(tmp_path):
     assert notebook["cells"][1]["source"] == (ROOT / "main.py").read_text()
     metadata = json.loads((stage_dir / "kernel-metadata.json").read_text())
     assert metadata["enable_internet"] is False
-    assert metadata["dataset_sources"] == ["metric/rdkit-2026-3-3-wheel"]
+    assert metadata["dataset_sources"] == [
+        "metric/rdkit-2026-3-3-wheel", "dmitriigluzdov/casmi26-pubchem-popularity-prior"]
     assert metadata["competition_sources"] == ["enveda-CASMI26-molecule-id-mass-spectra"]
 
 
