@@ -178,6 +178,18 @@ PUBCHEM_SUPPORT = 0.0  # documentation a PubChem structure gains per unit of sup
 # Tanimoto similarity to one of the molecule's PUBCHEM_SUPPORTERS best library matches, times that match's cosine
 PUBCHEM_SUPPORTERS = 5  # best library matches by cosine whose structures support PubChem structures
 PUBCHEM_POOL = 100  # best-documented structures per molecule that support reranks
+FPNET = True  # fuse each molecule's PubChem guesses with the candidate pool's structures of its mass ranked by FPNet
+# (_fingerprinted, _fused)
+FPNET_WEIGHT = 1.0  # weight of a guess's FPNet reciprocal rank against its documentation's in _fused
+FPNET_OFFSET = 3  # added to both ranks in _fused, as public notebooks fuse FPNet with their other rankings
+FPNET_POP = 0.15  # weight of a pool structure's documentation added to its FPNet score f.z, its authors' best for
+# natural products among 0.05-1.0 (casmi26-fold-safe-fpnet's results_prior_fold0.json)
+FPNET_CHECKPOINT = ("dmitriigluzdov", "casmi26-fold-safe-fpnet", "fpnet_fold0.pt")  # trained without fold 0 of
+# its authors' identity-disjoint folds and the 250 enveda-np-examples molecules, so np and novel score it fairly
+FPNET_CODE = ("ahmedberatozer", "casmi26-v3-models", "code")  # the casmi package FPNet's checkpoint loads with
+FPNET_POOL = ("ahmedberatozer", "casmi26-v2-pool")  # 710,701 COCONUT and train structures sorted by mass, with the
+# fingerprints FPNet predicts (pool_fp.npy), row for row as PUBCHEM_DATASET's pool_* arrays
+FPNET_SPECTRA = 8  # spectra of a molecule's polarity merged into one query, as FPNet was evaluated
 PUBCHEM_PLACEMENT = "confident"  # "confident": right after the library matches whose cosine reaches PUBCHEM_BELOW,
 # first when none does; "gate": first when none does, else in the places the library leaves free
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
@@ -187,6 +199,7 @@ CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
 TRAIN_COLUMNS = [*CATEGORICAL_COLUMNS, "precursor_mz"]
 TEST_COLUMNS = ["molecule_id", "adduct", "precursor_mz"]
 PEAK_COLUMNS = ["ms2_mzs", "ms2_normalized_intensities"]
+FPNET_COLUMNS = ["adduct", "precursor_mz", "ionization_mode", "collision_energy_ev", *PEAK_COLUMNS]  # what FPNet reads
 KAGGLE_INPUT = Path("/kaggle/input")
 SUBMISSION_PATH = Path("submission.csv")  # working directory, /kaggle/working on Kaggle
 
@@ -1014,6 +1027,7 @@ def _legacy_guesses(
     queries: sparse.csr_matrix,
     row_vectors: RowVectors,
     novel: dict[str, list[tuple[str, float]]] | None = None,
+    peaks: pd.DataFrame | None = None,
 ) -> dict[str, list[str]]:
     """Guesses each molecule's shortlisted library molecules and their analogs, ranked together by spectral cosine.
 
@@ -1031,6 +1045,7 @@ def _legacy_guesses(
         queries: _vectors of `spectra`, row for row.
         row_vectors: _vectors of train rows.
         novel: Each molecule's de novo guesses and their cosines, as denovo.guesses gives them; None guesses none.
+        peaks: `spectra` with "molecule_id" and FPNET_COLUMNS, which FPNet reads; None guesses no FPNet ranking.
 
     Returns:
         Each molecule's TOP_K guessed SMILES, best first.
@@ -1056,6 +1071,10 @@ def _legacy_guesses(
         supporters = {molecule_id: [(smiles, score) for smiles, key, score in scored if key in library_keys]
                       [:PUBCHEM_SUPPORTERS] for molecule_id, (_, scored) in made.items()}
         documented = _documented(spectra, library_keys=library_keys, matched=matched, supporters=supporters)
+        if FPNET and peaks is not None:
+            fingerprinted = _fingerprinted(spectra, peaks)
+            documented = {molecule_id: _fused(found, fingerprinted.get(molecule_id, []))
+                          for molecule_id, found in documented.items()}
         guesses = {molecule_id: _documented_placed(smiles, made[molecule_id][1], documented.get(molecule_id, []),
                                                    library_keys)
                    for molecule_id, smiles in guesses.items()}
@@ -1534,19 +1553,24 @@ def _configured_guesses(
 
 # ---- PubChem ----
 
-def _pubchem_dir() -> Path:
-    """Finds PUBCHEM_DATASET's directory: where Kaggle mounts it, else data/external/ in the working directory or a
-    parent, which locally holds its supplements alone.
+def _dataset_dir(owner: str, slug: str) -> Path:
+    """Finds a Kaggle dataset's directory: where Kaggle mounts it, under /kaggle/input/datasets/<owner>/ in new
+    notebooks and /kaggle/input/ in old ones, else data/external/ in the working directory or a parent.
 
     Raises:
         FileNotFoundError: If no such directory exists.
     """
-    candidates = [KAGGLE_INPUT / "datasets" / PUBCHEM_OWNER / PUBCHEM_DATASET, KAGGLE_INPUT / PUBCHEM_DATASET]
-    candidates += [base / "data" / "external" / PUBCHEM_DATASET for base in (Path.cwd(), *Path.cwd().parents)]
+    candidates = [KAGGLE_INPUT / "datasets" / owner / slug, KAGGLE_INPUT / slug]
+    candidates += [base / "data" / "external" / slug for base in (Path.cwd(), *Path.cwd().parents)]
     for candidate in candidates:
         if candidate.is_dir():
             return candidate
-    raise FileNotFoundError(f"No directory holds {PUBCHEM_DATASET}; attach it to the notebook")
+    raise FileNotFoundError(f"No directory holds {owner}/{slug}; attach it to the notebook")
+
+
+def _pubchem_dir() -> Path:
+    """PUBCHEM_DATASET's directory, which locally holds its supplements and pool arrays alone."""
+    return _dataset_dir(PUBCHEM_OWNER, PUBCHEM_DATASET)
 
 
 _PUBCHEM = None  # (the directory read, its _pubchem_parts), read once per process; _validate reads them before forking
@@ -1610,13 +1634,19 @@ def _support(candidates: list[str], supporters: list[tuple[str, float]]) -> np.n
     return support
 
 
+def _masses(spectra: pd.DataFrame) -> pd.Series:
+    """Each molecule's mass: the median of those its spectra's adducts and precursor m/z give (_molecule_mass)."""
+    masses = pd.Series([_molecule_mass(str(adduct), float(mz)) for adduct, mz in
+                        zip(spectra["adduct"], spectra["precursor_mz"])], dtype=float)
+    return masses.groupby(spectra["molecule_id"].to_numpy(), sort=False).median()
+
+
 def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_keys: set | None = None,
                 matched: dict[str, set] | None = None, supporters: dict[str, list[tuple[str, float]]] | None = None
                 ) -> dict[str, list[tuple[str, str]]]:
     """Each molecule's TOP_K best-documented PubChem structures within PUBCHEM_PPM of its mass, one per InChIKey14.
 
-    A molecule's mass is the median of those its spectra's adducts and
-    precursor m/z give (_molecule_mass). A structure is as documented as
+    A molecule's mass is _masses'. A structure is as documented as
     ln(1 + its substance records) + ln(1 + its PubMed articles), the
     dataset's prior, plus PUBCHEM_NP_BONUS when it is a known natural
     product, less PUBCHEM_SEEN_PENALTY when the library holds it but it is
@@ -1636,9 +1666,8 @@ def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_ke
         Each molecule's guesses as SMILES and InChIKey14, best documented first; none for a molecule without a mass.
     """
     parts = _pubchem_parts(directory or _pubchem_dir())
-    masses = pd.Series([_molecule_mass(str(adduct), float(mz)) for adduct, mz in
-                        zip(spectra["adduct"], spectra["precursor_mz"])], dtype=float)
-    medians = masses.groupby(spectra["molecule_id"].to_numpy(), sort=False).median()
+    medians = _masses(spectra)
+    held = np.unique(np.array([key.encode() for key in library_keys or ()], dtype="S14"))  # sorted, to search
     guesses = {}
     for molecule_id, mass in medians.sort_values().items():  # in the files' order, so mapped reads stay close
         windows = []  # each part's index, first row and rows past the last within PUBCHEM_PPM of the mass
@@ -1648,24 +1677,34 @@ def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_ke
                 stop = np.searchsorted(part["mass"], mass * (1 + PUBCHEM_PPM * 1e-6), side="right")
                 if stop > start:
                     windows.append((index, start, stop))
-        found = np.concatenate([np.full(stop - start, index) for index, start, stop in windows] or [np.empty(0, int)])
-        rows = np.concatenate([np.arange(start, stop) for _, start, stop in windows] or [np.empty(0, int)])
+        # Each window's keys and offsets in one read each, its SMILES once one of them is guessed: on Kaggle's
+        # network mount a read is a round trip, which reading rows one by one makes for every row.
+        found = np.concatenate([np.full(stop - start, number) for number, (_, start, stop) in enumerate(windows)]
+                               or [np.empty(0, int)])
+        rows = np.concatenate([np.arange(stop - start) for _, start, stop in windows] or [np.empty(0, int)])
+        keys = np.concatenate([np.asarray(parts[index]["ik14"][start:stop]) for index, start, stop in windows]
+                              or [np.empty(0, "S14")])
+        offsets = [np.asarray(parts[index]["off"][start:stop + 1]) for index, start, stop in windows]
+        texts = [None] * len(windows)
         documentation = np.concatenate([
             parts[index]["lsid"][start:stop].astype(np.float32) + parts[index]["lpmid"][start:stop].astype(np.float32)
             + np.float32(PUBCHEM_NP_BONUS) * (parts[index]["np"][start:stop] > 0)
             for index, start, stop in windows] or [np.empty(0, np.float32)])
-        if PUBCHEM_SEEN_PENALTY and library_keys:
-            kept = (matched or {}).get(molecule_id, set())
-            seen = [key in library_keys and key not in kept for key in (
-                key.decode() for index, start, stop in windows for key in parts[index]["ik14"][start:stop])]
-            documentation -= np.float32(PUBCHEM_SEEN_PENALTY) * np.array(seen, dtype=bool)
+        if PUBCHEM_SEEN_PENALTY and len(held):
+            kept = np.array([key.encode() for key in (matched or {}).get(molecule_id, ())], dtype="S14")
+            seen = (held[np.minimum(np.searchsorted(held, keys), len(held) - 1)] == keys) & ~np.isin(keys, kept)
+            documentation -= np.float32(PUBCHEM_SEEN_PENALTY) * seen
         guessed, scores = {}, []  # the best documented's SMILES by InChIKey14, and their documentation
         pool = PUBCHEM_POOL if PUBCHEM_SUPPORT and supporters is not None else TOP_K
         for best in np.argsort(-documentation, kind="stable"):
-            part, row = parts[found[best]], rows[best]
-            key = part["ik14"][row].decode()
+            key = keys[best].decode()
             if key not in guessed:
-                guessed[key] = bytes(part["smiles"][part["off"][row]:part["off"][row + 1]]).decode()
+                window, row = found[best], rows[best]
+                start = offsets[window][0]
+                if texts[window] is None:
+                    index, first, stop = windows[window]
+                    texts[window] = np.asarray(parts[index]["smiles"][start:offsets[window][-1]]).tobytes()
+                guessed[key] = texts[window][offsets[window][row] - start:offsets[window][row + 1] - start].decode()
                 scores.append(documentation[best])
                 if len(guessed) == pool:
                     break
@@ -1711,6 +1750,298 @@ def _documented_placed(guesses: list[str], scored: list[tuple[str, str, float]],
     return placed[:TOP_K]
 
 
+# ---- FPNet ----
+
+_FPNET = None  # FPNET_CHECKPOINT's FPNet, loaded once per process
+_POOL = None  # FPNET_POOL's masses, InChIKey14s, SMILES, documentation and packed fingerprints, read once per process
+_QUERY_PEAKS: pd.DataFrame | None = None  # FPNET_COLUMNS of the train rows _validate guesses, read before it forks
+FPNET_ADDUCTS = (  # the adducts FPNet embeds, by index: the test's ten, the others it was trained on, then unknown
+    "[M+H]+", "[M+NH4]+", "[M-H2O+H]+", "[M-2H2O+H]+", "[M+Na]+", "[M+K]+", "[M-H]-", "[M-H2O-H]-", "[M+CH2O2-H]-",
+    "[M+Cl]-", "[M+Li]+", "[M-H2O]+", "[M]+", "[M+2H]2+", "[M+3H]3+", "[M+H+Na]2+", "[M+HNa]2+", "[M+2Na]2+",
+    "[M+2Na-H]+", "[M+Ca]2+", "[M+CH3OH+H]+", "[M+CH3CN+H]+", "[M+CH3CN+Na]+", "[M+C2H4N]+", "[M+CH5O]+",
+    "[M-H2N]+", "[M-NH3+H]+", "[M-H5O3]+", "[M-CH3]+", "[M+H-CH3]+", "[M-2H]-", "[M-2H]2-", "[M-H2]2-", "[M]-",
+    "[M+HCOO]-", "[M+C2H4O2-H]-", "[M+CH3COO]-", "[M+Br]-", "[M+Na-2H]-", "[M+K-2H]-", "[M+Na-H2]-", "[M+K-H2]-",
+    "[M-CH3]-", "[M-C3H6NO2]-", "[M+C2F3O2]-", "[M+CF3COO]-", "[2M+H]+", "[2M+Na]+", "[2M+K]+", "[2M+NH4]+",
+    "[2M+Ca]2+", "[2M-H]-", "[2M+CH2O2-H]-", "[2M+C2H4O2-H]-", "[2M+Na-2H]-", "[2M+Cl]-", "[3M+H]+", "[3M+Na]+",
+    "[3M-H]-", "<unk>",
+)
+FPNET_PEAKS = 160  # most intense peaks of a query FPNet reads
+
+
+def _fpnet_peaks(mz, intensities, precursor: float) -> tuple[np.ndarray, np.ndarray]:
+    """A query's peaks as FPNet reads them: those at m/z up to 2 past the precursor's and at least 0.1% of the
+    base peak, the FPNET_PEAKS most intense, by m/z, with square-rooted intensities relative to the base peak."""
+    mz, intensities = np.asarray(mz, np.float64), np.asarray(intensities, np.float64)
+    keep = (mz <= precursor + 2.0) & (mz > 0)
+    mz, intensities = mz[keep], intensities[keep]
+    if len(mz) == 0 or intensities.max() <= 0:
+        return np.zeros(0, np.float32), np.zeros(0, np.float32)
+    intensities = intensities / intensities.max()
+    keep = intensities >= 1e-3
+    mz, intensities = mz[keep], intensities[keep]
+    if len(mz) > FPNET_PEAKS:
+        top = np.argsort(-intensities)[:FPNET_PEAKS]
+        mz, intensities = mz[top], intensities[top]
+    order = np.argsort(mz)
+    return mz[order].astype(np.float32), np.sqrt(intensities[order]).astype(np.float32)
+
+
+def _fpnet_merged(pairs: list) -> tuple[np.ndarray, np.ndarray]:
+    """Several spectra of a molecule as one, as FPNet was evaluated: each relative to its base peak, and of peaks
+    under 0.005 apart in m/z the most intense, a run of them compared with its latest kept peak."""
+    mzs, levels = [], []
+    for mz, intensities in pairs:
+        mz, intensities = np.asarray(mz, np.float64), np.asarray(intensities, np.float64)
+        if len(mz) and intensities.max() > 0:
+            mzs.append(mz)
+            levels.append(intensities / intensities.max())
+    if not mzs:
+        return np.zeros(0, np.float32), np.zeros(0, np.float32)
+    mz, intensities = np.concatenate(mzs), np.concatenate(levels)
+    order = np.argsort(mz)
+    mz, intensities = mz[order], intensities[order]
+    keep, last = np.ones(len(mz), bool), 0
+    for index in range(1, len(mz)):
+        if mz[index] - mz[last] < 0.005:
+            if intensities[index] >= intensities[last]:
+                keep[last], last = False, index
+            else:
+                keep[index] = False
+        else:
+            last = index
+    return mz[keep].astype(np.float32), intensities[keep].astype(np.float32)
+
+
+def _fpnet_network(checkpoint: dict):
+    """FPNet, as Ahmed Berat Özer built it (casmi26-v3-models' casmi/fpnet.py), with a checkpoint's weights.
+
+    A transformer over a query's peaks (each embedded by its m/z, its loss
+    from the precursor and its intensity) and one token of the query (its
+    precursor m/z, collision energy, adduct, merged spectra and polarity),
+    read out as the logits of each fingerprint bit being set.
+    """
+    import torch
+    from torch import nn
+    from torch.nn import functional
+
+    class Sinusoids(nn.Module):  # a scalar embedded at wavelengths from 10^low to 10^high
+        def __init__(self, dim, low=-2.0, high=3.3):
+            super().__init__()
+            waves = torch.pow(10.0, (high - low) * torch.linspace(0, 1, dim // 2) + low)
+            self.register_buffer("inv", (2 * np.pi) / waves)
+
+        def forward(self, x):
+            angles = x.unsqueeze(-1) * self.inv
+            return torch.cat([torch.sin(angles), torch.cos(angles)], -1)
+
+    class Block(nn.Module):  # pre-norm self-attention and feed-forward
+        def __init__(self, d, heads):
+            super().__init__()
+            self.h = heads
+            self.n1, self.qkv, self.o = nn.LayerNorm(d), nn.Linear(d, 3 * d), nn.Linear(d, d)
+            self.n2 = nn.LayerNorm(d)
+            self.ff = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Dropout(0.0), nn.Linear(4 * d, d))
+
+        def forward(self, x, pad):
+            batch, tokens, d = x.shape
+            q, k, v = self.qkv(self.n1(x)).view(batch, tokens, 3, self.h, d // self.h).permute(2, 0, 3, 1, 4)
+            attended = functional.scaled_dot_product_attention(q, k, v, attn_mask=(~pad)[:, None, None, :])
+            x = x + self.o(attended.transpose(1, 2).reshape(batch, tokens, d))
+            return x + self.ff(self.n2(x))
+
+    class Network(nn.Module):
+        def __init__(self, nbits, d, layers, heads):
+            super().__init__()
+            self.nbits = nbits
+            self.mz_emb, self.nl_emb, self.prec_emb = Sinusoids(d), Sinusoids(d), Sinusoids(d)
+            self.int_emb, self.pk = nn.Linear(2, d), nn.Linear(3 * d, d)
+            self.ad = nn.Embedding(len(FPNET_ADDUCTS), d)
+            self.ce_emb = Sinusoids(d // 4, low=0.0, high=2.2)
+            self.gl = nn.Linear(d + d // 4 + 4, d)
+            self.blocks = nn.ModuleList([Block(d, heads) for _ in range(layers)])
+            self.norm = nn.LayerNorm(d)
+            self.head = nn.Sequential(nn.Linear(2 * d, 2048), nn.GELU(), nn.Dropout(0.0), nn.Linear(2048, nbits))
+            self.elem_head = nn.Sequential(nn.Linear(2 * d, 256), nn.GELU(), nn.Linear(256, 10))  # unused here
+
+        def forward(self, mz, intensities, pad, precursor, adduct, energy, energy_known, merged, mode):
+            losses = (precursor[:, None] - mz).clamp(min=0)
+            peaks = self.pk(torch.cat([self.mz_emb(mz), self.nl_emb(losses),
+                                       self.int_emb(torch.stack([intensities, intensities * intensities], -1))], -1))
+            query = self.gl(torch.cat([self.prec_emb(precursor), self.ce_emb(energy / 10.0 + 1.0),
+                                       energy_known.unsqueeze(-1), merged.unsqueeze(-1), mode.unsqueeze(-1),
+                                       torch.log1p(precursor).unsqueeze(-1) / 10.0], -1)) + self.ad(adduct)
+            x = torch.cat([query.unsqueeze(1), peaks], 1)
+            pad = torch.cat([torch.zeros(len(pad), 1, dtype=torch.bool), pad], 1)
+            for block in self.blocks:
+                x = block(x, pad)
+            x = self.norm(x)
+            held = (~pad[:, 1:]).float().unsqueeze(-1)
+            mean = (x[:, 1:] * held).sum(1) / held.sum(1).clamp(min=1)
+            return self.head(torch.cat([x[:, 0], mean], -1))
+
+    network = Network(checkpoint["nbits"], checkpoint["d"], checkpoint["layers"], checkpoint.get("heads", 8))
+    network.load_state_dict(checkpoint["model"])
+    return network.eval()
+
+
+def _fpnet():
+    """FPNET_CHECKPOINT's FPNet on the CPU, loaded once per process.
+
+    Its weights are read as tensors only (torch.load's weights_only), so the
+    checkpoint can run no code. Loaded only where it runs: one loaded before
+    _validate forks would start threads its forked splits deadlock on. The
+    VALIDATION_PROCESSES splits scored at once share N_JOBS threads.
+    """
+    global _FPNET
+    if _FPNET is None:
+        import torch
+        torch.set_num_threads(max(1, N_JOBS // VALIDATION_PROCESSES))
+        path = _dataset_dir(*FPNET_CHECKPOINT[:2]) / FPNET_CHECKPOINT[2]
+        _FPNET = _fpnet_network(torch.load(path, map_location="cpu", weights_only=True))
+    return _FPNET
+
+
+def _fpnet_logits(peaks: pd.DataFrame) -> dict[str, np.ndarray]:
+    """Each molecule's FPNet logits, the mean of its polarities'.
+
+    Each polarity's first FPNET_SPECTRA spectra make one query as FPNet was
+    evaluated: _fpnet_merged, then _fpnet_peaks at the first's precursor
+    m/z and adduct, with their mean known collision energy and the
+    acquisitions they merge.
+
+    Args:
+        peaks: The molecules' spectra, with "molecule_id" and FPNET_COLUMNS.
+    """
+    import torch
+    network = _fpnet()
+    adducts = {adduct: index for index, adduct in enumerate(FPNET_ADDUCTS)}
+    queries, owners = [], []
+    positive = (peaks["ionization_mode"].astype(str) == "positive").to_numpy()
+    for (molecule_id, mode), group in peaks.groupby([peaks["molecule_id"].to_numpy(), positive], sort=False):
+        group = group.iloc[:FPNET_SPECTRA]
+        pairs = list(zip(group["ms2_mzs"], group["ms2_normalized_intensities"]))
+        mz, intensities = pairs[0] if len(pairs) == 1 else _fpnet_merged(pairs)
+        energies = [energy if energy is not None else [] for energy in group["collision_energy_ev"]]
+        known = [mean for mean in (float(np.mean(energy)) for energy in energies if len(energy)) if np.isfinite(mean)]
+        precursor = float(group["precursor_mz"].iat[0])
+        queries.append((*_fpnet_peaks(mz, intensities, precursor), precursor,
+                        adducts.get(str(group["adduct"].iat[0]), adducts["<unk>"]),
+                        float(np.mean(known)) if known else 0.0, 1.0 if known else 0.0,
+                        min(sum(max(1, len(energy)) for energy in energies), 8) / 4.0, 1.0 if mode else -1.0))
+        owners.append(molecule_id)
+    logits = {}
+    with torch.no_grad():
+        for start in range(0, len(queries), 64):
+            batch = queries[start:start + 64]
+            width = max(1, max(len(query[0]) for query in batch))
+            mz, intensities = np.zeros((len(batch), width), np.float32), np.zeros((len(batch), width), np.float32)
+            pad = np.ones((len(batch), width), bool)
+            for row, query in enumerate(batch):
+                mz[row, :len(query[0])], intensities[row, :len(query[1])] = query[0], query[1]
+                pad[row, :max(1, len(query[0]))] = False  # an empty query keeps one token, as FPNet was trained
+            columns = list(zip(*(query[2:] for query in batch)))
+            inputs = [torch.as_tensor(mz), torch.as_tensor(intensities), torch.as_tensor(pad),
+                      torch.as_tensor(np.array(columns[0], np.float32)),
+                      torch.as_tensor(np.array(columns[1], np.int64)),
+                      *(torch.as_tensor(np.array(column, np.float32)) for column in columns[2:])]
+            for molecule_id, row in zip(owners[start:start + 64], network(*inputs).float().numpy()):
+                logits.setdefault(molecule_id, []).append(row)
+    return {molecule_id: np.mean(rows, axis=0) for molecule_id, rows in logits.items()}
+
+
+def _pool() -> tuple[np.ndarray, ...]:
+    """FPNET_POOL's masses (sorted), InChIKey14s, SMILES, documentation (ln(1 + substance records) + ln(1 + PubMed
+    articles), PUBCHEM_DATASET's pool_* arrays) and packed fingerprints (memory-mapped), read once per process.
+
+    Raises:
+        ValueError: If they are not row for row.
+    """
+    global _POOL
+    if _POOL is None:
+        directory = _dataset_dir(*FPNET_POOL)
+        meta = pd.read_parquet(directory / "pool_meta.parquet", columns=["key", "smiles", "mass"])
+        prior = _pubchem_dir()
+        documentation = (np.load(prior / "pool_lsid.npy").astype(np.float32)
+                         + np.load(prior / "pool_lpmid.npy").astype(np.float32))
+        fingerprints = np.load(directory / "pool_fp.npy", mmap_mode="r")
+        if not len(meta) == len(documentation) == len(fingerprints):
+            raise ValueError(f"{directory}'s pool and {prior}'s pool_* arrays are not row for row")
+        _POOL = (meta["mass"].to_numpy(), meta["key"].to_numpy(), meta["smiles"].to_numpy(), documentation,
+                 fingerprints)
+    return _POOL
+
+
+def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
+    """Each molecule's TOP_K candidate-pool structures within PUBCHEM_PPM of its mass, ranked by FPNet.
+
+    A structure scores its fingerprint dotted with the FPNet logits of the
+    molecule's spectra (f.z, FPNet's log-likelihood up to a constant), plus
+    FPNET_POP times its documentation; ties keep the order of mass.
+
+    Args:
+        spectra: The molecules' spectra, with "molecule_id", "adduct" and "precursor_mz".
+        peaks: The same spectra with "molecule_id" and FPNET_COLUMNS.
+
+    Returns:
+        Each molecule's guesses as SMILES and InChIKey14, best first; none without a mass or a spectrum.
+    """
+    logits = _fpnet_logits(peaks)
+    masses, keys, smiles, documentation, fingerprints = _pool()
+    nbits = _fpnet().nbits
+    guesses = {}
+    for molecule_id, mass in _masses(spectra).sort_values().items():  # in the file's order
+        guesses[molecule_id] = []
+        if molecule_id not in logits or not np.isfinite(mass):
+            continue
+        start = np.searchsorted(masses, mass * (1 - PUBCHEM_PPM * 1e-6), side="left")
+        stop = np.searchsorted(masses, mass * (1 + PUBCHEM_PPM * 1e-6), side="right")
+        bits = np.unpackbits(np.asarray(fingerprints[start:stop]), axis=1)[:, :nbits].astype(np.float32)
+        scores = bits @ logits[molecule_id].astype(np.float32) + np.float32(FPNET_POP) * documentation[start:stop]
+        guessed = {}
+        for best in np.argsort(-scores, kind="stable"):
+            key = str(keys[start + best])
+            if key not in guessed:
+                guessed[key] = str(smiles[start + best])
+                if len(guessed) == TOP_K:
+                    break
+        guesses[molecule_id] = [(text, key) for key, text in guessed.items()]
+    console.log(f"Ranked pool structures by FPNet for {sum(map(bool, guesses.values())):,} of {len(guesses):,} "
+                f"molecules")
+    return guesses
+
+
+def _fused(documented: list[tuple[str, str]], fingerprinted: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """A molecule's PubChem and FPNet guesses, as SMILES and InChIKey14, fused into its TOP_K best by reciprocal rank.
+
+    A guess scores 1 / (FPNET_OFFSET + its rank among the PubChem guesses)
+    + FPNET_WEIGHT / (FPNET_OFFSET + its rank among FPNet's), ranks from 1,
+    a list it is not in adding nothing; ties keep the PubChem order, then
+    FPNet's.
+    """
+    scores, smiles = {}, {}
+    for weight, guesses in ((1.0, documented), (FPNET_WEIGHT, fingerprinted)):
+        for rank, (text, key) in enumerate(guesses, 1):
+            scores[key] = scores.get(key, 0.0) + weight / (FPNET_OFFSET + rank)
+            smiles.setdefault(key, text)
+    return [(smiles[key], key) for key in sorted(scores, key=lambda key: -scores[key])][:TOP_K]
+
+
+def _query_peaks(path: Path, rows: np.ndarray) -> pd.DataFrame:
+    """FPNET_COLUMNS of the given rows (ascending) of the parquet file at `path`, indexed by row, read a row group
+    at a time."""
+    file = pq.ParquetFile(path)
+    tables, start = [], 0
+    for group in range(file.num_row_groups):
+        stop = start + file.metadata.row_group(group).num_rows
+        wanted = rows[np.searchsorted(rows, start):np.searchsorted(rows, stop)] - start
+        if len(wanted):
+            tables.append(file.read_row_group(group, columns=FPNET_COLUMNS).take(wanted))
+        start = stop
+    frame = pa.concat_tables(tables).to_pandas()
+    frame.index = rows
+    return frame
+
+
 # ---- Submission ----
 
 def _submission(guesses: dict[str, list[str]]) -> pd.DataFrame:
@@ -1735,7 +2066,8 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
         with ChemistryCache(chemistry_directory / "chemistry.sqlite") as chemistry_cache:
             guesses = _configured_guesses(train, train, test, queries, row_vectors, policy, model, chemistry_cache)
     else:
-        guesses = _legacy_guesses(train, train, test, queries, row_vectors, novel)
+        peaks = pd.read_parquet(data_dir / "test.parquet", columns=["molecule_id", *FPNET_COLUMNS]) if FPNET else None
+        guesses = _legacy_guesses(train, train, test, queries, row_vectors, novel, peaks)
     _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
 
@@ -2001,7 +2333,8 @@ def _validation_ranks(
         extra = _analog_candidates(library, spectra, queries, row_vectors, train) \
             if novel_of is not None and DENOVO_ANALOGS else None
         novel = novel_of(rows, spectra, queries, row_vectors, extra) if novel_of is not None else None
-        guesses = _legacy_guesses(train, library, spectra, queries, row_vectors, novel)
+        peaks = _QUERY_PEAKS.loc[rows].assign(molecule_id=sources[rows]) if FPNET else None
+        guesses = _legacy_guesses(train, library, spectra, queries, row_vectors, novel, peaks)
     else:
         guesses = _configured_guesses(train, library, spectra, row_vectors(rows), row_vectors,
                                      policy or {}, model, chemistry_cache)
@@ -2208,7 +2541,7 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     """
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
-    global ANALOG_CACHE
+    global ANALOG_CACHE, _QUERY_PEAKS
     ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     cache = GlobalCache()
     memos = {name: cache.cache.setdefault(name, {}) for name in METRIC_MEMOS}
@@ -2225,6 +2558,10 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
         _train_morgan(train)  # once, before the splits fork
     if PUBCHEM:
         _pubchem_parts(_pubchem_dir())  # once, before the splits fork
+    if FPNET:  # the guessed spectra's peaks in one pass over train, before the splits fork
+        guessed = np.concatenate([holdout, test_like, *(fold_sources[:VALIDATION_MOLECULES] for fold_sources in folds)])
+        _QUERY_PEAKS = _query_peaks(data_dir / "train.parquet", np.flatnonzero(np.isin(sources, guessed)))
+        _pool()
     learned = _denovo_rules(data_dir, sources, holdout, folds, test_like) if DENOVO and not FITTED_RANKER else None
     withheld = _sources_of_molecules(sources, pd.Categorical(train["inchikey14"]).codes, test_like)
     learned_withheld = _withheld_rules(data_dir, sources, withheld, learned) if learned is not None else None

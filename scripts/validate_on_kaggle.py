@@ -34,6 +34,7 @@ KERNEL = "turhantas/casmi26-validation"
 COMPETITION = "enveda-CASMI26-molecule-id-mass-spectra"
 RDKIT_WHEELS = "metric/rdkit-2026-3-3-wheel"  # the competition metric's RDKit, which Kaggle's image lacks
 PUBCHEM = "dmitriigluzdov/casmi26-pubchem-popularity-prior"  # the PubChem structures main._documented guesses
+FPNET = ["dmitriigluzdov/casmi26-fold-safe-fpnet", "ahmedberatozer/casmi26-v2-pool"]  # main._fingerprinted reads
 MODULES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denovo.py", "formula_from_mass.py",
            "formula_from_spectrum.py", "formula_lists.py", "formula_scoring.py")
 RECORDS = b"def _save_run("  # what a main.py saving per-molecule records defines
@@ -226,7 +227,7 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
     (kernel_dir / "validation.ipynb").write_text(json.dumps(notebook))
     metadata = {"id": kernel, "title": kernel.split("/")[-1], "code_file": "validation.ipynb", "language": "python",
                 "kernel_type": "notebook", "is_private": True, "enable_gpu": False, "enable_tpu": False,
-                "enable_internet": False, "dataset_sources": [RDKIT_WHEELS, PUBCHEM],
+                "enable_internet": False, "dataset_sources": [RDKIT_WHEELS, PUBCHEM, *FPNET],
                 "competition_sources": [COMPETITION], "kernel_sources": [kernel] if reuse else [], "model_sources": []}
     (kernel_dir / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
