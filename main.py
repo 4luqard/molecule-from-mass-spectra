@@ -1050,7 +1050,7 @@ def _broken_ties(scored: list[tuple[str, str, float]], library_keys: set, of: Ca
     return out
 
 
-_MORGAN = None  # (each train molecule's Morgan environments as a molecules x environments matrix, their columns)
+_MORGAN = None  # (the train read, its molecules' Morgan environments as a molecules x environments matrix, their columns)
 
 
 def _morgan_ids(smiles: str) -> list[int]:
@@ -1067,9 +1067,10 @@ def _morgan_chunk(smiles: list[str]) -> list[list[int]]:
 
 
 def _train_morgan(train: pd.DataFrame) -> tuple[sparse.csr_matrix, dict]:
-    """_MORGAN, made once: each InChIKey14's environments, from its first train SMILES, on N_JOBS processes."""
+    """_MORGAN's matrix and columns, made once per train: each InChIKey14's environments, from its first train
+    SMILES, on N_JOBS processes. _MORGAN holds the train it was made of, so its id cannot be another's."""
     global _MORGAN
-    if _MORGAN is None:
+    if _MORGAN is None or _MORGAN[0] is not train:
         first = pd.Series(np.arange(len(train))).groupby(train["inchikey14"].cat.codes.to_numpy()).first()
         first = first[first.index >= 0]
         texts = train["normalized_smiles"].astype(str).to_numpy()[first.to_numpy()].tolist()
@@ -1082,10 +1083,10 @@ def _train_morgan(train: pd.DataFrame) -> tuple[sparse.csr_matrix, dict]:
         columns = {}
         indices = [columns.setdefault(i, len(columns)) for ids in by_code for i in ids]
         indptr = np.concatenate([[0], np.cumsum([len(ids) for ids in by_code])])
-        _MORGAN = (sparse.csr_matrix((np.ones(len(indices), np.float32), indices, indptr),
-                                     shape=(len(by_code), len(columns))), columns)
+        _MORGAN = (train, sparse.csr_matrix((np.ones(len(indices), np.float32), indices, indptr),
+                                            shape=(len(by_code), len(columns))), columns)
         console.log(f"Read {len(columns):,} Morgan environments of {len(first):,} train molecules")
-    return _MORGAN
+    return _MORGAN[1:]
 
 
 def _environment_prior(train: pd.DataFrame, library: pd.DataFrame) -> Callable[[str], float]:

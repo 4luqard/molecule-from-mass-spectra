@@ -92,6 +92,16 @@ def _analog_smiles(smiles, modification):
     return [analog for analog, _ in _analogs(smiles, modification)]
 
 
+@pytest.fixture(autouse=True)
+def ungated(monkeypatch):
+    """main without analogs, and merging them ungated in the order they are made when a test turns them on, as
+    these tests were written for; the gate and tie order have tests of their own"""
+    monkeypatch.setattr(main, "ANALOGS", False)
+    monkeypatch.setattr(main, "ANALOGS_BELOW", 1.01)
+    monkeypatch.setattr(main, "ANALOG_TIES", "none")
+    monkeypatch.setattr(main, "ANALOG_GROUPS", "base")
+
+
 @pytest.fixture
 def analogs(monkeypatch):
     """main with ANALOGS, as these tests of analog guesses need"""
@@ -184,6 +194,37 @@ def test_a_library_match_is_not_guessed_again_as_an_analog(analogs):
     train = [(PYRIDINE, "[M+H]+", 80.0495, PYRIDINE_SPECTRUM), (PYRIDONE, "[M+H]+", 96.0444, PYRIDONE_SPECTRUM)]
     guesses = _guessed(train, [0, 1], [("[M+H]+", 96.0444, PYRIDONE_SPECTRUM)])
     assert guesses == [PYRIDONE[0], Chem.CanonSmiles("Oc1ccncc1"), Chem.CanonSmiles("Oc1cccnc1")]
+
+
+def test_analogs_take_free_places_when_a_library_match_reaches_the_gate(analogs, monkeypatch):
+    """Biochanin A's cosine to acacetin's spectrum reaches a gate of 0, so apigenin's methyl analogs, which
+    otherwise come first, only follow it"""
+    monkeypatch.setattr(main, "ANALOGS_BELOW", 0.0)
+    train = [(APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM), (BIOCHANIN_A, "[M+H]+", 285.0757, BIOCHANIN_A_SPECTRUM)]
+    guesses = _guessed(train, [0, 1], [("[M+H]+", 285.0757, ACACETIN_SPECTRUM)])
+    assert guesses == [BIOCHANIN_A[0]] + _analog_smiles(APIGENIN[0], ("methyl", 1))
+
+
+def test_an_analog_held_back_by_the_gate_leaves_its_library_molecule_its_place(analogs, monkeypatch):
+    """Acacetin, a methyl analog of apigenin, keeps its place as a library molecule, right after the copy of the
+    spectrum that closes the gate, rather than taking an analog's place behind it"""
+    monkeypatch.setattr(main, "ANALOGS_BELOW", 0.7)
+    train = [(BIOCHANIN_A, "[M+H]+", 285.0757, ACACETIN_SPECTRUM), (APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM),
+             (ACACETIN, "[M+H]+", 285.0757, BIOCHANIN_A_SPECTRUM)]
+    guesses = _guessed(train, [0, 1, 2], [("[M+H]+", 285.0757, ACACETIN_SPECTRUM)])
+    assert guesses[:2] == [BIOCHANIN_A[0], ACACETIN[0]]
+    assert len({Chem.MolToInchiKey(Chem.MolFromSmiles(guess))[:14] for guess in guesses}) == len(guesses)
+
+
+def test_the_prior_orders_tied_analogs_by_their_environments_in_the_library(analogs, monkeypatch):
+    """Apigenin's methyl analogs tie on its cosine; ordered by the prior, acacetin, whose 4-methoxyphenyl ring
+    biochanin A holds, comes first, the same guesses are made, and biochanin A keeps its place"""
+    monkeypatch.setattr(main, "ANALOG_TIES", "prior")
+    train = [(APIGENIN, "[M+H]+", 271.0601, APIGENIN_SPECTRUM), (BIOCHANIN_A, "[M+H]+", 285.0757, BIOCHANIN_A_SPECTRUM)]
+    guesses = _guessed(train, [0, 1], [("[M+H]+", 285.0757, ACACETIN_SPECTRUM)])
+    made = _analog_smiles(APIGENIN[0], ("methyl", 1))
+    assert Chem.CanonSmiles(guesses[0]) == Chem.CanonSmiles(ACACETIN[0])
+    assert sorted(guesses[:-1]) == sorted(made) and guesses[-1] == BIOCHANIN_A[0]
 
 
 def test_guesses_no_analog_without_analogs():
