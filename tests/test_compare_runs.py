@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""scripts/compare_runs.py on synthetic validation records: real changes are proven, chance ones are not."""
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from scripts.compare_runs import (
+    ALPHA, Comparison, bootstrap_changes, compare, lb_spread, main, paired, sign_flip_p, verdict,
+)
+
+SPLITS = ("fold1", "fold2", "fold3", "holdout")
+PER_SPLIT = 400
+
+
+def _record(seed: int = 0) -> pd.DataFrame:
+    """A run's records: PER_SPLIT molecules of each split, two in three from enveda-180, most of them missed"""
+    rng = np.random.default_rng(seed)
+    n = PER_SPLIT * len(SPLITS)
+    ranks = rng.choice([0, 1, 2, 3, 5, 10, 25], size=n, p=[0.85, 0.07, 0.03, 0.02, 0.01, 0.01, 0.01])
+    return pd.DataFrame({
+        "split": np.repeat(SPLITS, PER_SPLIT), "molecule": np.arange(n),
+        "inchikey14": [f"K{molecule:013d}" for molecule in range(n)],
+        "library": np.where(np.arange(n) % 3 == 0, "gnps", "enveda-180"),
+        "reciprocal_rank": np.where(ranks > 0, 1 / np.maximum(ranks, 1), 0.0),
+    })
+
+
+def _moved(record: pd.DataFrame, rows, reciprocal_rank) -> pd.DataFrame:
+    """The record with the molecules of `rows` given `reciprocal_rank`"""
+    moved = record.copy()
+    moved.loc[rows, "reciprocal_rank"] = reciprocal_rank
+    return moved
+
+
+def _cv(pairs: pd.DataFrame) -> pd.DataFrame:
+    return pairs[pairs["split"] != "holdout"]
+
+
+def _cv_rows(record: pd.DataFrame, reciprocal_rank: float, count: int) -> pd.Index:
+    """The first `count` CV molecules the record ranks at reciprocal_rank"""
+    return record.index[(record["reciprocal_rank"] == reciprocal_rank) & (record["split"] != "holdout")][:count]
+
+
+def test_identical_runs_show_no_change():
+    """Runs that rank every molecule alike change nothing, with certainty"""
+    record = _record()
+    result = compare(_cv(paired(record, record)), "CV")
+    assert (result.up, result.down, result.low, result.high, result.p) == (0, 0, 0.0, 0.0, 1.0)
+    assert result.verdict == "NO CHANGE"
+
+
+def test_a_real_gain_is_proven():
+    """40 of 1,200 missed molecules found first is a gain of 40/1,200 that chance does not explain"""
+    record = _record()
+    result = compare(_cv(paired(record, _moved(record, _cv_rows(record, 0.0, 40), 1.0))), "CV")
+    assert result.change == pytest.approx(40 / 1_200)
+    assert result.low > 0 and result.p < ALPHA
+    assert result.verdict == "IMPROVED"
+
+
+def test_a_real_loss_is_flagged():
+    """40 molecules found first and then missed is a loss chance does not explain"""
+    record = _record()
+    result = compare(_cv(paired(record, _moved(record, _cv_rows(record, 1.0, 40), 0.0))), "CV")
+    assert result.high < 0 and result.p < ALPHA
+    assert result.verdict == "WORSE"
+
+
+def test_gains_cancelled_by_losses_are_not_proven():
+    """30 molecules found first and 30 others lost from first change the score by nothing provable"""
+    record = _record()
+    moved = _moved(_moved(record, _cv_rows(record, 0.0, 30), 1.0), _cv_rows(record, 1.0, 30), 0.0)
+    result = compare(_cv(paired(record, moved)), "CV")
+    assert (result.up, result.down) == (30, 30)
+    assert result.p > 0.5
+    assert result.verdict == "NOT PROVEN"
+
+
+def test_a_few_moved_molecules_are_not_proven():
+    """4 molecules found first are too few: their 4 gains have 1 chance in 8 to share one sign, gain or loss"""
+    record = _record()
+    result = compare(_cv(paired(record, _moved(record, _cv_rows(record, 0.0, 4), 1.0))), "CV")
+    assert result.p == pytest.approx(2 / 16)
+    assert result.verdict == "NOT PROVEN"
+
+
+def test_sign_flips_are_enumerated_when_few_molecules_moved():
+    """Of the 8 sign flips of changes 0.5, 0.5 and -0.25, 4 sum at least 0.75 away from 0"""
+    assert sign_flip_p(np.array([0.5, 0.0, 0.5, 0.0, -0.25]), np.random.default_rng(0)) == 0.5
+
+
+def test_sign_flips_are_drawn_when_many_molecules_moved():
+    """30 equal gains are as far from 0 as only 2 of 2^30 flips, so p is as small as the drawn flips can show"""
+    p = sign_flip_p(np.ones(30), np.random.default_rng(0), flips=1_000)
+    assert p == pytest.approx(1 / 1_001)
+    assert sign_flip_p(np.r_[np.ones(15), -np.ones(15)], np.random.default_rng(0), flips=1_000) == 1.0
+
+
+def test_bootstrap_keeps_every_split_whole():
+    """Resampling within splits keeps each split's size, so a change all of fold1 shares never varies"""
+    changes = np.r_[np.ones(PER_SPLIT), np.zeros(2 * PER_SPLIT)]
+    strata = np.repeat(SPLITS[:3], PER_SPLIT)
+    np.testing.assert_allclose(bootstrap_changes(changes, strata, np.random.default_rng(0), resamples=500), 1 / 3)
+
+
+def test_chance_is_rarely_called_an_improvement():
+    """Of 100 pairs of versions ranking 20 molecules apart, which version is which a coin toss, few are improved"""
+    record = _record()
+    rng = np.random.default_rng(1)
+    improved = 0
+    for _ in range(100):
+        rows = rng.choice(np.flatnonzero(record["split"] != "holdout"), 20, replace=False)
+        other = rng.choice([0.0, 1.0, 1 / 2, 1 / 3, 1 / 5, 1 / 10, 1 / 25], 20)
+        swapped = rng.random(20) < 0.5
+        baseline, candidate = _moved(record, rows[swapped], other[swapped]), _moved(record, rows[~swapped],
+                                                                                    other[~swapped])
+        result = compare(_cv(paired(baseline, candidate)), "CV", resamples=1_000, flips=1_000)
+        improved += result.verdict == "IMPROVED"
+    assert improved <= 8  # a two-sided 5% test calls ~2.5% of chance changes improved
+
+
+def test_runs_of_other_molecules_are_refused():
+    """Runs that scored other molecules, as other splits do, cannot be compared"""
+    record = _record()
+    with pytest.raises(ValueError, match="scored other molecules"):
+        paired(record, record.drop(index=[0, 1]))
+
+
+def test_runs_with_other_answers_are_refused():
+    """Runs whose same molecule has another answer, as other train sources give, cannot be compared"""
+    record = _record()
+    other = record.copy()
+    other.loc[5, "inchikey14"] = "ZZZZZZZZZZZZZZ"
+    with pytest.raises(ValueError, match="other answers"):
+        paired(record, other)
+
+
+def test_pairs_group_molecules_by_closeness_to_test():
+    """enveda-180's synthetic compounds are grouped apart from the other libraries' molecules"""
+    record = _record()
+    groups = paired(record, record)["group"]
+    assert (groups == np.where(record["library"] == "enveda-180", "enveda-180", "other libraries")).all()
+
+
+def test_lb_spread_shrinks_with_the_root_of_its_molecules():
+    """A leaderboard of a quarter as many molecules spreads a change twice as far"""
+    changes = np.random.default_rng(0).choice([0.0, 0.5, -0.5, 1.0], 1_000)
+    assert lb_spread(changes, 100) == pytest.approx(2 * lb_spread(changes, 400))
+
+
+def _comparison(verdict_wanted: str, scope: str = "CV") -> Comparison:
+    up, down, low, high, p = {"IMPROVED": (10, 0, 0.01, 0.03, 0.001), "WORSE": (0, 10, -0.03, -0.01, 0.001),
+                              "NOT PROVEN": (3, 2, -0.01, 0.02, 0.4), "NO CHANGE": (0, 0, 0.0, 0.0, 1.0)}[verdict_wanted]
+    return Comparison(scope, 400, 0.1, 0.1 + (low + high) / 2, low, high, p, up, down)
+
+
+@pytest.mark.parametrize("cv, holdout, expected", [
+    ("IMPROVED", "IMPROVED", "IMPROVED"),
+    ("IMPROVED", "NOT PROVEN", "IMPROVED"),
+    ("IMPROVED", "WORSE", "CONFLICT"),
+    ("WORSE", "NOT PROVEN", "WORSE"),
+    ("WORSE", "IMPROVED", "CONFLICT"),
+    ("NOT PROVEN", "IMPROVED", "NOT PROVEN"),
+    ("NO CHANGE", "NO CHANGE", "NO CHANGE"),
+])
+def test_the_cv_decides_and_the_holdout_can_only_object(cv, holdout, expected):
+    """A version is what the CV proves unless the holdout proves the opposite"""
+    assert verdict(_comparison(cv), _comparison(holdout, "holdout")) == expected
+
+
+def _save(directory: Path, record: pd.DataFrame) -> Path:
+    directory.mkdir()
+    record.to_parquet(directory / "molecules.parquet", index=False)
+    (directory / "run.json").write_text(json.dumps({"settings": {"main.DENOVO": True}}))
+    return directory
+
+
+def test_main_reports_the_verdict_and_saves_it(tmp_path, capsys):
+    """The command prints the verdict and saves its report in the candidate's run directory"""
+    record = _record()
+    moved = _moved(record, record.index[record["reciprocal_rank"] == 0.0][:120], 1.0)
+    baseline, candidate = _save(tmp_path / "baseline", record), _save(tmp_path / "candidate", moved)
+    assert main([str(baseline), str(candidate)]) == 0
+    output = capsys.readouterr().out
+    assert "Verdict: IMPROVED" in output
+    assert (candidate / "vs-baseline.txt").read_text() == output
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
