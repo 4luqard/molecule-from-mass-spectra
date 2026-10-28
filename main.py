@@ -1819,8 +1819,7 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
         console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
     console.log(f"Holdout MRR@25: {ranks['holdout'].mean():.4f}")
     console.log(f"{TEST_LIKE} MRR@25: {ranks[TEST_LIKE_SPLIT].mean():.4f}")
-    console.log(f"{TEST_LIKE}, every spectrum of theirs out of train, MRR@25: "
-                f"{ranks[TEST_LIKE_NOVEL_SPLIT].mean():.4f}")
+    console.log(f"{TEST_LIKE}, none in train, MRR@25: {ranks[TEST_LIKE_NOVEL_SPLIT].mean():.4f}")
     cache.save()
     run_dir = run_dir or RUNS_DIR / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{_code_key()[:8]}"
     _save_run(run_dir, _molecule_records(train, sources, libraries, ranks))
