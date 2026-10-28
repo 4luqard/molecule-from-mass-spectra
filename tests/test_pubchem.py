@@ -17,6 +17,14 @@ PUBCHEM_DIR = Path(parent_dir) / "data" / "external" / main.PUBCHEM_DATASET  # t
 PROTON = 1.007276452321  # Da, what an [M+H]+ ion weighs more than its molecule
 
 
+@pytest.fixture(autouse=True)
+def documentation_alone(monkeypatch):
+    """main ranking PubChem structures by their documentation alone, as these tests were written for; the bonus
+    and the penalty have tests of their own"""
+    monkeypatch.setattr(main, "PUBCHEM_NP_BONUS", 0.0)
+    monkeypatch.setattr(main, "PUBCHEM_SEEN_PENALTY", 0.0)
+
+
 @pytest.fixture(scope="module")
 def delta():
     """The dataset's version-4 supplement, in the layout of every part main reads"""

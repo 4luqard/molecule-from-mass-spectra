@@ -129,7 +129,8 @@ CODE_FILES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "de
 N_JOBS = min(4, os.cpu_count() or 1)  # leave the same bound locally and on Kaggle
 PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candidate ranking
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
-ANALOGS = True  # shortlist library molecules as parents of analogs gaining or losing _groups(), ranked by cosine
+ANALOGS = False  # shortlist library molecules as parents of analogs gaining or losing _groups(), ranked by cosine;
+# off since PubChem guesses lead: without analogs and de novo guesses, novel loses 2 molecules of 250 (not proven)
 ANALOGS_MERGED = TOP_K  # analogs ranked among the library molecules by cosine; later ones take free places only
 ANALOGS_BELOW = 0.7  # best library cosine under which analogs merge; from it, every analog takes free places only
 ANALOG_GROUPS = "base"  # groups analogs gain or lose: "base", SUBSTITUENTS; "more", MORE_SUBSTITUENTS too
@@ -138,7 +139,7 @@ ANALOG_TIES = "prior"  # how analogs tied on their parent's cosine are ordered: 
 # environments are among the library's molecules (_environment_prior)
 MORGAN_RADIUS = 2  # of the environments _environment_prior counts
 DENOVO_ANALOGS = True  # hand the analogs ANALOGS would rank to denovo.guesses, to be ranked as its candidates are
-DENOVO = True  # guess each molecule a few de novo molecules of its first formulas (denovo.py), placed by PLACEMENT
+DENOVO = False  # guess each molecule a few de novo molecules of its first formulas (denovo.py), placed by PLACEMENT
 PLACEMENT = "beaten_free"  # "beaten": right after the library guesses holding a copy of the molecule's spectrum (cosine
 # COPY_COSINE) when their best cosine beats the next library guess's, else in free places only; "confident": first
 # when the best library guess's cosine is below NOVEL_FIRST_BELOW, else right after it when their best cosine
@@ -164,8 +165,8 @@ PUBCHEM_PARTS = (  # file prefixes of each part's masses, offsets and SMILES, th
     ("growth_pc_", "growth_pc_"),  # 11,177 deposited since
 )
 PUBCHEM_PPM = 10.0  # ppm of a molecule's mass the PubChem structures guessed are within
-PUBCHEM_NP_BONUS = 0.0  # documentation a structure in COCONUT, LOTUS or NPAtlas gains, test molecules being natural
-# products
+PUBCHEM_NP_BONUS = 5.0  # documentation a structure in COCONUT, LOTUS or NPAtlas gains, test molecules being natural
+# products: 233 of the 234 enveda-np-examples answers the pool holds are in COCONUT, 9% of other train molecules
 PUBCHEM_BELOW = 0.7  # library cosine under which a library match yields its place to the PubChem guesses
 PUBCHEM_SEEN_PENALTY = 0.0  # documentation a structure the library holds loses unless its cosine reaches PUBCHEM_BELOW:
 # a molecule unlike its library spectra is likely not it, and test molecules without public spectra are in no library
