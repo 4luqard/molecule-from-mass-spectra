@@ -232,3 +232,6 @@ __marimo__/
 /logs/
 /docs/
 /CLAUDE.md
+
+# Per-molecule records of validation runs (main._validate), compared by scripts/compare_runs.py
+/runs/

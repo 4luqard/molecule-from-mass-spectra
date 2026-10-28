@@ -57,6 +57,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from functools import lru_cache, partial
 from itertools import repeat
 from pathlib import Path
@@ -111,6 +112,7 @@ READ_AHEAD = 1  # row groups decoded in a thread ahead of the one in use; a seco
 COPY_COSINE = 0.99  # spectra of a molecule this cosine-similar across libraries are copies of one record
 N_FOLDS = 3  # CV folds, run locally only
 VALIDATION_MOLECULES = 400  # molecules held out, and scored in each CV fold; scoring a whole fold takes hours
+RUNS_DIR = Path("runs")  # where _validate saves each run's per-molecule scores, which scripts/compare_runs.py tests
 N_JOBS = min(4, os.cpu_count() or 1)  # leave the same bound locally and on Kaggle
 PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candidate ranking
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
@@ -1480,7 +1482,24 @@ def _score(
     return float(np.average(scores, weights=[len(chunk) for chunk in chunks]))
 
 
-def _validation_score(
+def _reciprocal_ranks(guesses: dict[str, list[str]], answers: dict[str, str], memos: dict[str, dict]) -> pd.Series:
+    """Each molecule's score under the competition's metric: 1/rank of its first right guess, 0 if none is.
+
+    Scores the molecules one at a time, every RDKit call of the metric's read
+    from `memos`, so their mean is the metric's score of them all. _score of
+    the same guesses and answers fills the memos first.
+
+    Raises:
+        _Unmemoized: If a call the metric makes is missing from `memos`.
+    """
+    return pd.Series({
+        molecule_id: _memoized_score(pd.DataFrame({"molecule_id": [molecule_id], "smiles": [answer]}),
+                                     _submission({molecule_id: guesses[molecule_id]}), memos, compute=False)[0]
+        for molecule_id, answer in answers.items()
+    }, dtype=float)
+
+
+def _validation_ranks(
     train: pd.DataFrame,
     sources: np.ndarray,
     held_out: np.ndarray,
@@ -1492,10 +1511,11 @@ def _validation_score(
     model: CandidateRanker | None = None,
     chemistry_cache: ChemistryCache | None = None,
     novel_of: Callable | None = None,
-) -> float:
-    """The competition's score of guessing the `scored` sources from the spectra of sources not `held_out`.
+) -> pd.Series:
+    """The reciprocal rank of each `scored` source, guessed from the spectra of sources not `held_out`.
 
-    Each scored source is a molecule to guess from its spectra.
+    Each scored source is a molecule to guess from its spectra; the mean of
+    their reciprocal ranks is the competition's score of their guesses.
 
     Args:
         train: Every train spectrum, with TRAIN_COLUMNS.
@@ -1505,6 +1525,12 @@ def _validation_score(
         row_vectors: _vectors of train rows.
         memos: _score's memos of the metric's RDKit calls.
         novel_of: _novel_of's de novo guesses of the scored molecules; None guesses none.
+
+    Returns:
+        _reciprocal_ranks of the scored sources, by source.
+
+    Raises:
+        RuntimeError: If their mean is not the competition's score of them.
     """
     library = train[~np.isin(sources, held_out)]
     rows = np.flatnonzero(np.isin(sources, scored))
@@ -1518,7 +1544,85 @@ def _validation_score(
         guesses = _configured_guesses(train, library, spectra, row_vectors(rows), row_vectors,
                                      policy or {}, model, chemistry_cache)
     answers = spectra.groupby("molecule_id", sort=False)["normalized_smiles"].first().to_dict()
-    return _score(guesses, answers, memos, chemistry_cache)
+    score = _score(guesses, answers, memos, chemistry_cache)
+    ranks = _reciprocal_ranks(guesses, answers, memos)
+    if not np.isclose(ranks.mean(), score, rtol=0, atol=1e-12):
+        raise RuntimeError(f"Reciprocal ranks average {ranks.mean()}, but the metric scores them {score}")
+    return ranks
+
+
+def _local_modules() -> dict:
+    """This module, as "main", and every other module loaded from its directory, by name."""
+    directory = Path(__file__).resolve().parent
+    modules = {"main": sys.modules[__name__]}
+    for name, module in list(sys.modules.items()):
+        path = getattr(module, "__file__", None)
+        if name not in ("__main__", "main") and path and Path(path).resolve().parent == directory:
+            modules[name] = module
+    return dict(sorted(modules.items()))
+
+
+def _code_key() -> str:
+    """SHA-256 of the files of _local_modules, the code a validation run's scores come from."""
+    digest = hashlib.sha256()
+    for name, module in _local_modules().items():
+        digest.update(name.encode() + Path(module.__file__).read_bytes())
+    return digest.hexdigest()
+
+
+def _settings() -> dict[str, bool | int | float | str]:
+    """Upper-case constants of plain types of _local_modules, by "module.NAME", which a run's scores depend on."""
+    return {f"{name}.{key}": value for name, module in _local_modules().items() for key, value in vars(module).items()
+            if key.isupper() and isinstance(value, (bool, int, float, str))}
+
+
+def _molecule_records(
+    train: pd.DataFrame, sources: np.ndarray, libraries: np.ndarray, ranks: dict[str, pd.Series]
+) -> pd.DataFrame:
+    """One record per scored source: its split, answer and library, and its reciprocal rank.
+
+    Args:
+        train: Every train spectrum, with "inchikey14".
+        sources: _sources of every train spectrum.
+        libraries: Library of every train spectrum.
+        ranks: Each split's _validation_ranks, by split name.
+
+    Returns:
+        Columns "split", "molecule" (the source), "inchikey14" of its answer,
+        "library" holding most of its spectra (the first by name on a tie)
+        and "reciprocal_rank", in the order of `ranks`.
+    """
+    scored = np.concatenate([split_ranks.index.to_numpy() for split_ranks in ranks.values()])
+    rows = np.flatnonzero(np.isin(sources, scored))
+    spectra = pd.DataFrame({"molecule": sources[rows], "inchikey14": np.asarray(train["inchikey14"])[rows],
+                            "library": np.asarray(libraries)[rows]})
+    counts = spectra.groupby(["molecule", "library"]).size().rename("spectra").reset_index()
+    library = counts.sort_values(["molecule", "spectra", "library"], ascending=[True, False, True]).drop_duplicates(
+        "molecule").set_index("molecule")["library"]
+    answer = spectra.groupby("molecule")["inchikey14"].first()
+    return pd.concat([pd.DataFrame({
+        "split": split, "molecule": split_ranks.index.to_numpy(dtype=np.int64),
+        "inchikey14": answer.loc[split_ranks.index].to_numpy(), "library": library.loc[split_ranks.index].to_numpy(),
+        "reciprocal_rank": split_ranks.to_numpy(dtype=float),
+    }) for split, split_ranks in ranks.items()], ignore_index=True)
+
+
+def _save_run(directory: Path, records: pd.DataFrame) -> None:
+    """Saves a validation run's _molecule_records, with its scores, settings and code, to `directory`.
+
+    molecules.parquet holds the records; run.json each split's MRR@25 (the
+    mean of its reciprocal ranks), the CV's mean and standard deviation over
+    folds as _validate logs them, the run's _settings and its _code_key.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    records.to_parquet(directory / "molecules.parquet", index=False)
+    scores = records.groupby("split", sort=False)["reciprocal_rank"].mean()
+    folds = scores[scores.index.str.startswith("fold")]
+    if len(folds):
+        scores = pd.concat([scores, pd.Series({"cv": np.mean(folds), "cv_std": np.std(folds)})])
+    summary = {"created": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}", "code": _code_key(),
+               "settings": _settings(), "scores": {split: float(score) for split, score in scores.items()}}
+    (directory / "run.json").write_text(json.dumps(summary, indent=1) + "\n")
 
 
 def _denovo_rules(data_dir: Path, sources: np.ndarray, holdout: np.ndarray, folds: list[np.ndarray]):
@@ -1574,14 +1678,17 @@ def _cached_train_sources(data_dir: Path, train: pd.DataFrame) -> np.ndarray:
     return sources
 
 
-def _validate(data_dir: Path, train: pd.DataFrame) -> None:
-    """Logs the competition's score of each CV fold, their mean, and last the holdout's.
+def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) -> None:
+    """Logs the competition's score of each CV fold, their mean, and last the holdout's, and saves the run.
 
     Train is split by _sources, the holdout first. Each fold is guessed from
     the other folds and the holdout from all of them, so no score sees the
     spectra it guesses or copies of them. Copy groups have a versioned array
     cache; the metric's RDKit calls are memoized in cache.csv. With
     FITTED_RANKER, a frozen offline policy is scored on the holdout only.
+    Every scored molecule's reciprocal rank is saved by _save_run to
+    `run_dir`, by default a new directory of RUNS_DIR named by the time and
+    the code, for scripts/compare_runs.py to test one run against another.
     """
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
@@ -1594,24 +1701,30 @@ def _validate(data_dir: Path, train: pd.DataFrame) -> None:
     policy, model = _ranking_policy(data_dir) if FITTED_RANKER else ({}, None)
     learned = _denovo_rules(data_dir, sources, holdout, folds) if DENOVO and not FITTED_RANKER else None
     policy_path = Path(os.environ.get("RERANKER_POLICY", data_dir.parent / "cache/reranker/policy.json"))
+    ranks = {}
     with ChemistryCache(policy_path.parent / "chemistry.sqlite") if FITTED_RANKER else nullcontext() as chemistry_cache:
         if policy:
             # The saved model was fitted on development folds; scoring it on those folds would leak labels.
             console.log(f"Frozen policy; development results are in the offline training report. "
                         f"Selected CV MRR@25: {policy.get('selected_cv_mrr', 'see report')}")
         else:
-            scores = []
             for fold, fold_sources in enumerate(folds, 1):
                 held_out, scored = np.concatenate([holdout, fold_sources]), fold_sources[:VALIDATION_MOLECULES]
-                scores.append(_validation_score(train, sources, held_out, scored, row_vectors, memos,
-                                                chemistry_cache=chemistry_cache, novel_of=_novel_of(learned, fold - 1)))
-                console.log(f"Fold {fold}/{len(folds)} MRR@25: {scores[-1]:.4f}")
+                ranks[f"fold{fold}"] = _validation_ranks(
+                    train, sources, held_out, scored, row_vectors, memos, chemistry_cache=chemistry_cache,
+                    novel_of=_novel_of(learned, fold - 1))
+                console.log(f"Fold {fold}/{len(folds)} MRR@25: {ranks[f'fold{fold}'].mean():.4f}")
+            scores = [fold_ranks.mean() for fold_ranks in ranks.values()]
             console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
-        score = _validation_score(train, sources, holdout, holdout, row_vectors, memos,
-                                  policy=policy, model=model, chemistry_cache=chemistry_cache,
-                                  novel_of=_novel_of(learned, -1))
-        console.log(f"Holdout MRR@25: {score:.4f}")
+        ranks["holdout"] = _validation_ranks(train, sources, holdout, holdout, row_vectors, memos,
+                                             policy=policy, model=model, chemistry_cache=chemistry_cache,
+                                             novel_of=_novel_of(learned, -1))
+        console.log(f"Holdout MRR@25: {ranks['holdout'].mean():.4f}")
     cache.save()
+    libraries = pd.read_parquet(data_dir / "train.parquet", columns=["ingest_lib"], read_dictionary=["ingest_lib"])
+    run_dir = run_dir or RUNS_DIR / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{_code_key()[:8]}"
+    _save_run(run_dir, _molecule_records(train, sources, libraries["ingest_lib"].to_numpy(), ranks))
+    console.log(f"Saved every scored molecule's reciprocal rank to {run_dir}")
 
 
 def main() -> None:

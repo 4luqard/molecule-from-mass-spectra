@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Per-molecule records of validation runs, which scripts/compare_runs.py tests versions on."""
+import json
+import os
+import sys
+import types
+
+import numpy as np
+import pandas as pd
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import main
+from main import (
+    METRIC_MEMOS, SEED, VALIDATION_MOLECULES, _Unmemoized, _molecule_records, _reciprocal_ranks, _save_run, _score,
+    _splits,
+)
+
+GLUCOSE = "OCC1OC(O)C(O)C(O)C1O"
+FRUCTOSE = "O=C(CO)C(O)C(O)C(O)CO"
+INOSITOL = "OC1C(O)C(O)C(O)C(O)C1O"
+APIGENIN = "O=c1cc(-c2ccc(O)cc2)oc2cc(O)cc(O)c12"
+GENISTEIN = "O=c1c(-c2ccc(O)cc2)coc2cc(O)cc(O)c12"
+CREATININE = "CN1CC(=O)N=C1N"
+
+
+def _memos():
+    """Empty memos of the metric's RDKit calls, as on a first run"""
+    return {name: {} for name in METRIC_MEMOS}
+
+
+@pytest.fixture(scope="module")
+def scored():
+    """Glucose guessed second, apigenin first and creatinine missed, with the memos their _score filled"""
+    guesses = {"m_0014ef": [FRUCTOSE, GLUCOSE], "m_004d06": [APIGENIN, GENISTEIN], "m_005e53": [INOSITOL]}
+    answers = {"m_0014ef": GLUCOSE, "m_004d06": APIGENIN, "m_005e53": CREATININE}
+    memos = _memos()
+    return guesses, answers, memos, _score(guesses, answers, memos)
+
+
+def test_reciprocal_ranks_score_each_molecule(scored):
+    """Each molecule scores 1/rank of its first right guess, and 0 when none is right"""
+    guesses, answers, memos, _ = scored
+    ranks = _reciprocal_ranks(guesses, answers, memos)
+    assert ranks.to_dict() == {"m_0014ef": 0.5, "m_004d06": 1.0, "m_005e53": 0.0}
+
+
+def test_reciprocal_ranks_average_to_the_score(scored):
+    """The molecules' reciprocal ranks average to the competition's score of all of them"""
+    guesses, answers, memos, score = scored
+    assert _reciprocal_ranks(guesses, answers, memos).mean() == pytest.approx(score, abs=1e-12)
+
+
+def test_reciprocal_ranks_compute_nothing(scored):
+    """The ranks read the metric's RDKit calls from the memos _score filled, and refuse to make one missing"""
+    guesses, answers, _, _ = scored
+    with pytest.raises(_Unmemoized):
+        _reciprocal_ranks(guesses, answers, _memos())
+
+
+def test_molecule_records():
+    """A source's record holds its answer's InChIKey14 and the library holding most of its spectra, first by name"""
+    train = pd.DataFrame({"inchikey14": pd.Categorical(["AAAAAAAAAAAAAA"] * 2 + ["BBBBBBBBBBBBBB"]
+                                                       + ["CCCCCCCCCCCCCC"] * 3)})
+    sources = np.array([0, 0, 1, 2, 2, 2])
+    libraries = np.array(["riken", "gnps", "enveda-180", "riken", "gnps", "riken"])
+    ranks = {"fold1": pd.Series({0: 0.5, 1: 0.0}), "holdout": pd.Series({2: 1.0})}
+    assert _molecule_records(train, sources, libraries, ranks).to_dict("records") == [
+        {"split": "fold1", "molecule": 0, "inchikey14": "AAAAAAAAAAAAAA", "library": "gnps", "reciprocal_rank": 0.5},
+        {"split": "fold1", "molecule": 1, "inchikey14": "BBBBBBBBBBBBBB", "library": "enveda-180",
+         "reciprocal_rank": 0.0},
+        {"split": "holdout", "molecule": 2, "inchikey14": "CCCCCCCCCCCCCC", "library": "riken", "reciprocal_rank": 1.0},
+    ]
+
+
+def test_save_run(tmp_path):
+    """A run saves its records as they are, and its scores, settings and code beside them"""
+    records = pd.DataFrame({
+        "split": ["fold1", "fold1", "fold2", "holdout"], "molecule": [0, 1, 2, 3],
+        "inchikey14": ["AAAAAAAAAAAAAA", "BBBBBBBBBBBBBB", "CCCCCCCCCCCCCC", "DDDDDDDDDDDDDD"],
+        "library": ["gnps", "riken", "gnps", "enveda-180"], "reciprocal_rank": [1.0, 0.0, 0.5, 0.25],
+    })
+    _save_run(tmp_path / "run", records)
+    pd.testing.assert_frame_equal(pd.read_parquet(tmp_path / "run" / "molecules.parquet"), records)
+    summary = json.loads((tmp_path / "run" / "run.json").read_text())
+    assert summary["scores"] == {"fold1": 0.5, "fold2": 0.5, "cv": 0.5, "cv_std": 0.0, "holdout": 0.25}
+    assert summary["settings"]["main.DENOVO"] == main.DENOVO
+    assert summary["settings"]["main.PLACEMENT"] == main.PLACEMENT
+    assert len(summary["code"]) == 64
+
+
+class _Cache:
+    """Stands in for the gitignored cache.py's GlobalCache, saving nothing"""
+    def __init__(self):
+        self.cache = {}
+
+    def save(self):
+        pass
+
+
+def test_validate_saves_every_split(tmp_path, monkeypatch):
+    """_validate saves the reciprocal rank of every molecule each CV fold and the holdout score"""
+    sources = np.repeat(np.arange(1_300), 2)
+    train = pd.DataFrame({"inchikey14": pd.Categorical([f"K{source:013d}" for source in sources])})
+    pd.DataFrame({"ingest_lib": np.where(sources % 2, "gnps", "enveda-180")}).to_parquet(tmp_path / "train.parquet")
+    monkeypatch.setattr(main, "DENOVO", False)
+    monkeypatch.setattr(main, "FITTED_RANKER", False)
+    monkeypatch.setattr(main, "_train_vectors", lambda data_dir: None)
+    monkeypatch.setattr(main, "_cached_train_sources", lambda data_dir, train: sources)
+    monkeypatch.setattr(main, "_validation_ranks",
+                        lambda train, sources, held_out, scored, *args, **kwargs: pd.Series(scored % 3 / 2, scored))
+    monkeypatch.setitem(sys.modules, "cache", types.SimpleNamespace(GlobalCache=_Cache))
+    main._validate(tmp_path, train, tmp_path / "run")
+    records = pd.read_parquet(tmp_path / "run" / "molecules.parquet")
+    holdout, folds = _splits(sources, np.random.default_rng(SEED))
+    expected = {"holdout": holdout} | {f"fold{k}": fold[:VALIDATION_MOLECULES] for k, fold in enumerate(folds, 1)}
+    assert {split: sorted(group.molecule) for split, group in records.groupby("split")} == {
+        split: sorted(molecules) for split, molecules in expected.items()}
+    np.testing.assert_allclose(records.reciprocal_rank, records.molecule % 3 / 2)
+    assert (records.library == np.where(records.molecule % 2, "gnps", "enveda-180")).all()
+    assert (records.inchikey14 == [f"K{molecule:013d}" for molecule in records.molecule]).all()
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
