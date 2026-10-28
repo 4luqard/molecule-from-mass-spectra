@@ -47,6 +47,8 @@ OUTPUT_FILES = r"^runs/|\.log$"  # the output a run's records need, leaving the 
 POLL_SECONDS = 10
 STATUS_FAILURES = 10  # consecutive failed status checks after which the wait gives up
 MAX_WAIT_SECONDS = 2 * 3600  # a run still going after this long is left to finish on its own
+DOWNLOAD_ATTEMPTS = 6  # tries at downloading a finished run's output, which Kaggle may serve a 502 for at first
+DOWNLOAD_PAUSE_SECONDS = 15
 LABEL = re.compile(r"[A-Za-z0-9_.-]+")
 CACHE = b'''"""Stands in for the gitignored local cache.py: GlobalCache's dictionary, pickled in the working directory."""
 import os
@@ -259,6 +261,22 @@ def wait(kernel: str) -> str:
             return status.stdout.strip()
 
 
+def download(kernel: str, output: Path) -> None:
+    """Downloads the records and log of the kernel's last run into `output`, retrying while Kaggle fails to serve them.
+
+    Raises:
+        RuntimeError: If every one of DOWNLOAD_ATTEMPTS fails.
+    """
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        fetched = subprocess.run(["kaggle", "kernels", "output", kernel, "-p", str(output), "--file-pattern",
+                                  OUTPUT_FILES, "--page-size", "200"], capture_output=True, text=True)
+        if not fetched.returncode:
+            return
+        log(f"Downloading {kernel}'s output failed ({attempt}/{DOWNLOAD_ATTEMPTS}): {fetched.stderr.strip()[-200:]}")
+        time.sleep(DOWNLOAD_PAUSE_SECONDS)
+    raise RuntimeError(f"Could not download {kernel}'s output; collect it once Kaggle serves it")
+
+
 def collect(output: Path, runs_dir: Path, stamp: str, notes: dict[str, dict]) -> tuple[list[Path], list[str]]:
     """Moves each run's record from a kernel's output to runs_dir/<stamp>-<label>/, noting its provenance.
 
@@ -308,8 +326,7 @@ def main(argv: list[str] | None = None) -> int:
     log(f"Pushed version {version} of {args.kernel}; waiting for its run")
     status = wait(args.kernel)
     with tempfile.TemporaryDirectory() as output:
-        subprocess.run(["kaggle", "kernels", "output", args.kernel, "-p", output, "--file-pattern", OUTPUT_FILES,
-                        "--page-size", "200"], check=True, stdout=subprocess.DEVNULL)
+        download(args.kernel, Path(output))
         collected, missing = collect(Path(output), RUNS_DIR, stamp, notes)
         if missing:
             RUNS_DIR.mkdir(exist_ok=True)

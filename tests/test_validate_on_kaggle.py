@@ -135,6 +135,22 @@ def test_apply_settings():
         apply_settings({"DENOV0": False})
 
 
+def test_download_retries_while_kaggle_fails_to_serve_the_output(tmp_path, monkeypatch):
+    """A 502 right after a run ends is retried; only repeated failures give up"""
+    import scripts.validate_on_kaggle as runner
+
+    replies = iter([1, 1, 0])
+    calls = []
+    monkeypatch.setattr(runner.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(runner.subprocess, "run", lambda command, **kwargs: calls.append(command) or subprocess.CompletedProcess(
+        command, next(replies), "", "502 Server Error: Bad Gateway"))
+    runner.download("owner/slug", tmp_path)
+    assert len(calls) == 3 and calls[0][:4] == ["kaggle", "kernels", "output", "owner/slug"]
+    replies = iter([1] * runner.DOWNLOAD_ATTEMPTS)
+    with pytest.raises(RuntimeError, match="Could not download"):
+        runner.download("owner/slug", tmp_path)
+
+
 def test_collect_moves_records_and_notes_their_provenance(tmp_path):
     """Each run's record moves to the runs directory, its run.json noting where its code came from"""
     output, runs_dir = tmp_path / "output", tmp_path / "runs"
