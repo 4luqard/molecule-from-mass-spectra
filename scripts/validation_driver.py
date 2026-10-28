@@ -15,6 +15,7 @@ from pathlib import Path
 
 RAW = Path("/tmp/raw")  # the competition's files linked where main expects data/raw/; its store goes to /tmp/cache/
 SOURCES = Path("train_sources.npy.xz")
+PROCESSES = 4  # splits scored at once unless a run sets main.VALIDATION_PROCESSES: Kaggle's 30 GB hold them all
 
 
 def apply_settings(settings: dict) -> None:
@@ -44,6 +45,8 @@ def run(label: str, settings: dict) -> None:
 
     import main
 
+    if hasattr(main, "VALIDATION_PROCESSES"):  # versions before it scored the splits in turn
+        main.VALIDATION_PROCESSES = PROCESSES
     apply_settings(settings)
     sources = np.load(io.BytesIO(lzma.decompress(SOURCES.read_bytes())))
     main._cached_train_sources = lambda data_dir, train: sources  # the copy groups cached locally

@@ -113,6 +113,9 @@ COPY_COSINE = 0.99  # spectra of a molecule this cosine-similar across libraries
 N_FOLDS = 3  # CV folds, run locally only
 VALIDATION_MOLECULES = 400  # molecules held out, and scored in each CV fold; scoring a whole fold takes hours
 RUNS_DIR = Path("runs")  # where _validate saves each run's per-molecule scores, which scripts/compare_runs.py tests
+VALIDATION_PROCESSES = 1  # splits _validate scores at once, each in a forked process: Kaggle's 30 GB hold 4
+CODE_FILES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denovo.py", "formula_from_mass.py",
+              "formula_from_spectrum.py", "formula_lists.py", "formula_scoring.py")  # what a validation run can run
 N_JOBS = min(4, os.cpu_count() or 1)  # leave the same bound locally and on Kaggle
 PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candidate ranking
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
@@ -1551,6 +1554,38 @@ def _validation_ranks(
     return ranks
 
 
+_FORKED: tuple[dict[str, Callable], dict[str, dict]] | None = None  # _run_jobs' jobs and memos, inherited by forks
+
+
+def _forked_job(name: str) -> tuple:
+    """Runs one of _FORKED's jobs in a forked process: its result, and the memos it added, in insertion order."""
+    jobs, memos = _FORKED
+    known = {memo: len(values) for memo, values in memos.items()}
+    result = jobs[name]()
+    return result, {memo: dict(list(values.items())[known[memo]:]) for memo, values in memos.items()}
+
+
+def _run_jobs(jobs: dict[str, Callable], memos: dict[str, dict], processes: int) -> dict:
+    """Each job's result, by name: the jobs run here in turn, or `processes` at a time in forked processes.
+
+    A forked job reads a copy of everything, `memos` included, so the memos
+    it adds come back with its result and join `memos` here.
+    """
+    if processes <= 1 or len(jobs) <= 1:
+        return {name: job() for name, job in jobs.items()}
+    global _FORKED
+    _FORKED = (jobs, memos)
+    try:
+        with ProcessPoolExecutor(min(processes, len(jobs)), mp_context=multiprocessing.get_context("fork")) as pool:
+            done = dict(zip(jobs, pool.map(_forked_job, jobs)))
+    finally:
+        _FORKED = None
+    for _, added in done.values():
+        for memo, values in added.items():
+            memos[memo].update(values)
+    return {name: result for name, (result, _) in done.items()}
+
+
 def _local_modules() -> dict:
     """This module, as "main", and every other module loaded from its directory, by name."""
     directory = Path(__file__).resolve().parent
@@ -1563,10 +1598,11 @@ def _local_modules() -> dict:
 
 
 def _code_key() -> str:
-    """SHA-256 of the files of _local_modules, the code a validation run's scores come from."""
-    digest = hashlib.sha256()
-    for name, module in _local_modules().items():
-        digest.update(name.encode() + Path(module.__file__).read_bytes())
+    """SHA-256 of CODE_FILES, the code a validation run's scores come from, whichever modules the run loads."""
+    directory, digest = Path(__file__).resolve().parent, hashlib.sha256()
+    for name in CODE_FILES:
+        if (directory / name).is_file():
+            digest.update(name.encode() + (directory / name).read_bytes())
     return digest.hexdigest()
 
 
@@ -1686,6 +1722,7 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     spectra it guesses or copies of them. Copy groups have a versioned array
     cache; the metric's RDKit calls are memoized in cache.csv. With
     FITTED_RANKER, a frozen offline policy is scored on the holdout only.
+    VALIDATION_PROCESSES splits are scored at once, in forked processes.
     Every scored molecule's reciprocal rank is saved by _save_run to
     `run_dir`, by default a new directory of RUNS_DIR named by the time and
     the code, for scripts/compare_runs.py to test one run against another.
@@ -1701,7 +1738,7 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     policy, model = _ranking_policy(data_dir) if FITTED_RANKER else ({}, None)
     learned = _denovo_rules(data_dir, sources, holdout, folds) if DENOVO and not FITTED_RANKER else None
     policy_path = Path(os.environ.get("RERANKER_POLICY", data_dir.parent / "cache/reranker/policy.json"))
-    ranks = {}
+    jobs = {}
     with ChemistryCache(policy_path.parent / "chemistry.sqlite") if FITTED_RANKER else nullcontext() as chemistry_cache:
         if policy:
             # The saved model was fitted on development folds; scoring it on those folds would leak labels.
@@ -1710,16 +1747,19 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
         else:
             for fold, fold_sources in enumerate(folds, 1):
                 held_out, scored = np.concatenate([holdout, fold_sources]), fold_sources[:VALIDATION_MOLECULES]
-                ranks[f"fold{fold}"] = _validation_ranks(
-                    train, sources, held_out, scored, row_vectors, memos, chemistry_cache=chemistry_cache,
-                    novel_of=_novel_of(learned, fold - 1))
-                console.log(f"Fold {fold}/{len(folds)} MRR@25: {ranks[f'fold{fold}'].mean():.4f}")
-            scores = [fold_ranks.mean() for fold_ranks in ranks.values()]
-            console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
-        ranks["holdout"] = _validation_ranks(train, sources, holdout, holdout, row_vectors, memos,
-                                             policy=policy, model=model, chemistry_cache=chemistry_cache,
-                                             novel_of=_novel_of(learned, -1))
-        console.log(f"Holdout MRR@25: {ranks['holdout'].mean():.4f}")
+                jobs[f"fold{fold}"] = partial(_validation_ranks, train, sources, held_out, scored, row_vectors, memos,
+                                              chemistry_cache=chemistry_cache, novel_of=_novel_of(learned, fold - 1))
+        jobs["holdout"] = partial(_validation_ranks, train, sources, holdout, holdout, row_vectors, memos,
+                                  policy=policy, model=model, chemistry_cache=chemistry_cache,
+                                  novel_of=_novel_of(learned, -1))
+        # A forked process cannot share the chemistry cache's SQLite connection.
+        ranks = _run_jobs(jobs, memos, VALIDATION_PROCESSES if chemistry_cache is None else 1)
+    scores = [split_ranks.mean() for split, split_ranks in ranks.items() if split != "holdout"]
+    for fold, score in enumerate(scores, 1):
+        console.log(f"Fold {fold}/{len(folds)} MRR@25: {score:.4f}")
+    if scores:
+        console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
+    console.log(f"Holdout MRR@25: {ranks['holdout'].mean():.4f}")
     cache.save()
     libraries = pd.read_parquet(data_dir / "train.parquet", columns=["ingest_lib"], read_dictionary=["ingest_lib"])
     run_dir = run_dir or RUNS_DIR / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{_code_key()[:8]}"

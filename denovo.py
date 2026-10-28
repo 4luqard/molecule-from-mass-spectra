@@ -23,6 +23,8 @@ fragment tolerances, genuineness and keep margins from their calibration
 molecules (formula_scoring's), the halves from their molecules. The holdout
 is guessed from all folds and test from all of train.
 """
+import hashlib
+import pickle
 import time
 from dataclasses import dataclass
 from multiprocessing import get_context
@@ -30,7 +32,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from rdkit import Chem, RDLogger
+from rdkit import Chem, RDLogger, rdBase
 from scipy import sparse
 
 import formula_from_mass as ffm
@@ -188,15 +190,40 @@ def halves_of(molecules: np.ndarray, smiles: list[str]) -> Halves:
                   masses=matrix @ ffm.ELEMENT_MASSES)
 
 
+def _halves_key(molecules: np.ndarray, smiles: list[str]) -> str:
+    """What halves_of of the molecules and their SMILES depends on: them, the code of this module and of
+    formula_from_mass, the element masses formula keys weigh, and RDKit's version."""
+    digest = hashlib.sha256()
+    for part in (Path(__file__).read_bytes(), Path(ffm.__file__).read_bytes(), ffm.ELEMENT_MASSES.tobytes(),
+                 rdBase.rdkitVersion.encode(), np.asarray(molecules, np.int64).tobytes(), "\n".join(smiles).encode()):
+        digest.update(part)
+    return digest.hexdigest()
+
+
 def halves(data: ffm.TrainData, data_dir: Path) -> Halves:
-    """halves_of every train molecule, each from its first train row's SMILES."""
+    """halves_of every train molecule, each from its first train row's SMILES.
+
+    Splitting takes over a minute, so its output is kept in cache/halves/
+    next to data_dir by its _halves_key, which any change to what it depends
+    on changes.
+    """
     started = time.time()
     first = pd.Series(np.arange(len(data.molecule_codes))).groupby(data.molecule_codes).first()
     first = first[first.index >= 0]
     smiles = pd.read_parquet(data_dir / "train.parquet", columns=["normalized_smiles"])["normalized_smiles"]
-    out = halves_of(first.index.to_numpy(), smiles.to_numpy()[first.to_numpy()].tolist())
+    molecules, texts = first.index.to_numpy(), smiles.to_numpy()[first.to_numpy()].tolist()
+    path = data_dir.parent / "cache" / "halves" / f"{_halves_key(molecules, texts)}.pickle"
+    cached = path.is_file()
+    if cached:
+        out = pickle.loads(path.read_bytes())
+    else:
+        out = halves_of(molecules, texts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_bytes(pickle.dumps(out, protocol=pickle.HIGHEST_PROTOCOL))
+        temporary.replace(path)
     _log(f"Split {len(first):,} train molecules into {len(out.head):,} pairs of {len(out.smiles):,} halves "
-         f"in {time.time() - started:.0f} s")
+         f"in {time.time() - started:.0f} s" + (f", read from {path.parent}" if cached else ""))
     return out
 
 

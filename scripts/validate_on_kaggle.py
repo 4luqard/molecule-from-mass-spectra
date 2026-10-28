@@ -38,8 +38,14 @@ MODULES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denov
 RECORDS = b"def _save_run("  # what a main.py saving per-molecule records defines
 KERNEL_DIR = REPO_ROOT / "build" / "validation"
 RUNS_DIR = REPO_ROOT / "runs"
+INPUT_DIR = Path("/kaggle/input")  # where Kaggle mounts the kernel's last output, holding its warm caches
+HALVES_DIR = Path("/tmp/cache/halves")  # where denovo.halves keeps its splits, data/raw/ being /tmp/raw/ on Kaggle
+CACHE_DIR = "validation-cache"  # the output directory keeping warm caches for the next run
+HALVES_KEPT = 3  # newest splits into halves kept, one per version of their code
+OUTPUT_FILES = r"^runs/|\.log$"  # the output a run's records need, leaving the caches on Kaggle
 POLL_SECONDS = 30
 STATUS_FAILURES = 10  # consecutive failed status checks after which the wait gives up
+MAX_WAIT_SECONDS = 2 * 3600  # a run still going after this long is left to finish on its own
 LABEL = re.compile(r"[A-Za-z0-9_.-]+")
 CACHE = b'''"""Stands in for the gitignored local cache.py: GlobalCache's dictionary, pickled in the working directory."""
 import os
@@ -143,12 +149,14 @@ def _cell(source: str) -> dict:
     return {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": source}
 
 
-def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL) -> None:
+def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL, reuse: bool = False) -> None:
     """Writes the notebook validating `runs` and its Kaggle metadata to kernel_dir.
 
     Its first cell restores each run's modules into code/<label>/, the
-    driver, the stand-in for cache.py and the train `sources`; the next runs
-    the driver once per run; the last leaves only runs/ and the log.
+    driver, the stand-in for cache.py and the train `sources`, and, with
+    `reuse`, the warm caches the kernel's last output kept: the metric's
+    memos and denovo's splits into halves. The next cell runs the driver
+    once per run; the last leaves only runs/, the log and those caches.
     """
     blobs, layouts = {}, {}
 
@@ -171,6 +179,14 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
         "for _name, _key in _files.items():\n"
         "    Path(_name).write_bytes(lzma.decompress(base64.b64decode(_blobs[_key])))\n"
         f"Path('train_sources.npy.xz').write_bytes(base64.b64decode({base64.b64encode(lzma.compress(sources.read_bytes())).decode('ascii')!r}))\n"
+        "\n# The warm caches the kernel's last output kept, if any.\n"
+        "import shutil\n\n"
+        f"for _kept in Path({str(INPUT_DIR)!r}).rglob({CACHE_DIR!r}):\n"
+        "    if (_kept / 'metric_memos.pickle').is_file():\n"
+        "        shutil.copyfile(_kept / 'metric_memos.pickle', 'cache.pickle')\n"
+        f"    Path({str(HALVES_DIR)!r}).mkdir(parents=True, exist_ok=True)\n"
+        "    for _halves in (_kept / 'halves').glob('*.pickle'):\n"
+        f"        shutil.copyfile(_halves, Path({str(HALVES_DIR)!r}, _halves.name))\n"
     )
     settings = json.dumps({run.label: run.settings for run in runs})
     validate = (
@@ -182,10 +198,16 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
         "    print(f'{_label}: exit {_code} after {time.time() - _started:.0f} s', flush=True)\n"
     )
     cleanup = (
-        "# Leave only the records and the log as output.\n"
+        "# Leave only the records, the log and the warm caches for the next run as output.\n"
         "import shutil\nfrom pathlib import Path\n\n"
+        f"Path({CACHE_DIR!r}, 'halves').mkdir(parents=True, exist_ok=True)\n"
+        "if Path('cache.pickle').is_file():\n"
+        f"    shutil.move('cache.pickle', Path({CACHE_DIR!r}, 'metric_memos.pickle'))\n"
+        f"for _halves in sorted(Path({str(HALVES_DIR)!r}).glob('*.pickle'), key=lambda path: path.stat().st_mtime)"
+        f"[-{HALVES_KEPT}:]:\n"
+        f"    shutil.copyfile(_halves, Path({CACHE_DIR!r}, 'halves', _halves.name))\n"
         "shutil.rmtree('code', ignore_errors=True)\n"
-        "for _name in ('driver.py', 'cache.py', 'cache.pickle', 'train_sources.npy.xz'):\n"
+        "for _name in ('driver.py', 'cache.py', 'train_sources.npy.xz'):\n"
         "    Path(_name).unlink(missing_ok=True)\n"
     )
     notebook = {"cells": [_cell(restore), _cell(validate), _cell(cleanup)],
@@ -197,7 +219,7 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
     metadata = {"id": kernel, "title": kernel.split("/")[-1], "code_file": "validation.ipynb", "language": "python",
                 "kernel_type": "notebook", "is_private": True, "enable_gpu": False, "enable_tpu": False,
                 "enable_internet": False, "dataset_sources": [RDKIT_WHEELS], "competition_sources": [COMPETITION],
-                "kernel_sources": [], "model_sources": []}
+                "kernel_sources": [kernel] if reuse else [], "model_sources": []}
     (kernel_dir / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
@@ -211,9 +233,15 @@ def push(kernel_dir: Path) -> int:
 
 
 def wait(kernel: str) -> str:
-    """Polls the kernel's latest version until its run ends, logging its status; returns the last one."""
-    failures = 0
+    """Polls the kernel's latest version until its run ends, logging its status; returns the last one.
+
+    Raises:
+        TimeoutError: If the run goes on past MAX_WAIT_SECONDS.
+    """
+    failures, deadline = 0, time.time() + MAX_WAIT_SECONDS
     while True:
+        if time.time() > deadline:
+            raise TimeoutError(f"{kernel} still runs after {MAX_WAIT_SECONDS} s; collect its output once it ends")
         time.sleep(POLL_SECONDS)
         status = subprocess.run(["kaggle", "kernels", "status", kernel], capture_output=True, text=True)
         if status.returncode:
@@ -266,8 +294,9 @@ def main(argv: list[str] | None = None) -> int:
     if len({run.label for run in args.runs}) != len(args.runs):
         parser.error("every run needs its own label")
     notes = {run.label: provenance(run) for run in args.runs}
-    stage(args.runs, KERNEL_DIR, train_sources(), args.kernel)
-    log(f"Staged {', '.join(notes)} in {KERNEL_DIR}")
+    reuse = subprocess.run(["kaggle", "kernels", "status", args.kernel], capture_output=True).returncode == 0
+    stage(args.runs, KERNEL_DIR, train_sources(), args.kernel, reuse)
+    log(f"Staged {', '.join(notes)} in {KERNEL_DIR}" + (", reading the warm caches of its last run" if reuse else ""))
     if args.stage_only:
         return 0
     stamp = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
@@ -275,8 +304,8 @@ def main(argv: list[str] | None = None) -> int:
     log(f"Pushed version {version} of {args.kernel}; waiting for its run")
     status = wait(args.kernel)
     with tempfile.TemporaryDirectory() as output:
-        subprocess.run(["kaggle", "kernels", "output", args.kernel, "-p", output], check=True,
-                       stdout=subprocess.DEVNULL)
+        subprocess.run(["kaggle", "kernels", "output", args.kernel, "-p", output, "--file-pattern", OUTPUT_FILES,
+                        "--page-size", "200"], check=True, stdout=subprocess.DEVNULL)
         collected, missing = collect(Path(output), RUNS_DIR, stamp, notes)
         if missing:
             RUNS_DIR.mkdir(exist_ok=True)

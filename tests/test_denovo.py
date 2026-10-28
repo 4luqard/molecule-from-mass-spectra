@@ -2,6 +2,7 @@
 """The de novo guess's parts: halves, the pair picked for a formula and the predicted spectrum."""
 import os
 import sys
+import types
 
 import numpy as np
 import pandas as pd
@@ -47,6 +48,26 @@ def test_halves_join_back_into_their_molecule():
             assert _inchikey14(denovo.join(head, tail)) == _inchikey14(smiles)
             assert (np.add(denovo.half_counts(head), denovo.half_counts(tail)) == _counts(smiles)).all()
     assert len(denovo.splits(LINKED[3])) == 2  # a urea cuts on either side of its carbonyl
+
+
+def test_halves_are_cached_by_the_molecules_they_split(tmp_path, monkeypatch):
+    """A second split of the same train molecules reads the first's from cache/halves/; other SMILES split anew"""
+    data_dir = tmp_path / "raw"
+    data_dir.mkdir()
+    pd.DataFrame({"normalized_smiles": LINKED + LIBRARY}).to_parquet(data_dir / "train.parquet")
+    data = types.SimpleNamespace(molecule_codes=np.arange(len(LINKED + LIBRARY)))
+    first = denovo.halves(data, data_dir)
+    splits = []
+    monkeypatch.setattr(denovo, "halves_of", lambda *args: splits.append(args) or first)
+    again = denovo.halves(data, data_dir)
+    assert not splits
+    assert again.smiles.tolist() == first.smiles.tolist()
+    np.testing.assert_array_equal(again.head, first.head)
+    np.testing.assert_array_equal(again.counts, first.counts)
+    pd.DataFrame({"normalized_smiles": LIBRARY + LINKED}).to_parquet(data_dir / "train.parquet")
+    denovo.halves(data, data_dir)
+    assert len(splits) == 1
+    assert len(list((tmp_path / "cache/halves").glob("*.pickle"))) == 2
 
 
 def test_skips_ring_amides():

@@ -175,6 +175,22 @@ def test_the_cv_decides_and_the_holdout_can_only_object(cv, holdout, expected):
     assert verdict(_comparison(cv), _comparison(holdout, "holdout")) == expected
 
 
+@pytest.mark.parametrize("baseline, candidate, expected", [
+    ({"settings": {"main.DENOVO": False}, "commit": "abc", "code": "1"},
+     {"settings": {"main.DENOVO": True, "denovo.GUESSES": 1}, "commit": "abc", "code": "2"},
+     ["main.DENOVO False -> True"]),
+    ({"settings": {}, "commit": "abc", "code": "1"}, {"settings": {}, "commit": "def", "code": "2"},
+     ["code abc -> def"]),
+    ({"settings": {}, "commit": "abc-dirty", "code": "1"}, {"settings": {}, "commit": "abc-dirty", "code": "2"},
+     ["code abc-dirty -> abc-dirty"]),
+    ({"settings": {}, "code": "1"}, {"settings": {}, "code": "1"}, []),
+])
+def test_changes_name_what_differs(baseline, candidate, expected):
+    """Settings both runs read and differ are named, and code unless both ran one clean commit"""
+    from scripts.compare_runs import _changes
+    assert _changes(baseline, candidate) == expected
+
+
 def _save(directory: Path, record: pd.DataFrame) -> Path:
     directory.mkdir()
     record.to_parquet(directory / "molecules.parquet", index=False)

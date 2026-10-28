@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import types
+from functools import partial
 
 import numpy as np
 import pandas as pd
@@ -90,6 +91,25 @@ def test_save_run(tmp_path):
     assert len(summary["code"]) == 64
 
 
+def _job(name: str, memos: dict[str, dict]) -> pd.Series:
+    """A split's ranks, memoizing one result per split as a scoring would"""
+    memos["canonicalize_smiles_to_ik14"][f"S{name}"] = f"K{name}"
+    return pd.Series({name: float(len(name))})
+
+
+@pytest.mark.parametrize("processes", [1, 3])
+def test_run_jobs_returns_every_result_and_memo(processes):
+    """Jobs run in turn or in forked processes give the same results, and the memos they add reach the parent"""
+    memos = {"canonicalize_smiles_to_ik14": {"known": "KNOWN"}, "heavy_atom_composition": {}}
+    jobs = {name: partial(_job, name, memos) for name in ("fold1", "fold2", "holdout")}
+    results = main._run_jobs(jobs, memos, processes)
+    assert list(results) == ["fold1", "fold2", "holdout"]
+    assert {name: ranks.to_dict() for name, ranks in results.items()} == {
+        "fold1": {"fold1": 5.0}, "fold2": {"fold2": 5.0}, "holdout": {"holdout": 7.0}}
+    assert memos["canonicalize_smiles_to_ik14"] == {
+        "known": "KNOWN", "Sfold1": "Kfold1", "Sfold2": "Kfold2", "Sholdout": "Kholdout"}
+
+
 class _Cache:
     """Stands in for the gitignored cache.py's GlobalCache, saving nothing"""
     def __init__(self):
@@ -99,13 +119,15 @@ class _Cache:
         pass
 
 
-def test_validate_saves_every_split(tmp_path, monkeypatch):
-    """_validate saves the reciprocal rank of every molecule each CV fold and the holdout score"""
+@pytest.mark.parametrize("processes", [1, 4])
+def test_validate_saves_every_split(tmp_path, monkeypatch, processes):
+    """_validate saves the reciprocal rank of every molecule each CV fold and the holdout score, in turn or at once"""
     sources = np.repeat(np.arange(1_300), 2)
     train = pd.DataFrame({"inchikey14": pd.Categorical([f"K{source:013d}" for source in sources])})
     pd.DataFrame({"ingest_lib": np.where(sources % 2, "gnps", "enveda-180")}).to_parquet(tmp_path / "train.parquet")
     monkeypatch.setattr(main, "DENOVO", False)
     monkeypatch.setattr(main, "FITTED_RANKER", False)
+    monkeypatch.setattr(main, "VALIDATION_PROCESSES", processes)
     monkeypatch.setattr(main, "_train_vectors", lambda data_dir: None)
     monkeypatch.setattr(main, "_cached_train_sources", lambda data_dir, train: sources)
     monkeypatch.setattr(main, "_validation_ranks",

@@ -175,14 +175,23 @@ def _row(result: Comparison, indent: int = 0) -> str:
             f"  {result.up:>4}  {result.down:>4}  {result.verdict}")
 
 
-def _settings_changed(baseline: dict, candidate: dict) -> list[str]:
-    """The settings and code that differ between two run.json summaries."""
+def _changes(baseline: dict, candidate: dict) -> list[str]:
+    """What differs between two run.json summaries: the settings both runs read, and their code."""
     before, after = baseline.get("settings", {}), candidate.get("settings", {})
-    changed = [f"{name} {before.get(name, '-')} -> {after.get(name, '-')}"
-               for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)]
-    if baseline.get("code") and candidate.get("code") and baseline["code"] != candidate["code"]:
-        changed.append("code differs")
+    changed = [f"{name} {before[name]} -> {after[name]}"
+               for name in sorted(before.keys() & after.keys()) if before[name] != after[name]]
+    commits = baseline.get("commit"), candidate.get("commit")
+    clean_and_same = commits[0] and commits[0] == commits[1] and not commits[0].endswith("-dirty")
+    if not clean_and_same and baseline.get("code") != candidate.get("code"):
+        changed.append(f"code {commits[0] or '?'} -> {commits[1] or '?'}")
     return changed
+
+
+def _origin(summary: dict) -> str:
+    """A run's commit and the settings it overrode, as run.json notes them."""
+    parts = [summary.get("commit", ""), ", ".join(f"{name}={value}"
+                                                 for name, value in summary.get("overrides", {}).items())]
+    return f"  ({'; '.join(part for part in parts if part)})" if any(parts) else ""
 
 
 def _describe(result: Comparison) -> str:
@@ -196,8 +205,9 @@ def report(baseline_run: Path, candidate_run: Path, lb_molecules: int = LB_MOLEC
     (baseline, baseline_summary), (candidate, candidate_summary) = load_run(baseline_run), load_run(candidate_run)
     pairs = paired(baseline, candidate)
     sizes = pairs.groupby("split", sort=False).size()
-    lines = [f"Baseline   {baseline_run}", f"Candidate  {candidate_run}"]
-    changed = _settings_changed(baseline_summary, candidate_summary)
+    lines = [f"Baseline   {baseline_run}{_origin(baseline_summary)}",
+             f"Candidate  {candidate_run}{_origin(candidate_summary)}"]
+    changed = _changes(baseline_summary, candidate_summary)
     lines += [f"Changed    {'; '.join(changed) if changed else 'nothing recorded'}",
               f"Both runs scored the same {len(pairs):,} molecules with the same answers: "
               + ", ".join(f"{split} {size}" for split, size in sizes.items()), "",
@@ -229,12 +239,17 @@ def report(baseline_run: Path, candidate_run: Path, lb_molecules: int = LB_MOLEC
         result = compare(close, OTHER_LIBRARIES)
         spread = 2 * lb_spread(close["change"].to_numpy(), lb_molecules)
         visible = abs(result.change) > spread
-        lines += [f"Closer to test, the {len(close):,} molecules of libraries other than {', '.join(UNLIKE_TEST)} "
-                  f"(CV and holdout): {result.verdict}, {_describe(result)}.",
-                  f"Leaderboard: {lb_molecules} test molecules changing as these did would show {result.change:+.4f}"
-                  f" +- {spread:.4f} (95%) by chance alone, which "
-                  + ("it can tell from no change." if visible else "it cannot tell from no change.")
-                  + " It shows 3 decimals and the public part scores only a share of the molecules."]
+        lines.append(f"Closer to test, the {len(close):,} molecules of libraries other than {', '.join(UNLIKE_TEST)} "
+                     f"(CV and holdout): {result.verdict}, {_describe(result)}.")
+        moved = scopes["CV" if cv else "holdout"].query("change != 0")
+        if decision in ("IMPROVED", "WORSE") and result.verdict != decision:
+            lines.append(f"{np.sum(moved['group'] != OTHER_LIBRARIES)} of the {len(moved)} molecules that moved are "
+                         f"{', '.join(UNLIKE_TEST)}'s, unlike the test set's natural products, so the leaderboard "
+                         f"may not show this change.")
+        lines.append(f"Leaderboard: {lb_molecules} test molecules changing as these did would show "
+                     f"{result.change:+.4f} +- {spread:.4f} (95%) by chance alone, which "
+                     + ("it can tell from no change." if visible else "it cannot tell from no change.")
+                     + " It shows 3 decimals and the public part scores only a share of the molecules.")
     return "\n".join(lines)
 
 

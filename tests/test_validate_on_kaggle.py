@@ -74,6 +74,51 @@ def test_stage_restores_every_run(tmp_path):
     assert '"DENOVO": false' in notebook["cells"][1]["source"]
 
 
+def _run_cell(source: str, working: Path) -> None:
+    subprocess.run([sys.executable, "-"], input=source, text=True, cwd=working, check=True)
+
+
+def test_caches_pass_from_one_run_to_the_next(tmp_path, monkeypatch):
+    """A run reads the memos and halves its kernel's last output kept, and keeps them, the newest halves, again"""
+    import scripts.validate_on_kaggle as runner
+
+    sources = tmp_path / "sources.npy"
+    np.save(sources, np.arange(3))
+    previous = tmp_path / "input/casmi26-validation/validation-cache"
+    (previous / "halves").mkdir(parents=True)
+    (previous / "metric_memos.pickle").write_bytes(b"memos")
+    (previous / "halves/old.pickle").write_bytes(b"old halves")
+    halves = tmp_path / "tmp-cache/halves"
+    monkeypatch.setattr(runner, "INPUT_DIR", tmp_path / "input")
+    monkeypatch.setattr(runner, "HALVES_DIR", halves)
+    kernel_dir = tmp_path / "kernel"
+    stage([parse_run("incumbent")], kernel_dir, sources, "owner/casmi26-validation", reuse=True)
+    assert json.loads((kernel_dir / "kernel-metadata.json").read_text())["kernel_sources"] == [
+        "owner/casmi26-validation"]
+    cells = [cell["source"] for cell in json.loads((kernel_dir / "validation.ipynb").read_text())["cells"]]
+    working = tmp_path / "working"
+    working.mkdir()
+    _run_cell(cells[0], working)
+    assert (working / "cache.pickle").read_bytes() == b"memos"
+    assert (halves / "old.pickle").read_bytes() == b"old halves"
+    for name in ("new1", "new2", "new3"):  # this run's splits, newer than the restored one
+        (halves / f"{name}.pickle").write_bytes(name.encode())
+    (working / "cache.pickle").write_bytes(b"more memos")
+    _run_cell(cells[2], working)
+    kept = working / "validation-cache"
+    assert (kept / "metric_memos.pickle").read_bytes() == b"more memos"
+    assert sorted(path.name for path in (kept / "halves").iterdir()) == ["new1.pickle", "new2.pickle", "new3.pickle"]
+    assert not (working / "code").exists() and not (working / "cache.pickle").exists()
+
+
+def test_first_run_reads_no_earlier_output(tmp_path):
+    """A kernel's first run has no earlier output to mount"""
+    sources = tmp_path / "sources.npy"
+    np.save(sources, np.arange(3))
+    stage([parse_run("incumbent")], tmp_path / "kernel", sources, "owner/slug", reuse=False)
+    assert json.loads((tmp_path / "kernel/kernel-metadata.json").read_text())["kernel_sources"] == []
+
+
 def test_apply_settings():
     """Settings override the constants of main or of the module they name, and must exist there"""
     denovo_was = main.DENOVO
