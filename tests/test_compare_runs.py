@@ -91,6 +91,16 @@ def test_a_few_moved_molecules_are_not_proven():
     assert result.verdict == "NOT PROVEN"
 
 
+def test_the_best_of_several_tries_must_clear_a_stricter_bar():
+    """6 equal gains prove a gain when they were the one try (p 1/32), not the best of 5 tries (bar 0.05/5)"""
+    record = _record()
+    pairs = _cv(paired(record, _moved(record, _cv_rows(record, 0.0, 6), 1.0)))
+    once, best_of_five = compare(pairs, "CV"), compare(pairs, "CV", alpha=ALPHA / 5)
+    assert once.p == best_of_five.p == pytest.approx(2 / 64)
+    assert (once.verdict, best_of_five.verdict) == ("IMPROVED", "NOT PROVEN")
+    assert best_of_five.low <= once.low and best_of_five.high >= once.high
+
+
 def test_sign_flips_are_enumerated_when_few_molecules_moved():
     """Of the 8 sign flips of changes 0.5, 0.5 and -0.25, 4 sum at least 0.75 away from 0"""
     assert sign_flip_p(np.array([0.5, 0.0, 0.5, 0.0, -0.25]), np.random.default_rng(0)) == 0.5

@@ -10,8 +10,10 @@ A scope is IMPROVED (or WORSE) when its interval excludes 0 and its p-value is u
 molecule moved, and NOT PROVEN otherwise. The CV decides; the holdout, read once a version is chosen, can only
 object (CONFLICT). The molecules of libraries unlike the test set (UNLIKE_TEST) are reported apart from the others,
 and from those others how far a leaderboard of LB_MOLECULES molecules would spread such a change by chance alone.
+A candidate chosen as the best of several tried against one baseline must clear ALPHA divided by their number
+(--tried), as the best of several chance changes looks better than any one of them.
 
-Usage: python3 scripts/compare_runs.py BASELINE_RUN CANDIDATE_RUN [--lb-molecules N]
+Usage: python3 scripts/compare_runs.py BASELINE_RUN CANDIDATE_RUN [--tried K] [--lb-molecules N]
 The report is printed and saved in the candidate's run directory as vs-<baseline run>.txt.
 """
 import argparse
@@ -43,11 +45,12 @@ class Comparison:
     molecules: int
     baseline: float
     candidate: float
-    low: float  # 95% interval of the change, from the paired bootstrap
+    low: float  # 1 - alpha interval of the change, from the paired bootstrap
     high: float
     p: float  # two-sided p-value of the paired sign-flip test
     up: int  # molecules the candidate ranks better
     down: int  # molecules it ranks worse
+    alpha: float = ALPHA  # the p-value under which, and the interval outside which, a change is proven
 
     @property
     def change(self) -> float:
@@ -57,9 +60,9 @@ class Comparison:
     def verdict(self) -> str:
         if not self.up and not self.down:
             return "NO CHANGE"
-        if self.p < ALPHA and self.low > 0:
+        if self.p < self.alpha and self.low > 0:
             return "IMPROVED"
-        if self.p < ALPHA and self.high < 0:
+        if self.p < self.alpha and self.high < 0:
             return "WORSE"
         return "NOT PROVEN"
 
@@ -142,13 +145,15 @@ def sign_flip_p(changes: np.ndarray, rng: np.random.Generator, flips: int = FLIP
     return (extreme + 1) / (flips + 1)
 
 
-def compare(pairs: pd.DataFrame, scope: str, *, resamples: int = RESAMPLES, flips: int = FLIPS) -> Comparison:
-    """The Comparison of the molecules of `pairs`, resampled within their splits."""
+def compare(pairs: pd.DataFrame, scope: str, *, alpha: float = ALPHA, resamples: int = RESAMPLES,
+            flips: int = FLIPS) -> Comparison:
+    """The Comparison of the molecules of `pairs`, resampled within their splits, its interval 1 - alpha wide."""
     changes = pairs["change"].to_numpy()
     rng = np.random.default_rng(SEED)
-    low, high = np.percentile(bootstrap_changes(changes, pairs["split"].to_numpy(), rng, resamples), [2.5, 97.5])
+    low, high = np.percentile(bootstrap_changes(changes, pairs["split"].to_numpy(), rng, resamples),
+                              [50 * alpha, 100 - 50 * alpha])
     return Comparison(scope, len(pairs), pairs["baseline"].mean(), pairs["candidate"].mean(), float(low), float(high),
-                      sign_flip_p(changes, rng, flips), int(np.sum(changes > 0)), int(np.sum(changes < 0)))
+                      sign_flip_p(changes, rng, flips), int(np.sum(changes > 0)), int(np.sum(changes < 0)), alpha)
 
 
 def verdict(cv: Comparison | None, holdout: Comparison | None) -> str:
@@ -169,10 +174,16 @@ def _p(p: float) -> str:
     return "<0.0001" if p < 0.0001 else f"{p:.4f}"
 
 
+def _width(alpha: float) -> str:
+    """An interval's coverage, as "95%"."""
+    return f"{100 * (1 - alpha):.3g}%"
+
+
 def _row(result: Comparison, indent: int = 0) -> str:
+    interval = f"[{result.low:+.4f}, {result.high:+.4f}]"
     return (f"{' ' * indent + result.scope:<30}{result.molecules:>9}  {result.baseline:8.4f}  {result.candidate:9.4f}"
-            f"  {result.change:+.4f}  [{result.low:+.4f}, {result.high:+.4f}]  {_p(result.p):>7}"
-            f"  {result.up:>4}  {result.down:>4}  {result.verdict}")
+            f"  {result.change:+.4f}  {interval:<20}  {_p(result.p):>7}  {result.up:>4}  {result.down:>4}"
+            f"  {result.verdict}")
 
 
 def _changes(baseline: dict, candidate: dict) -> list[str]:
@@ -196,12 +207,18 @@ def _origin(summary: dict) -> str:
 
 def _describe(result: Comparison) -> str:
     """A scope's change, its interval and p-value, and the molecules that moved."""
-    return (f"{result.change:+.4f} (95% interval {result.low:+.4f} to {result.high:+.4f}, p {_p(result.p)}; "
+    return (f"{result.change:+.4f} ({_width(result.alpha)} interval {result.low:+.4f} to {result.high:+.4f}, "
+            f"p {_p(result.p)}; "
             f"{result.up} molecules up, {result.down} down)")
 
 
-def report(baseline_run: Path, candidate_run: Path, lb_molecules: int = LB_MOLECULES) -> str:
-    """The comparison of two runs: every scope's change, the verdict, and how far the leaderboard spreads it."""
+def report(baseline_run: Path, candidate_run: Path, lb_molecules: int = LB_MOLECULES, tried: int = 1) -> str:
+    """The comparison of two runs: every scope's change, the verdict, and how far the leaderboard spreads it.
+
+    The candidate was the best of `tried` tried against the baseline, so
+    its every scope must clear ALPHA / tried.
+    """
+    alpha = ALPHA / tried
     (baseline, baseline_summary), (candidate, candidate_summary) = load_run(baseline_run), load_run(candidate_run)
     pairs = paired(baseline, candidate)
     sizes = pairs.groupby("split", sort=False).size()
@@ -210,23 +227,25 @@ def report(baseline_run: Path, candidate_run: Path, lb_molecules: int = LB_MOLEC
     changed = _changes(baseline_summary, candidate_summary)
     lines += [f"Changed    {'; '.join(changed) if changed else 'nothing recorded'}",
               f"Both runs scored the same {len(pairs):,} molecules with the same answers: "
-              + ", ".join(f"{split} {size}" for split, size in sizes.items()), "",
-              f"{'scope':<30}{'molecules':>9}  baseline  candidate   change  95% interval                p"
-              f"    up  down  verdict"]
+              + ", ".join(f"{split} {size}" for split, size in sizes.items())]
+    if tried > 1:
+        lines.append(f"Tried      {tried} candidates against this baseline, so each scope must clear p < {alpha:.4g}")
+    lines += ["", f"{'scope':<30}{'molecules':>9}  baseline  candidate   change  {_width(alpha) + ' interval':<20}"
+                  f"        p    up  down  verdict"]
     folds = pairs["split"].str.startswith("fold")
     scopes = {"CV": pairs[folds], "holdout": pairs[~folds]}
     results = {}
     for name, scope in scopes.items():
         if not len(scope):
             continue
-        results[name] = compare(scope, name)
+        results[name] = compare(scope, name, alpha=alpha)
         lines.append(_row(results[name]))
         parts = [(split, part) for split, part in scope.groupby("split", sort=False)] if name == "CV" else []
         parts += [(group, part) for group, part in scope.groupby("group", sort=True)]
-        lines += [_row(compare(part, label), indent=2) for label, part in parts]
+        lines += [_row(compare(part, label, alpha=alpha), indent=2) for label, part in parts]
     close = pairs[pairs["group"] == OTHER_LIBRARIES]
     if len(close):
-        lines.append(_row(compare(close, f"{OTHER_LIBRARIES}, all splits")))
+        lines.append(_row(compare(close, f"{OTHER_LIBRARIES}, all splits", alpha=alpha)))
     cv, holdout = results.get("CV"), results.get("holdout")
     decision = verdict(cv, holdout)
     decisive = cv or holdout
@@ -236,7 +255,7 @@ def report(baseline_run: Path, candidate_run: Path, lb_molecules: int = LB_MOLEC
             holdout.verdict, "proves nothing alone")
         lines.append(f"The holdout {holdout_says}: {_describe(holdout)}.")
     if len(close):
-        result = compare(close, OTHER_LIBRARIES)
+        result = compare(close, OTHER_LIBRARIES, alpha=alpha)
         spread = 2 * lb_spread(close["change"].to_numpy(), lb_molecules)
         visible = abs(result.change) > spread
         lines.append(f"Closer to test, the {len(close):,} molecules of libraries other than {', '.join(UNLIKE_TEST)} "
@@ -257,9 +276,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("baseline", type=Path, help="baseline run directory (or its molecules.parquet)")
     parser.add_argument("candidate", type=Path, help="candidate run directory (or its molecules.parquet)")
+    parser.add_argument("--tried", type=int, default=1,
+                        help="candidates tried against this baseline before choosing this one (default 1)")
     parser.add_argument("--lb-molecules", type=int, default=LB_MOLECULES, help="test molecules the leaderboard scores")
     args = parser.parse_args(argv)
-    text = report(args.baseline, args.candidate, args.lb_molecules)
+    if args.tried < 1:
+        parser.error("--tried counts the candidates tried, at least 1")
+    text = report(args.baseline, args.candidate, args.lb_molecules, args.tried)
     print(text)
     candidate_dir = args.candidate if args.candidate.is_dir() else args.candidate.parent
     baseline_dir = args.baseline if args.baseline.is_dir() else args.baseline.parent
