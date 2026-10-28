@@ -125,6 +125,7 @@ N_JOBS = min(4, os.cpu_count() or 1)  # leave the same bound locally and on Kagg
 PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candidate ranking
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
 ANALOGS = False  # shortlist library molecules as parents of analogs gaining or losing SUBSTITUENTS; off for now
+DENOVO_ANALOGS = True  # hand the analogs ANALOGS would rank to denovo.guesses, to be ranked as its candidates are
 DENOVO = True  # guess each molecule a few de novo molecules of its first formulas (denovo.py), placed by PLACEMENT
 PLACEMENT = "beaten"  # "beaten": right after the library guesses holding a copy of the molecule's spectrum (cosine
 # COPY_COSINE) when their best cosine beats the next library guess's, else in free places only; "confident": first
@@ -1007,6 +1008,33 @@ def _library_guesses(
             for molecule_id, scored in expanded.items()}
 
 
+def _analog_candidates(
+    library: pd.DataFrame, spectra: pd.DataFrame, queries: sparse.csr_matrix, row_vectors: RowVectors,
+    train: pd.DataFrame,
+) -> dict[str, list[str]]:
+    """Each molecule's first TOP_K analogs, as _library_guesses would rank them with ANALOGS: library molecules
+    a SUBSTITUENTS group from its mass, best by their spectra _transferred, made into their analogs.
+
+    Returns:
+        Each molecule's analogs' SMILES, best first; none for a molecule without a parent.
+    """
+    masses = _molecule_masses(library)
+    matchers = {(name, sign): [_molecule_mass_matcher(masses, _mass_shift((name, sign)))]
+                for name in SUBSTITUENTS for sign in (1, -1)}
+    by_molecule = spectra.groupby("molecule_id", sort=False)
+    shortlists = {
+        molecule_id: {modification: _shortlist(conditions, molecule_spectra)
+                      for modification, conditions in matchers.items()}
+        for molecule_id, molecule_spectra in _progress(by_molecule, "Shortlisting parents")
+    }
+    inchikey14 = train["inchikey14"].cat.codes.to_numpy()
+    ranked = _rank(row_vectors, inchikey14, queries, by_molecule.indices, shortlists, scored=True)
+    out = {molecule_id: [guess for guess, _, _ in _scored_distinct(train, ranking)]
+           for molecule_id, ranking in _progress(ranked.items(), "Making analogs")}
+    console.log(f"Made {sum(map(len, out.values())):,} analogs of {sum(map(bool, out.values())):,} molecules")
+    return out
+
+
 def _canonical_identity(smiles: str, cache: ChemistryCache | None = None) -> str | None:
     """The scorer's tautomer-canonical identity, optionally persisted between runs."""
     stored = cache.get("identity", smiles) if cache is not None else None
@@ -1298,7 +1326,9 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
     row_vectors = partial(_streamed_vectors, data_dir)
-    novel = _test_novel(data_dir, test, queries, row_vectors) if DENOVO and not FITTED_RANKER else None
+    extra = _analog_candidates(train, test, queries, row_vectors, train) \
+        if DENOVO and DENOVO_ANALOGS and not FITTED_RANKER else None
+    novel = _test_novel(data_dir, test, queries, row_vectors, extra) if DENOVO and not FITTED_RANKER else None
     if FITTED_RANKER:
         policy, model = _ranking_policy(data_dir)
         chemistry_directory = Path(os.environ.get("RERANKER_POLICY", "data/cache/reranker/policy.json")).parent
@@ -1310,8 +1340,8 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
 
 
-def _test_novel(data_dir: Path, test: pd.DataFrame, queries: sparse.csr_matrix, row_vectors: RowVectors
-                ) -> dict[str, list[tuple[str, float]]]:
+def _test_novel(data_dir: Path, test: pd.DataFrame, queries: sparse.csr_matrix, row_vectors: RowVectors,
+                extra: dict[str, list[str]] | None = None) -> dict[str, list[tuple[str, float]]]:
     """denovo.guesses of the test molecules, guessed from all of train."""
     import denovo
     import formula_from_mass as ffm
@@ -1326,7 +1356,7 @@ def _test_novel(data_dir: Path, test: pd.DataFrame, queries: sparse.csr_matrix, 
                            fs.Peaks(peaks.rows + first, peaks.mzs, peaks.intensities, peaks.offsets))
     rows = first + np.arange(len(meta))
     return denovo.guesses(learned, ffm.QUERY_FOLD, rows, queries, test.groupby("molecule_id", sort=False).indices,
-                          dict(zip(data.sources[rows], meta["molecule_id"])), row_vectors)
+                          dict(zip(data.sources[rows], meta["molecule_id"])), row_vectors, extra)
 
 
 # ---- Validation ----
@@ -1568,7 +1598,9 @@ def _validation_ranks(
     console.log(f"Guessing {len(scored):,} molecules ({len(rows):,} spectra) from {len(library):,} train spectra")
     if chemistry_cache is None:
         queries = row_vectors(rows)
-        novel = novel_of(rows, spectra, queries, row_vectors) if novel_of is not None else None
+        extra = _analog_candidates(library, spectra, queries, row_vectors, train) \
+            if novel_of is not None and DENOVO_ANALOGS else None
+        novel = novel_of(rows, spectra, queries, row_vectors, extra) if novel_of is not None else None
         guesses = _legacy_guesses(train, library, spectra, queries, row_vectors, novel)
     else:
         guesses = _configured_guesses(train, library, spectra, row_vectors(rows), row_vectors,
@@ -1718,10 +1750,11 @@ def _novel_of(learned, fold: int) -> Callable | None:
         return None
     import denovo
 
-    def novel(rows: np.ndarray, spectra: pd.DataFrame, queries: sparse.csr_matrix, row_vectors: RowVectors) -> dict:
+    def novel(rows: np.ndarray, spectra: pd.DataFrame, queries: sparse.csr_matrix, row_vectors: RowVectors,
+              extra: dict | None = None) -> dict:
         by_molecule = spectra.groupby("molecule_id", sort=False).indices
         return denovo.guesses(learned, fold, rows, queries, by_molecule, {source: source for source in by_molecule},
-                              row_vectors)
+                              row_vectors, extra)
     return novel
 
 
