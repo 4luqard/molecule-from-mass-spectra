@@ -439,6 +439,14 @@ def learn(data_dir: Path, data: ffm.TrainData, folds: tuple[int, ...], guessed_r
         query_peaks: Peaks of the query rows, already read.
     """
     started = time.time()
+    path = (_cache_dir(data_dir) / "learned" / f"{_learned_key(data, folds, guessed_rows)}.pickle"
+            if query_peaks is None else None)
+    if path is not None and path.is_file():
+        libraries, policies, lists, ions, rules = pickle.loads(path.read_bytes())
+        fl.set_adducts(data.train["adduct"].cat.categories)  # what fl.fit sets, its hypotheses refer to them
+        peaks = _peaks(data_dir, data, ions, guessed_rows, query_peaks)
+        _log(f"Read the de novo rules of folds {list(folds)} from {path.parent} in {time.time() - started:.0f} s")
+        return Learned(data, libraries, policies, lists, ions, peaks, rules)
     halves_ = halves(data, data_dir)  # first: its processes fork before any thread starts
     cv = np.arange(main.N_FOLDS)
     library_rows = {fold: np.flatnonzero((data.folds >= 0) & (data.folds != fold)) if fold in cv
@@ -456,13 +464,7 @@ def learn(data_dir: Path, data: ffm.TrainData, folds: tuple[int, ...], guessed_r
     _log(f"Formula rules of folds {sorted(libraries)} in {time.time() - started:.0f} s")
     ions = fsc._reading_ions(data.train["adduct"].cat.categories)
     calibration_rows, _ = fsc._scored_rows(data, ions)
-    peaks = fsc._read_peaks(data_dir, np.union1d(calibration_rows, guessed_rows), data.mz,
-                            cache=_cache_dir(data_dir) / "peaks")  # the same rows each validation run
-    if query_peaks is not None:
-        peaks = fs.Peaks(np.concatenate([peaks.rows, query_peaks.rows]),
-                         np.concatenate([peaks.mzs, query_peaks.mzs]),
-                         np.concatenate([peaks.intensities, query_peaks.intensities]),
-                         np.concatenate([peaks.offsets[:-1], peaks.offsets[-1] + query_peaks.offsets]))
+    peaks = _peaks(data_dir, data, ions, guessed_rows, query_peaks)
     adduct_codes = data.train["adduct"].cat.codes.to_numpy()
     positive = data.train["ionization_mode"].to_numpy().astype(str) == "positive"
     single = np.array([fs._ion(adduct) is not None and fs._ion(adduct)[0] == 1
@@ -488,8 +490,52 @@ def learn(data_dir: Path, data: ffm.TrainData, folds: tuple[int, ...], guessed_r
         rules[fold] = Rules(tolerances, genuine_table, fsc._margins(calibrated["gap"]),
                             blocks(halves_, library_molecules[library_molecules >= 0]),
                             holders(halves_, spectra_of), spectra_of)
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_bytes(pickle.dumps((libraries, policies, lists, ions, rules), protocol=pickle.HIGHEST_PROTOCOL))
+        temporary.replace(path)
+        _log(f"Kept the de novo rules in {path.parent}, {path.stat().st_size / 1e6:.0f} MB")
     _log(f"Learned the de novo rules of folds {list(folds)} in {time.time() - started:.0f} s")
     return Learned(data, libraries, policies, lists, ions, peaks, rules)
+
+
+def _peaks(data_dir: Path, data: ffm.TrainData, ions, guessed_rows: np.ndarray, query_peaks: fs.Peaks | None
+           ) -> fs.Peaks:
+    """The peaks learn reads: of the calibration rows and `guessed_rows`, then the query rows'."""
+    calibration_rows, _ = fsc._scored_rows(data, ions)
+    peaks = fsc._read_peaks(data_dir, np.union1d(calibration_rows, guessed_rows), data.mz,
+                            cache=_cache_dir(data_dir) / "peaks")  # the same rows each validation run
+    if query_peaks is not None:
+        peaks = fs.Peaks(np.concatenate([peaks.rows, query_peaks.rows]),
+                         np.concatenate([peaks.mzs, query_peaks.mzs]),
+                         np.concatenate([peaks.intensities, query_peaks.intensities]),
+                         np.concatenate([peaks.offsets[:-1], peaks.offsets[-1] + query_peaks.offsets]))
+    return peaks
+
+
+LEARN_FREE = {"GUESSES", "FORMULAS", "SPLITS", "ISOMERS", "EVIDENCE_PEAKS", "EVIDENCE_PPM", "EVIDENCE_FLOOR",
+              "LINK_WEIGHT", "BOND_WEIGHT", "PRECURSOR_WEIGHT", "PROFILE_MARGIN"}  # constants only guesses reads
+
+
+def _learned_key(data: ffm.TrainData, folds: tuple[int, ...], guessed_rows: np.ndarray) -> str:
+    """What learn's rules depend on: its code and the formula modules', the constants they read, and the train
+    data's sources, folds and molecules, the folds learned and the rows guessed."""
+    digest = hashlib.sha256()
+    for part in (Rules, Learned, learn, _peaks, halves, halves_of, blocks, holders, splits, _side, half_counts,
+                 main._formula_mass, main._molecule_mass, main._dots, main._vectors):
+        digest.update(inspect.getsource(part).encode())
+    for module in (ffm, fs, fl, fsc):
+        digest.update(Path(module.__file__).read_bytes())
+        digest.update(repr(sorted((key, value) for key, value in vars(module).items() if key.isupper()
+                                  and isinstance(value, (bool, int, float, str)))).encode())
+    digest.update(repr(sorted((key, value) for key, value in globals().items() if key.isupper() and key[0] != "_"
+                              and key not in LEARN_FREE and isinstance(value, (bool, int, float, str, dict)))).encode())
+    digest.update(repr((main.BIN_WIDTH, main.ELECTRON_MASS, main.MONOISOTOPIC_MASSES, main.MZ_TOLERANCE_PCT,
+                        main.N_BINS, main.N_FOLDS, main.SEED, rdBase.rdkitVersion, folds, len(data.train))).encode())
+    for array in (data.sources, data.folds, data.molecule_codes, guessed_rows):
+        digest.update(np.ascontiguousarray(array).tobytes())
+    return digest.hexdigest()
 
 
 def ranked_formulas(learned: Learned, fold: int, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

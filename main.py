@@ -12,8 +12,11 @@ are shortlisted by each condition separately and the lists merged:
 With ANALOGS, analogs of train molecules that would have that mass with one
 of the SUBSTITUENTS gained or lost in place of a hydrogen rank among them, by
 spectra predicted from those molecules' by fixed transfer, half of each peak
-moved by the substituent's mass. A molecule with no guess gets TOP_K random
-train molecules instead.
+moved by the substituent's mass; only when no library molecule's cosine
+reaches ANALOGS_BELOW, else in the places the library leaves free. Analogs
+tied on their parent's cosine are ordered by ANALOG_TIES, by default by how
+common their Morgan environments are among the library's molecules. A
+molecule with no guess gets TOP_K random train molecules instead.
 
 With DENOVO, each molecule also gets a few de novo guesses (denovo.py):
 molecules of its first candidate formulas, each made of two halves of
@@ -50,6 +53,7 @@ import json
 import mmap
 import multiprocessing
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -94,7 +98,7 @@ import rdkit
 if rdkit.__version__ != "2026.03.3":
     raise RuntimeError("RDKit is already imported with another version; restart with rdkit==2026.3.3")
 from rdkit import Chem, RDLogger
-from rdkit.Chem import rdMolDescriptors
+from rdkit.Chem import rdFingerprintGenerator, rdMolDescriptors
 
 from reranker import Candidate, CandidateRanker, ChemistryCache, Evidence, canonical_key, rank_candidates
 from spectral_features import modified_cosines
@@ -117,6 +121,7 @@ TEST_LIKE = "enveda-np-examples"  # "the closest library to the test set": commo
 TEST_LIKE_SPLIT = "np"  # the validation split of TEST_LIKE's molecules, held out of every library as the holdout is
 TEST_LIKE_NOVEL_SPLIT = "novel"  # TEST_LIKE's molecules again, every source of theirs out of every library and de novo
 # rule: like test molecules in no public library, they can only be found de novo
+ANALOG_CACHE: Path | None = None  # where _analog_rankings keeps its rankings between runs; _validate sets it
 RUNS_DIR = Path("runs")  # where _validate saves each run's per-molecule scores, which scripts/compare_runs.py tests
 VALIDATION_PROCESSES = 1  # splits _validate scores at once, each in a forked process: Kaggle's 30 GB hold 4
 CODE_FILES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denovo.py", "formula_from_mass.py",
@@ -124,7 +129,14 @@ CODE_FILES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "de
 N_JOBS = min(4, os.cpu_count() or 1)  # leave the same bound locally and on Kaggle
 PARENT_LIMIT = 50  # analog parent/transformation pairs considered before candidate ranking
 FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of by spectral cosine alone
-ANALOGS = False  # shortlist library molecules as parents of analogs gaining or losing SUBSTITUENTS; off for now
+ANALOGS = True  # shortlist library molecules as parents of analogs gaining or losing _groups(), ranked by cosine
+ANALOGS_MERGED = TOP_K  # analogs ranked among the library molecules by cosine; later ones take free places only
+ANALOGS_BELOW = 0.7  # best library cosine under which analogs merge; from it, every analog takes free places only
+ANALOG_GROUPS = "base"  # groups analogs gain or lose: "base", SUBSTITUENTS; "more", MORE_SUBSTITUENTS too
+ANALOG_TIES = "prior"  # how analogs tied on their parent's cosine are ordered: "none", in the order they are made;
+# "predicted", by the cosine of the spectrum denovo.guesses predicts them; "prior", by how common their Morgan
+# environments are among the library's molecules (_environment_prior)
+MORGAN_RADIUS = 2  # of the environments _environment_prior counts
 DENOVO_ANALOGS = True  # hand the analogs ANALOGS would rank to denovo.guesses, to be ranked as its candidates are
 DENOVO = True  # guess each molecule a few de novo molecules of its first formulas (denovo.py), placed by PLACEMENT
 PLACEMENT = "beaten_free"  # "beaten": right after the library guesses holding a copy of the molecule's spectrum (cosine
@@ -163,6 +175,12 @@ SUBSTITUENTS = {  # groups an analog gains or loses in place of a hydrogen, as S
     "formyl": "C=O", "ethyl": "CC", "prenyl": "CC=C(C)C", "chloro": "Cl", "bromo": "Br", "fluoro": "F",
     "sulfo": "S(=O)(=O)O", "phospho": "P(=O)(O)O", "hexosyl": "C1OC(CO)C(O)C(O)C1O", "sulfanyl": "S",
     "nitro": "[N+](=O)[O-]", "cyano": "C#N",
+}
+MORE_SUBSTITUENTS = {  # natural products' sugars, acyl and terpenyl groups, gained or lost with ANALOG_GROUPS "more"
+    "deoxyhexosyl": "C1OC(C)C(O)C(O)C1O", "pentosyl": "C1OCC(O)C(O)C1O", "glucuronosyl": "C1OC(C(=O)O)C(O)C(O)C1O",
+    "malonyl": "C(=O)CC(=O)O", "galloyl": "C(=O)c1cc(O)c(O)c(O)c1", "coumaroyl": "C(=O)C=Cc1ccc(O)cc1",
+    "caffeoyl": "C(=O)C=Cc1ccc(O)c(O)c1", "feruloyl": "C(=O)C=Cc1ccc(O)c(OC)c1", "geranyl": "CC=C(C)CCC=C(C)C",
+    "hydroxymethyl": "CO",
 }
 SIGNS = {"+": 1, "-": -1}
 ELEMENT = re.compile(r"([A-Z][a-z]?)(\d*)")  # an element and its count in a formula, like "Cl", "2" in "C6H4Cl2"
@@ -470,7 +488,12 @@ def _molecule_mass(adduct: str, mz: float) -> float:
 
 # ---- Analogs ----
 
-Modification = tuple[str, int]  # a SUBSTITUENTS name, and +1 if an analog gains that group or -1 if it loses it
+Modification = tuple[str, int]  # a _groups() name, and +1 if an analog gains that group or -1 if it loses it
+
+
+def _groups() -> dict[str, str]:
+    """The groups analogs gain or lose, by name, as ANALOG_GROUPS says: SUBSTITUENTS, and MORE_SUBSTITUENTS too."""
+    return SUBSTITUENTS if ANALOG_GROUPS == "base" else {**SUBSTITUENTS, **MORE_SUBSTITUENTS}
 
 
 @lru_cache(maxsize=128)
@@ -489,7 +512,7 @@ def _mass_shift(modification: Modification | None) -> float:
     if modification is None:
         return 0.0
     name, sign = modification
-    return sign * _substituent_mass(SUBSTITUENTS[name])
+    return sign * _substituent_mass(_groups()[name])
 
 
 def _gained(parent: Chem.Mol, group: Chem.Mol) -> Iterator[tuple[Chem.RWMol, int]]:
@@ -537,7 +560,7 @@ def _analogs(smiles: str, modification: Modification) -> Iterator[tuple[str, str
         the atoms it is modified at; none for SMILES RDKit cannot parse.
     """
     name, sign = modification
-    parent, group = Chem.MolFromSmiles(smiles), Chem.MolFromSmiles(SUBSTITUENTS[name])
+    parent, group = Chem.MolFromSmiles(smiles), Chem.MolFromSmiles(_groups()[name])
     if parent is None:
         return
     seen = set()
@@ -608,7 +631,7 @@ def _matchers(train: pd.DataFrame) -> dict[Modification | None, list[Matcher]]:
     """
     masses = _molecule_masses(train)
     matchers = {None: [_precursor_mz_matcher(train), _molecule_mass_matcher(masses)]}
-    for name in SUBSTITUENTS if ANALOGS else ():
+    for name in _groups() if ANALOGS else ():
         for sign in (1, -1):
             matchers[name, sign] = [_molecule_mass_matcher(masses, _mass_shift((name, sign)))]
     return matchers
@@ -853,19 +876,37 @@ def _scored_distinct(train: pd.DataFrame, ranking: Ranking) -> list[tuple[str, s
 
     Each ranked row is a candidate as it is, or its analogs as the
     modification with it says, in the order _analogs makes them; analogs
-    are only made until TOP_K candidates are drawn.
+    are only made until TOP_K candidates are drawn. Only the first
+    ANALOGS_MERGED analogs rank by their cosine, and none when a library
+    molecule's reaches ANALOGS_BELOW; the others follow every library
+    molecule, but for those that are ranked library molecules, which keep
+    their own places.
 
     Returns:
         Each candidate's SMILES, InChIKey14 and the cosine its row ranked by, best first.
     """
     smiles, inchikey14 = train["normalized_smiles"], train["inchikey14"]
-    guesses = {}  # the first SMILES of each InChIKey14, and its row's cosine
+    guesses, later = {}, {}  # the first SMILES of each InChIKey14, and its row's cosine; analogs past the merged
+    merged = 0  # analogs among guesses
+    library = {inchikey14.iat[row] for row, modification, _ in ranking if modification is None}
+    best = next((score for _, modification, score in ranking if modification is None), 0.0)
+    limit = ANALOGS_MERGED if best < ANALOGS_BELOW else 0
     for row, modification, score in ranking:
+        if modification is not None and len(later) == TOP_K:
+            continue
         for guess, key in _candidates(smiles.iat[row], inchikey14.iat[row], modification):
-            guesses.setdefault(key, (guess, score))
+            if key in guesses or key in later:
+                continue
+            if modification is not None and merged >= limit:
+                if len(later) < TOP_K and key not in library:
+                    later[key] = (guess, score)
+                continue
+            guesses[key] = (guess, score)
+            merged += modification is not None
             if len(guesses) == TOP_K:
                 return [(guess, key, score) for key, (guess, score) in guesses.items()]
-    return [(guess, key, score) for key, (guess, score) in guesses.items()]
+    out = [(guess, key, score) for key, (guess, score) in guesses.items()]
+    return (out + [(guess, key, score) for key, (guess, score) in later.items()])[:TOP_K]
 
 
 @lru_cache(maxsize=65_536)
@@ -968,6 +1009,18 @@ def _legacy_guesses(
         Each molecule's TOP_K guessed SMILES, best first.
     """
     made = _library_guesses(train, library, spectra, queries, row_vectors)
+    if ANALOGS and ANALOG_TIES != "none":
+        library_keys = set(library["inchikey14"].astype(str).unique())
+        if ANALOG_TIES == "predicted":
+            order = {molecule_id: dict(made_) for molecule_id, made_ in (novel or {}).items()}
+            of = lambda molecule_id, smiles: order.get(molecule_id, {}).get(smiles, -1.0)
+        else:
+            prior = _environment_prior(train, library)
+            of = lambda molecule_id, smiles: prior(smiles)
+        for molecule_id, (smiles, scored) in made.items():
+            if scored:
+                scored = _broken_ties(scored, library_keys, partial(of, molecule_id))
+                made[molecule_id] = ([guess for guess, _, _ in scored], scored)
     guesses = {molecule_id: _placed(smiles, scored, (novel or {}).get(molecule_id))
                for molecule_id, (smiles, scored) in made.items()}
     fallbacks = sum(not scored for _, scored in made.values())
@@ -981,6 +1034,76 @@ def _legacy_guesses(
     return guesses
 
 
+def _broken_ties(scored: list[tuple[str, str, float]], library_keys: set, of: Callable[[str], float]
+                 ) -> list[tuple[str, str, float]]:
+    """_scored_distinct's guesses with each run of analogs tied on their cosine ordered by `of` their SMILES,
+    highest first, in place otherwise; a library molecule (by InChIKey14) never moves."""
+    out, start = list(scored), 0
+    while start < len(out):
+        stop = start + 1
+        while (stop < len(out) and out[stop][2] == out[start][2] and out[start][1] not in library_keys
+               and out[stop][1] not in library_keys):
+            stop += 1
+        if stop - start > 1:
+            out[start:stop] = sorted(out[start:stop], key=lambda guess: -of(guess[0]))
+        start = stop
+    return out
+
+
+_MORGAN = None  # (each train molecule's Morgan environments as a molecules x environments matrix, their columns)
+
+
+def _morgan_ids(smiles: str) -> list[int]:
+    """The ids of a molecule's Morgan environments of radius MORGAN_RADIUS; none if RDKit cannot read it."""
+    molecule = Chem.MolFromSmiles(smiles)
+    if molecule is None:
+        return []
+    generator = rdFingerprintGenerator.GetMorganGenerator(radius=MORGAN_RADIUS)
+    return list(generator.GetSparseCountFingerprint(molecule).GetNonzeroElements())
+
+
+def _morgan_chunk(smiles: list[str]) -> list[list[int]]:
+    return [_morgan_ids(text) for text in smiles]
+
+
+def _train_morgan(train: pd.DataFrame) -> tuple[sparse.csr_matrix, dict]:
+    """_MORGAN, made once: each InChIKey14's environments, from its first train SMILES, on N_JOBS processes."""
+    global _MORGAN
+    if _MORGAN is None:
+        first = pd.Series(np.arange(len(train))).groupby(train["inchikey14"].cat.codes.to_numpy()).first()
+        first = first[first.index >= 0]
+        texts = train["normalized_smiles"].astype(str).to_numpy()[first.to_numpy()].tolist()
+        chunks = [texts[start:start + 2_000] for start in range(0, len(texts), 2_000)]
+        with multiprocessing.get_context("fork").Pool(N_JOBS) as pool:
+            found = [ids for chunk in pool.map(_morgan_chunk, chunks) for ids in chunk]
+        by_code = [[] for _ in train["inchikey14"].cat.categories]  # a molecule without a row holds none
+        for code, ids in zip(first.index, found):
+            by_code[code] = ids
+        columns = {}
+        indices = [columns.setdefault(i, len(columns)) for ids in by_code for i in ids]
+        indptr = np.concatenate([[0], np.cumsum([len(ids) for ids in by_code])])
+        _MORGAN = (sparse.csr_matrix((np.ones(len(indices), np.float32), indices, indptr),
+                                     shape=(len(by_code), len(columns))), columns)
+        console.log(f"Read {len(columns):,} Morgan environments of {len(first):,} train molecules")
+    return _MORGAN
+
+
+def _environment_prior(train: pd.DataFrame, library: pd.DataFrame) -> Callable[[str], float]:
+    """How likely a molecule's Morgan environments are among the library's molecules: the sum over its
+    environments of the log share of library molecules holding each, one added to every count."""
+    matrix, columns = _train_morgan(train)
+    held = np.unique(library["inchikey14"].cat.codes.to_numpy())
+    held = held[held >= 0]
+    counts = np.asarray(matrix[held].sum(axis=0)).ravel()
+    logs = np.log((counts + 1) / (len(held) + 1))
+    unseen = float(np.log(1 / (len(held) + 1)))
+
+    @lru_cache(maxsize=None)
+    def prior(smiles: str) -> float:
+        return float(sum(logs[columns[i]] if i in columns else unseen for i in _morgan_ids(smiles)))
+    return prior
+
+
 def _library_guesses(
     train: pd.DataFrame, library: pd.DataFrame, spectra: pd.DataFrame, queries: sparse.csr_matrix,
     row_vectors: RowVectors,
@@ -992,7 +1115,7 @@ def _library_guesses(
         matches' or else random library molecules'; and its library matches
         as _scored_distinct gives them.
     """
-    matchers = _matchers(library)
+    matchers = {None: _matchers(library)[None]}  # the analogs' parents come ranked from _analog_rankings
     by_molecule = spectra.groupby("molecule_id", sort=False)
     shortlists = {
         molecule_id: {
@@ -1002,6 +1125,10 @@ def _library_guesses(
     }
     inchikey14 = train["inchikey14"].cat.codes.to_numpy()
     ranked = _rank(row_vectors, inchikey14, queries, by_molecule.indices, shortlists, scored=True)
+    if ANALOGS:  # as _molecule_ranking ranks them together: by cosine, a library molecule first on a tie
+        parents = _analog_rankings(library, spectra, queries, row_vectors, train)
+        ranked = {molecule_id: sorted(ranking + parents[molecule_id], key=lambda item: -item[2])
+                  for molecule_id, ranking in ranked.items()}
     expanded = {
         molecule_id: _scored_distinct(train, ranking)
         for molecule_id, ranking in _progress(ranked.items(), "Expanding")
@@ -1010,6 +1137,65 @@ def _library_guesses(
     rng = np.random.default_rng(SEED)
     return {molecule_id: ([guess for guess, _, _ in scored] or _random_molecules(molecules, rng), scored)
             for molecule_id, scored in expanded.items()}
+
+
+ANALOG_CODE = ("_analog_rankings", "_groups", "_molecule_masses", "_molecule_mass_matcher", "_within_tolerance",
+               "_sorted", "_molecule_mass", "_formula_mass", "_substituent_mass", "_mass_shift", "_shortlist", "_rank",
+               "_molecule_ranking", "_transferred", "_csr_transferred", "_transfer_row", "_similarities", "_best",
+               "_dots", "_csr_dots", "_chunks", "_vectors")  # what _analog_rankings' rankings depend on
+
+
+def _analog_rankings(
+    library: pd.DataFrame, spectra: pd.DataFrame, queries: sparse.csr_matrix, row_vectors: RowVectors,
+    train: pd.DataFrame,
+) -> dict[str, Ranking]:
+    """Each molecule's scored Ranking of its library molecules a SUBSTITUENTS group from its mass, as parents.
+
+    The rankings are _rank's of the modifications _matchers makes with
+    ANALOGS. With ANALOG_CACHE, they are kept there by a key of the library
+    and query rows, the code of ANALOG_CODE and the constants it reads, so
+    a run whose analog parents cannot have changed reads them instead.
+    """
+    modifications = [(name, sign) for name in _groups() for sign in (1, -1)]
+    path = None
+    if ANALOG_CACHE is not None:
+        digest = hashlib.sha256()
+        for name in ANALOG_CODE:
+            digest.update(inspect.getsource(getattr(globals()[name], "py_func", globals()[name])).encode())
+        digest.update(repr((MZ_TOLERANCE_PCT, SHIFTED_SHARE, BIN_WIDTH, N_BINS, _groups(), TOP_K, RANK_ROWS,
+                            MONOISOTOPIC_MASSES, ELECTRON_MASS, SIMILARITY_PAIRS, len(train))).encode())
+        for array in (library.index.to_numpy(np.int64), spectra.index.to_numpy(np.int64),
+                      spectra["molecule_id"].to_numpy().astype(str)):
+            digest.update(np.ascontiguousarray(array).tobytes())
+        path = ANALOG_CACHE / f"{digest.hexdigest()}.pickle"
+        if path.is_file():
+            stored = pickle.loads(path.read_bytes())
+            console.log(f"Read the analog parents of {len(stored):,} molecules from {ANALOG_CACHE}")
+            return {molecule_id: [(int(row), modifications[kind], float(score))
+                                  for row, kind, score in zip(rows, kinds, scores)]
+                    for molecule_id, (rows, kinds, scores) in stored.items()}
+    masses = _molecule_masses(library)
+    matchers = {modification: [_molecule_mass_matcher(masses, _mass_shift(modification))]
+                for modification in modifications}
+    by_molecule = spectra.groupby("molecule_id", sort=False)
+    shortlists = {
+        molecule_id: {modification: _shortlist(conditions, molecule_spectra)
+                      for modification, conditions in matchers.items()}
+        for molecule_id, molecule_spectra in _progress(by_molecule, "Shortlisting parents")
+    }
+    inchikey14 = train["inchikey14"].cat.codes.to_numpy()
+    ranked = _rank(row_vectors, inchikey14, queries, by_molecule.indices, shortlists, scored=True)
+    if path is not None:
+        kind = {modification: k for k, modification in enumerate(modifications)}
+        stored = {molecule_id: (np.array([row for row, _, _ in ranking], np.int64),
+                                np.array([kind[modification] for _, modification, _ in ranking], np.int16),
+                                np.array([score for _, _, score in ranking], np.float64))
+                  for molecule_id, ranking in ranked.items()}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(f".{os.getpid()}.tmp")
+        temporary.write_bytes(pickle.dumps(stored, protocol=pickle.HIGHEST_PROTOCOL))
+        temporary.replace(path)
+    return ranked
 
 
 def _analog_candidates(
@@ -1022,17 +1208,7 @@ def _analog_candidates(
     Returns:
         Each molecule's analogs' SMILES, best first; none for a molecule without a parent.
     """
-    masses = _molecule_masses(library)
-    matchers = {(name, sign): [_molecule_mass_matcher(masses, _mass_shift((name, sign)))]
-                for name in SUBSTITUENTS for sign in (1, -1)}
-    by_molecule = spectra.groupby("molecule_id", sort=False)
-    shortlists = {
-        molecule_id: {modification: _shortlist(conditions, molecule_spectra)
-                      for modification, conditions in matchers.items()}
-        for molecule_id, molecule_spectra in _progress(by_molecule, "Shortlisting parents")
-    }
-    inchikey14 = train["inchikey14"].cat.codes.to_numpy()
-    ranked = _rank(row_vectors, inchikey14, queries, by_molecule.indices, shortlists, scored=True)
+    ranked = _analog_rankings(library, spectra, queries, row_vectors, train)
     out = {molecule_id: [guess for guess, _, _ in _scored_distinct(train, ranking)]
            for molecule_id, ranking in _progress(ranked.items(), "Making analogs")}
     console.log(f"Made {sum(map(len, out.values())):,} analogs of {sum(map(bool, out.values())):,} molecules")
@@ -1063,12 +1239,12 @@ def _analog_records(smiles: str, modification: Modification, cache: ChemistryCac
     Each record is (SMILES, key, site element, aromaticity, degree, hetero-neighbor count).
     Equivalent products use a deterministic representative, independent of atom enumeration.
     """
-    token = json.dumps([smiles, *modification, SUBSTITUENTS[modification[0]], _analog_code_key()])
+    token = json.dumps([smiles, *modification, _groups()[modification[0]], _analog_code_key()])
     stored = cache.get("analogs-v1", token) if cache is not None else None
     if stored is not None:
         return stored
     name, sign = modification
-    parent, group = Chem.MolFromSmiles(smiles), Chem.MolFromSmiles(SUBSTITUENTS[name])
+    parent, group = Chem.MolFromSmiles(smiles), Chem.MolFromSmiles(_groups()[name])
     if parent is None:
         return []
     products = {}
@@ -1162,7 +1338,7 @@ def _pool_for_molecule(
             continue
         mass = _formula_mass(str(train["molecular_formula"].iat[row]))
         if not direct:
-            mass += modification[1] * _substituent_mass(SUBSTITUENTS[modification[0]])
+            mass += modification[1] * _substituent_mass(_groups()[modification[0]])
         error = float(np.min(np.abs(mass - target_masses) / target_masses) * 1e6) if len(target_masses) else np.nan
         best_query = int(np.argmax(dots[position]))
         for smiles, key, element, aromatic, degree, hetero in records:
@@ -1326,6 +1502,8 @@ def _submission(guesses: dict[str, list[str]]) -> pd.DataFrame:
 
 def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     """Writes SUBMISSION_PATH with every test molecule's guesses from all of train."""
+    global ANALOG_CACHE
+    ANALOG_CACHE = Path("/tmp/cache/analogs")  # the de novo and library guesses rank the same analog parents
     test = pd.read_parquet(data_dir / "test.parquet", columns=TEST_COLUMNS)
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
@@ -1812,6 +1990,8 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     """
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
+    global ANALOG_CACHE
+    ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     cache = GlobalCache()
     memos = {name: cache.cache.setdefault(name, {}) for name in METRIC_MEMOS}
     row_vectors = _train_vectors(data_dir)
@@ -1823,6 +2003,8 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     console.log(f"Held out {len(holdout):,} of {sources.max() + 1:,} sources and the {len(test_like):,} of "
                 f"{TEST_LIKE}; {len(folds)} folds hold the rest")
     policy, model = _ranking_policy(data_dir) if FITTED_RANKER else ({}, None)
+    if ANALOGS and ANALOG_TIES == "prior":
+        _train_morgan(train)  # once, before the splits fork
     learned = _denovo_rules(data_dir, sources, holdout, folds, test_like) if DENOVO and not FITTED_RANKER else None
     withheld = _sources_of_molecules(sources, pd.Categorical(train["inchikey14"]).codes, test_like)
     learned_withheld = _withheld_rules(data_dir, sources, withheld, learned) if learned is not None else None
