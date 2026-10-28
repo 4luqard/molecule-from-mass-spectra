@@ -97,7 +97,7 @@ if _rdkit_version not in ("2026.3.3", "2026.03.3"):
 import rdkit
 if rdkit.__version__ != "2026.03.3":
     raise RuntimeError("RDKit is already imported with another version; restart with rdkit==2026.3.3")
-from rdkit import Chem, RDLogger
+from rdkit import Chem, DataStructs, RDLogger
 from rdkit.Chem import rdFingerprintGenerator, rdMolDescriptors
 
 from reranker import Candidate, CandidateRanker, ChemistryCache, Evidence, canonical_key, rank_candidates
@@ -165,11 +165,19 @@ PUBCHEM_PARTS = (  # file prefixes of each part's masses, offsets and SMILES, th
     ("growth_pc_", "growth_pc_"),  # 11,177 deposited since
 )
 PUBCHEM_PPM = 10.0  # ppm of a molecule's mass the PubChem structures guessed are within
+PUBCHEM_LOADED = ("mass", "lsid", "lpmid", "np")  # PubChem arrays read into memory (1.4 GB), the rest memory-mapped
 PUBCHEM_NP_BONUS = 5.0  # documentation a structure in COCONUT, LOTUS or NPAtlas gains, test molecules being natural
 # products: 233 of the 234 enveda-np-examples answers the pool holds are in COCONUT, 9% of other train molecules
 PUBCHEM_BELOW = 0.7  # library cosine under which a library match yields its place to the PubChem guesses
-PUBCHEM_SEEN_PENALTY = 0.0  # documentation a structure the library holds loses unless its cosine reaches PUBCHEM_BELOW:
-# a molecule unlike its library spectra is likely not it, and test molecules without public spectra are in no library
+PUBCHEM_SEEN_PENALTY = 3.0  # documentation a structure the library holds loses unless its cosine reaches
+# PUBCHEM_SEEN_BELOW: a molecule unlike its library spectra is likely not it, and test molecules without public spectra
+# are in no library
+PUBCHEM_SEEN_BELOW = 0.5  # library cosine from which a structure keeps its documentation; PUBCHEM_BELOW's at most.
+# At 0.7, penalty 3 lost 16 of 250 enveda-np-examples molecules, answers measured on other instruments; at 0.5, none
+PUBCHEM_SUPPORT = 0.0  # documentation a PubChem structure gains per unit of support (_support): its greatest Morgan
+# Tanimoto similarity to one of the molecule's PUBCHEM_SUPPORTERS best library matches, times that match's cosine
+PUBCHEM_SUPPORTERS = 5  # best library matches by cosine whose structures support PubChem structures
+PUBCHEM_POOL = 100  # best-documented structures per molecule that support reranks
 PUBCHEM_PLACEMENT = "confident"  # "confident": right after the library matches whose cosine reaches PUBCHEM_BELOW,
 # first when none does; "gate": first when none does, else in the places the library leaves free
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
@@ -1044,9 +1052,10 @@ def _legacy_guesses(
                for molecule_id, (smiles, scored) in made.items()}
     if PUBCHEM:
         library_keys = set(library["inchikey14"].astype(str).unique())
-        confident = {molecule_id: {key for _, key, score in scored if key in library_keys and score >= PUBCHEM_BELOW}
-                     for molecule_id, (_, scored) in made.items()}
-        documented = _documented(spectra, library_keys=library_keys, confident=confident)
+        matched = {molecule_id: _matched(scored, library_keys) for molecule_id, (_, scored) in made.items()}
+        supporters = {molecule_id: [(smiles, score) for smiles, key, score in scored if key in library_keys]
+                      [:PUBCHEM_SUPPORTERS] for molecule_id, (_, scored) in made.items()}
+        documented = _documented(spectra, library_keys=library_keys, matched=matched, supporters=supporters)
         guesses = {molecule_id: _documented_placed(smiles, made[molecule_id][1], documented.get(molecule_id, []),
                                                    library_keys)
                    for molecule_id, smiles in guesses.items()}
@@ -1540,27 +1549,70 @@ def _pubchem_dir() -> Path:
     raise FileNotFoundError(f"No directory holds {PUBCHEM_DATASET}; attach it to the notebook")
 
 
+_PUBCHEM = None  # (the directory read, its _pubchem_parts), read once per process; _validate reads them before forking
+
+
 def _pubchem_parts(directory: Path) -> list[dict[str, np.ndarray]]:
-    """PUBCHEM_PARTS' arrays found in `directory`, memory-mapped: "mass" (sorted), "off" and "smiles" (each row's
-    SMILES is smiles[off[row]:off[row + 1]]), "ik14", "lsid" and "lpmid" (ln(1 + substance records) and
-    ln(1 + PubMed articles)), and "np" (bits of membership in COCONUT, LOTUS and NPAtlas).
+    """PUBCHEM_PARTS' arrays found in `directory`: "mass" (sorted), "off" and "smiles" (each row's SMILES is
+    smiles[off[row]:off[row + 1]]), "ik14", "lsid" and "lpmid" (ln(1 + substance records) and ln(1 + PubMed
+    articles)), and "np" (bits of membership in COCONUT, LOTUS and NPAtlas).
+
+    Those read for every structure of a window, PUBCHEM_LOADED, are read
+    into memory once, in one pass: Kaggle mounts the dataset over the
+    network, where each of a binary search's scattered reads of a
+    memory-mapped file is a round trip (a cold validation split took 5 min
+    for 250 molecules). The others are memory-mapped.
 
     Raises:
         FileNotFoundError: If a part is missing on Kaggle, where every one must be mounted.
     """
-    parts = []
-    for structures, annotations in PUBCHEM_PARTS:
-        files = {name: directory / f"{structures}{name}.npy" for name in ("mass", "off", "smiles")}
-        files |= {name: directory / f"{annotations}{name}.npy" for name in ("ik14", "lsid", "lpmid", "np")}
-        if all(path.is_file() for path in files.values()):
-            parts.append({name: np.load(path, mmap_mode="r") for name, path in files.items()})
-        elif KAGGLE_INPUT.is_dir():
-            raise FileNotFoundError(f"{directory} lacks the PubChem part {structures}*")
-    return parts
+    global _PUBCHEM
+    if _PUBCHEM is None or _PUBCHEM[0] != directory:
+        parts = []
+        for structures, annotations in PUBCHEM_PARTS:
+            files = {name: directory / f"{structures}{name}.npy" for name in ("mass", "off", "smiles")}
+            files |= {name: directory / f"{annotations}{name}.npy" for name in ("ik14", "lsid", "lpmid", "np")}
+            if all(path.is_file() for path in files.values()):
+                parts.append({name: np.load(path, mmap_mode=None if name in PUBCHEM_LOADED else "r")
+                              for name, path in files.items()})
+            elif KAGGLE_INPUT.is_dir():
+                raise FileNotFoundError(f"{directory} lacks the PubChem part {structures}*")
+        _PUBCHEM = (directory, parts)
+        console.log(f"Read {sum(len(part['mass']) for part in parts):,} PubChem structures from {directory}")
+    return _PUBCHEM[1]
+
+
+def _matched(scored: list[tuple[str, str, float]], library_keys: set) -> set:
+    """A molecule's library matches, of those _scored_distinct gives, that keep their documentation under
+    PUBCHEM_SEEN_PENALTY: those whose cosine reaches PUBCHEM_SEEN_BELOW, or PUBCHEM_BELOW if lower, by InChIKey14."""
+    below = min(PUBCHEM_SEEN_BELOW, PUBCHEM_BELOW)
+    return {key for _, key, score in scored if key in library_keys and score >= below}
+
+
+@lru_cache(maxsize=500_000)
+def _fingerprint(smiles: str):
+    """A molecule's Morgan fingerprint (radius 2, 2,048 bits); None if RDKit cannot read it."""
+    molecule = Chem.MolFromSmiles(smiles)
+    return None if molecule is None else rdFingerprintGenerator.GetMorganGenerator(
+        radius=2, fpSize=2048).GetFingerprint(molecule)
+
+
+def _support(candidates: list[str], supporters: list[tuple[str, float]]) -> np.ndarray:
+    """Each candidate SMILES' greatest Morgan Tanimoto similarity to one of the supporters, times its cosine."""
+    support = np.zeros(len(candidates))
+    supporting = [(_fingerprint(smiles), cosine) for smiles, cosine in supporters]
+    supporting = [(fingerprint, cosine) for fingerprint, cosine in supporting if fingerprint is not None]
+    for index, smiles in enumerate(candidates):
+        fingerprint = _fingerprint(smiles)
+        if fingerprint is not None and supporting:
+            similarities = DataStructs.BulkTanimotoSimilarity(fingerprint, [held for held, _ in supporting])
+            support[index] = max(similarity * cosine for similarity, (_, cosine) in zip(similarities, supporting))
+    return support
 
 
 def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_keys: set | None = None,
-                confident: dict[str, set] | None = None) -> dict[str, list[tuple[str, str]]]:
+                matched: dict[str, set] | None = None, supporters: dict[str, list[tuple[str, float]]] | None = None
+                ) -> dict[str, list[tuple[str, str]]]:
     """Each molecule's TOP_K best-documented PubChem structures within PUBCHEM_PPM of its mass, one per InChIKey14.
 
     A molecule's mass is the median of those its spectra's adducts and
@@ -1568,14 +1620,17 @@ def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_ke
     ln(1 + its substance records) + ln(1 + its PubMed articles), the
     dataset's prior, plus PUBCHEM_NP_BONUS when it is a known natural
     product, less PUBCHEM_SEEN_PENALTY when the library holds it but it is
-    not one of the molecule's confident library matches; ties keep the order
-    of mass.
+    not one of the molecule's `matched` library matches; ties keep the order
+    of mass. With PUBCHEM_SUPPORT, the PUBCHEM_POOL best documented are
+    reranked by that plus PUBCHEM_SUPPORT times their _support from the
+    molecule's `supporters`.
 
     Args:
         spectra: The molecules' spectra, with "molecule_id", "adduct" and "precursor_mz".
         directory: PUBCHEM_DATASET's directory; _pubchem_dir() if None.
         library_keys: The library's InChIKey14s; none if None.
-        confident: Each molecule's library matches whose cosine reaches PUBCHEM_BELOW, by InChIKey14.
+        matched: Each molecule's library matches that keep their documentation, as _matched gives them.
+        supporters: Each molecule's best library matches as SMILES and cosine; no support if None.
 
     Returns:
         Each molecule's guesses as SMILES and InChIKey14, best documented first; none for a molecule without a mass.
@@ -1585,7 +1640,7 @@ def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_ke
                         zip(spectra["adduct"], spectra["precursor_mz"])], dtype=float)
     medians = masses.groupby(spectra["molecule_id"].to_numpy(), sort=False).median()
     guesses = {}
-    for molecule_id, mass in medians.items():
+    for molecule_id, mass in medians.sort_values().items():  # in the files' order, so mapped reads stay close
         windows = []  # each part's index, first row and rows past the last within PUBCHEM_PPM of the mass
         if np.isfinite(mass):
             for index, part in enumerate(parts):
@@ -1600,19 +1655,26 @@ def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_ke
             + np.float32(PUBCHEM_NP_BONUS) * (parts[index]["np"][start:stop] > 0)
             for index, start, stop in windows] or [np.empty(0, np.float32)])
         if PUBCHEM_SEEN_PENALTY and library_keys:
-            kept = (confident or {}).get(molecule_id, set())
+            kept = (matched or {}).get(molecule_id, set())
             seen = [key in library_keys and key not in kept for key in (
                 key.decode() for index, start, stop in windows for key in parts[index]["ik14"][start:stop])]
             documentation -= np.float32(PUBCHEM_SEEN_PENALTY) * np.array(seen, dtype=bool)
-        guessed = {}
+        guessed, scores = {}, []  # the best documented's SMILES by InChIKey14, and their documentation
+        pool = PUBCHEM_POOL if PUBCHEM_SUPPORT and supporters is not None else TOP_K
         for best in np.argsort(-documentation, kind="stable"):
             part, row = parts[found[best]], rows[best]
             key = part["ik14"][row].decode()
             if key not in guessed:
                 guessed[key] = bytes(part["smiles"][part["off"][row]:part["off"][row + 1]]).decode()
-                if len(guessed) == TOP_K:
+                scores.append(documentation[best])
+                if len(guessed) == pool:
                     break
-        guesses[molecule_id] = [(smiles, key) for key, smiles in guessed.items()]
+        ranked = list(guessed.items())
+        if pool > TOP_K and ranked:
+            support = _support([smiles for _, smiles in ranked], supporters.get(molecule_id, []))
+            order = np.argsort(-(np.array(scores, dtype=float) + PUBCHEM_SUPPORT * support), kind="stable")
+            ranked = [ranked[index] for index in order]
+        guesses[molecule_id] = [(smiles, key) for key, smiles in ranked[:TOP_K]]
     console.log(f"Found PubChem structures within {PUBCHEM_PPM:g} ppm for "
                 f"{sum(map(bool, guesses.values())):,} of {len(guesses):,} molecules")
     return guesses
@@ -2161,6 +2223,8 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     policy, model = _ranking_policy(data_dir) if FITTED_RANKER else ({}, None)
     if ANALOGS and ANALOG_TIES == "prior":
         _train_morgan(train)  # once, before the splits fork
+    if PUBCHEM:
+        _pubchem_parts(_pubchem_dir())  # once, before the splits fork
     learned = _denovo_rules(data_dir, sources, holdout, folds, test_like) if DENOVO and not FITTED_RANKER else None
     withheld = _sources_of_molecules(sources, pd.Categorical(train["inchikey14"]).codes, test_like)
     learned_withheld = _withheld_rules(data_dir, sources, withheld, learned) if learned is not None else None
