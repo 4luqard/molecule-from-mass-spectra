@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """The de novo guess's parts: halves, the pair picked for a formula and the predicted spectrum."""
+import inspect
 import os
 import sys
 import types
@@ -56,18 +57,27 @@ def test_halves_are_cached_by_the_molecules_they_split(tmp_path, monkeypatch):
     data_dir.mkdir()
     pd.DataFrame({"normalized_smiles": LINKED + LIBRARY}).to_parquet(data_dir / "train.parquet")
     data = types.SimpleNamespace(molecule_codes=np.arange(len(LINKED + LIBRARY)))
-    first = denovo.halves(data, data_dir)
-    splits = []
-    monkeypatch.setattr(denovo, "halves_of", lambda *args: splits.append(args) or first)
-    again = denovo.halves(data, data_dir)
-    assert not splits
+    messages = []
+    monkeypatch.setattr(denovo, "_log", messages.append)
+    first, again = denovo.halves(data, data_dir), denovo.halves(data, data_dir)
+    assert ["read from" in message for message in messages] == [False, True]
     assert again.smiles.tolist() == first.smiles.tolist()
     np.testing.assert_array_equal(again.head, first.head)
     np.testing.assert_array_equal(again.counts, first.counts)
     pd.DataFrame({"normalized_smiles": LIBRARY + LINKED}).to_parquet(data_dir / "train.parquet")
     denovo.halves(data, data_dir)
-    assert len(splits) == 1
-    assert len(list((tmp_path / "cache/halves").glob("*.pickle"))) == 2
+    monkeypatch.setattr(denovo, "LINKS", {**denovo.LINKS, "ester": "[CX3;!R](=O)-!@[OX2]"})
+    denovo.halves(data, data_dir)  # other bonds cut split anew
+    assert ["read from" in message for message in messages[2:]] == [False, False]
+    assert len(list((tmp_path / "cache/halves").glob("*.pickle"))) == 3
+
+
+def test_halves_keep_their_cache_when_other_code_changes():
+    """Splitting's key reads only the code that splits, so a change to how candidates are guessed keeps it"""
+    key = denovo._halves_key(np.arange(2), LIBRARY[:2])
+    assert "def guesses(" not in "".join(inspect.getsource(part) for part in (
+        denovo.Halves, denovo._side, denovo.splits, denovo.half_counts, denovo.halves_of))
+    assert key == denovo._halves_key(np.arange(2), LIBRARY[:2]) != denovo._halves_key(np.arange(2), LIBRARY[1:3])
 
 
 def test_skips_ring_amides():

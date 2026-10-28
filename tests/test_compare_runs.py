@@ -208,6 +208,17 @@ def _save(directory: Path, record: pd.DataFrame) -> Path:
     return directory
 
 
+def test_a_holdout_only_run_is_decided_by_its_holdout(tmp_path):
+    """A frozen fitted ranker's runs score only the holdout, which then decides"""
+    from scripts.compare_runs import report
+    record = _record()
+    holdout = record[record["split"] == "holdout"].reset_index(drop=True)
+    moved = _moved(holdout, holdout.index[holdout["reciprocal_rank"] == 0.0][:30], 1.0)
+    text = report(_save(tmp_path / "baseline", holdout), _save(tmp_path / "candidate", moved))
+    assert "Verdict: IMPROVED. The holdout changes +0.0750" in text
+    assert "\nCV " not in text
+
+
 def test_main_reports_the_verdict_and_saves_it(tmp_path, capsys):
     """The command prints the verdict and saves its report in the candidate's run directory"""
     record = _record()

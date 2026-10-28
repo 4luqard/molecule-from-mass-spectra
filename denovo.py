@@ -24,6 +24,7 @@ molecules (formula_scoring's), the halves from their molecules. The holdout
 is guessed from all folds and test from all of train.
 """
 import hashlib
+import inspect
 import pickle
 import time
 from dataclasses import dataclass
@@ -191,11 +192,14 @@ def halves_of(molecules: np.ndarray, smiles: list[str]) -> Halves:
 
 
 def _halves_key(molecules: np.ndarray, smiles: list[str]) -> str:
-    """What halves_of of the molecules and their SMILES depends on: them, the code of this module and of
-    formula_from_mass, the element masses formula keys weigh, and RDKit's version."""
+    """What halves_of of the molecules and their SMILES depends on: them, the code that splits and counts them,
+    the bonds it cuts, the formula keys' elements, limits, weights and masses, and RDKit's version."""
+    code = "".join(inspect.getsource(part) for part in (Halves, _side, splits, half_counts, halves_of, _split_chunk,
+                                                        _count_chunk, _pooled))
     digest = hashlib.sha256()
-    for part in (Path(__file__).read_bytes(), Path(ffm.__file__).read_bytes(), ffm.ELEMENT_MASSES.tobytes(),
-                 rdBase.rdkitVersion.encode(), np.asarray(molecules, np.int64).tobytes(), "\n".join(smiles).encode()):
+    for part in (code.encode(), repr(LINKS).encode(), repr(ffm.ELEMENTS).encode(), KEY_LIMITS.tobytes(),
+                 ffm.KEY_WEIGHTS.tobytes(), ffm.ELEMENT_MASSES.tobytes(), rdBase.rdkitVersion.encode(),
+                 np.asarray(molecules, np.int64).tobytes(), "\n".join(smiles).encode()):
         digest.update(part)
     return digest.hexdigest()
 
