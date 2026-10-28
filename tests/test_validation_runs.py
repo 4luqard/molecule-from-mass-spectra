@@ -138,6 +138,7 @@ def test_validate_saves_every_split(tmp_path, monkeypatch, processes):
         return pd.Series(scored % 3 / 2, scored)
 
     monkeypatch.setattr(main, "DENOVO", False)
+    monkeypatch.setattr(main, "ANALOGS", False)  # its Morgan table is made for the guessing these ranks stand in for
     monkeypatch.setattr(main, "FITTED_RANKER", False)
     monkeypatch.setattr(main, "VALIDATION_PROCESSES", processes)
     monkeypatch.setattr(main, "_train_vectors", lambda data_dir: None)
