@@ -44,8 +44,11 @@ the fragment tolerances, how often items are genuine and the keep margins,
 as there; every other source of the CV folds is scored. The holdout is not
 read, nor is test.parquet.
 """
+import hashlib
+import inspect
 import json
 import math
+import pickle
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1749,11 +1752,32 @@ def _keep_peaks(mzs, intensities, offsets, precursor_mz, out_mzs, out_intensitie
     return written
 
 
-def _read_peaks(data_dir: Path, rows: np.ndarray, precursor_mz: np.ndarray, name: str = "train.parquet"
-                ) -> fs.Peaks:
-    """fs._peaks of the sorted `rows` of data_dir's `name`, decoding its row groups on main.N_JOBS threads."""
+def _peaks_key(path: Path, metadata, rows: np.ndarray, precursor_mz: np.ndarray) -> str:
+    """What _read_peaks of the rows depends on: them and their precursor m/z, the file's name, size and row
+    groups, and the code that reads and keeps their peaks."""
+    code = "".join(inspect.getsource(getattr(part, "py_func", part)) for part in (_read_peaks, _keep_peaks, fs.Peaks))
+    groups = [(metadata.row_group(g).num_rows, metadata.row_group(g).total_byte_size)
+              for g in range(metadata.num_row_groups)]
+    layout = f"{path.name} {path.stat().st_size} {metadata.num_rows} {groups} {main.PEAK_COLUMNS}"
+    digest = hashlib.sha256()
+    for part in (code.encode(), layout.encode(), np.asarray(rows, np.int64).tobytes(),
+                 np.asarray(precursor_mz, np.float64)[rows].tobytes()):
+        digest.update(part)
+    return digest.hexdigest()
+
+
+def _read_peaks(data_dir: Path, rows: np.ndarray, precursor_mz: np.ndarray, name: str = "train.parquet",
+                cache: Path | None = None) -> fs.Peaks:
+    """fs._peaks of the sorted `rows` of data_dir's `name`, decoding its row groups on main.N_JOBS threads.
+
+    Every row group is decoded, near a minute for train's, so with `cache`
+    the peaks are kept there by _peaks_key and read back from it.
+    """
     path = data_dir / name
     metadata = pq.ParquetFile(path).metadata
+    kept = cache / f"{_peaks_key(path, metadata, rows, precursor_mz)}.pickle" if cache is not None else None
+    if kept is not None and kept.is_file():
+        return pickle.loads(kept.read_bytes())
     firsts = np.concatenate([[0], np.cumsum([metadata.row_group(g).num_rows for g in range(metadata.num_row_groups)])])
 
     def read(group: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1777,8 +1801,14 @@ def _read_peaks(data_dir: Path, rows: np.ndarray, precursor_mz: np.ndarray, name
     with ThreadPoolExecutor(main.N_JOBS) as pool:
         parts = list(pool.map(read, range(metadata.num_row_groups)))
     counts = np.concatenate([part[2] for part in parts])
-    return fs.Peaks(rows, np.concatenate([part[0] for part in parts]), np.concatenate([part[1] for part in parts]),
-                    np.concatenate([[0], np.cumsum(counts)]))
+    peaks = fs.Peaks(rows, np.concatenate([part[0] for part in parts]), np.concatenate([part[1] for part in parts]),
+                     np.concatenate([[0], np.cumsum(counts)]))
+    if kept is not None:
+        cache.mkdir(parents=True, exist_ok=True)
+        temporary = kept.with_suffix(".tmp")
+        temporary.write_bytes(pickle.dumps(peaks, protocol=pickle.HIGHEST_PROTOCOL))
+        temporary.replace(kept)
+    return peaks
 
 
 @dataclass(frozen=True)

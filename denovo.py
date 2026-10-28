@@ -449,7 +449,8 @@ def learn(data_dir: Path, data: ffm.TrainData, folds: tuple[int, ...], guessed_r
     _log(f"Formula rules of folds {sorted(libraries)} in {time.time() - started:.0f} s")
     ions = fsc._reading_ions(data.train["adduct"].cat.categories)
     calibration_rows, _ = fsc._scored_rows(data, ions)
-    peaks = fsc._read_peaks(data_dir, np.union1d(calibration_rows, guessed_rows), data.mz)
+    peaks = fsc._read_peaks(data_dir, np.union1d(calibration_rows, guessed_rows), data.mz,
+                            cache=data_dir.parent / "cache" / "peaks")  # the same rows each validation run
     if query_peaks is not None:
         peaks = fs.Peaks(np.concatenate([peaks.rows, query_peaks.rows]),
                          np.concatenate([peaks.mzs, query_peaks.mzs]),

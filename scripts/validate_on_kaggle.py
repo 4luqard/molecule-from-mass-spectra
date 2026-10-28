@@ -39,9 +39,10 @@ RECORDS = b"def _save_run("  # what a main.py saving per-molecule records define
 KERNEL_DIR = REPO_ROOT / "build" / "validation"
 RUNS_DIR = REPO_ROOT / "runs"
 INPUT_DIR = Path("/kaggle/input")  # where Kaggle mounts the kernel's last output, holding its warm caches
-HALVES_DIR = Path("/tmp/cache/halves")  # where denovo.halves keeps its splits, data/raw/ being /tmp/raw/ on Kaggle
+CACHE_ROOT = Path("/tmp/cache")  # main's data/cache/, data/raw/ being /tmp/raw/ on Kaggle
+KEPT_CACHES = {"halves": 3, "peaks": 3}  # CACHE_ROOT's directories carried to the next run, the newest files of each:
+# denovo.halves' splits of train molecules and denovo.learn's peaks of the rows it reads, one per version of their code
 CACHE_DIR = "validation-cache"  # the output directory keeping warm caches for the next run
-HALVES_KEPT = 3  # newest splits into halves kept, one per version of their code
 OUTPUT_FILES = r"^runs/|\.log$"  # the output a run's records need, leaving the caches on Kaggle
 POLL_SECONDS = 10
 STATUS_FAILURES = 10  # consecutive failed status checks after which the wait gives up
@@ -155,7 +156,7 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
     Its first cell restores each run's modules into code/<label>/, the
     driver, the stand-in for cache.py and the train `sources`, and, with
     `reuse`, the warm caches the kernel's last output kept: the metric's
-    memos and denovo's splits into halves. The next cell runs the driver
+    memos and the KEPT_CACHES files. The next cell runs the driver
     once per run; the last leaves only runs/, the log and those caches.
     """
     blobs, layouts = {}, {}
@@ -184,9 +185,10 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
         f"for _kept in Path({str(INPUT_DIR)!r}).rglob({CACHE_DIR!r}):\n"
         "    if (_kept / 'metric_memos.pickle').is_file():\n"
         "        shutil.copyfile(_kept / 'metric_memos.pickle', 'cache.pickle')\n"
-        f"    Path({str(HALVES_DIR)!r}).mkdir(parents=True, exist_ok=True)\n"
-        "    for _halves in (_kept / 'halves').glob('*.pickle'):\n"
-        f"        shutil.copyfile(_halves, Path({str(HALVES_DIR)!r}, _halves.name))\n"
+        f"    for _name in {list(KEPT_CACHES)!r}:\n"
+        f"        Path({str(CACHE_ROOT)!r}, _name).mkdir(parents=True, exist_ok=True)\n"
+        "        for _file in (_kept / _name).glob('*.pickle'):\n"
+        f"            shutil.copyfile(_file, Path({str(CACHE_ROOT)!r}, _name, _file.name))\n"
     )
     settings = json.dumps({run.label: run.settings for run in runs})
     validate = (
@@ -200,12 +202,14 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
     cleanup = (
         "# Leave only the records, the log and the warm caches for the next run as output.\n"
         "import shutil\nfrom pathlib import Path\n\n"
-        f"Path({CACHE_DIR!r}, 'halves').mkdir(parents=True, exist_ok=True)\n"
+        f"Path({CACHE_DIR!r}).mkdir(exist_ok=True)\n"
         "if Path('cache.pickle').is_file():\n"
         f"    shutil.move('cache.pickle', Path({CACHE_DIR!r}, 'metric_memos.pickle'))\n"
-        f"for _halves in sorted(Path({str(HALVES_DIR)!r}).glob('*.pickle'), key=lambda path: path.stat().st_mtime)"
-        f"[-{HALVES_KEPT}:]:\n"
-        f"    shutil.copyfile(_halves, Path({CACHE_DIR!r}, 'halves', _halves.name))\n"
+        f"for _name, _count in {KEPT_CACHES!r}.items():\n"
+        f"    Path({CACHE_DIR!r}, _name).mkdir(exist_ok=True)\n"
+        f"    _files = sorted(Path({str(CACHE_ROOT)!r}, _name).glob('*.pickle'), key=lambda path: path.stat().st_mtime)\n"
+        "    for _file in _files[len(_files) - _count:]:\n"
+        f"        shutil.copyfile(_file, Path({CACHE_DIR!r}, _name, _file.name))\n"
         "shutil.rmtree('code', ignore_errors=True)\n"
         "for _name in ('driver.py', 'cache.py', 'train_sources.npy.xz'):\n"
         "    Path(_name).unlink(missing_ok=True)\n"

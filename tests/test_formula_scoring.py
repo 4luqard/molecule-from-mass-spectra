@@ -346,6 +346,32 @@ def test_reads_the_peaks_formula_from_spectrum_reads(tmp_path):
         np.testing.assert_array_equal(getattr(found, name), getattr(expected, name))
 
 
+def test_keeps_read_peaks_by_their_rows_and_file(tmp_path, monkeypatch):
+    """A second read of the same rows of the same file comes from the cache; other rows are read anew"""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    rng = np.random.default_rng(13)
+    counts = rng.integers(1, 40, 60)
+    table = pa.table({
+        "ms2_mzs": pa.array([np.sort(rng.uniform(50, 600, k)).tolist() for k in counts], pa.list_(pa.float64())),
+        "ms2_normalized_intensities": pa.array([rng.uniform(0, 1, k).tolist() for k in counts],
+                                               pa.list_(pa.float64()))})
+    pq.write_table(table, tmp_path / "train.parquet", row_group_size=25)
+    precursor = rng.uniform(100, 650, len(counts))
+    rows = np.sort(rng.choice(len(counts), 40, replace=False))
+    cache = tmp_path / "cache"
+    first = fsc._read_peaks(tmp_path, rows, precursor, cache=cache)
+    decoded = []
+    real = pq.ParquetFile.read_row_group
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", lambda self, *a, **k: decoded.append(a) or real(self, *a, **k))
+    again = fsc._read_peaks(tmp_path, rows, precursor, cache=cache)
+    assert not decoded
+    for name in ("rows", "mzs", "intensities", "offsets"):
+        np.testing.assert_array_equal(getattr(again, name), getattr(first, name))
+    fsc._read_peaks(tmp_path, rows[1:], precursor, cache=cache)
+    assert decoded and len(list(cache.glob("*.pickle"))) == 2
+
+
 def test_reads_a_top_cluster_bridged_by_a_weaker_peak_once():
     """Clusters span all ten peaks' items, then their best is read if in the top PEAKS_READ, as fs.VARIANTS' both_top5"""
     tolerances = {("Orbitrap/FT", "positive"): (8.0, 5e-4)}

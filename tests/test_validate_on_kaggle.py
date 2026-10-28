@@ -79,7 +79,7 @@ def _run_cell(source: str, working: Path) -> None:
 
 
 def test_caches_pass_from_one_run_to_the_next(tmp_path, monkeypatch):
-    """A run reads the memos and halves its kernel's last output kept, and keeps them, the newest halves, again"""
+    """A run reads the memos and caches its kernel's last output kept, and keeps them, the newest of each, again"""
     import scripts.validate_on_kaggle as runner
 
     sources = tmp_path / "sources.npy"
@@ -88,9 +88,11 @@ def test_caches_pass_from_one_run_to_the_next(tmp_path, monkeypatch):
     (previous / "halves").mkdir(parents=True)
     (previous / "metric_memos.pickle").write_bytes(b"memos")
     (previous / "halves/old.pickle").write_bytes(b"old halves")
+    (previous / "peaks").mkdir()
+    (previous / "peaks/rows.pickle").write_bytes(b"peaks")
     halves = tmp_path / "tmp-cache/halves"
     monkeypatch.setattr(runner, "INPUT_DIR", tmp_path / "input")
-    monkeypatch.setattr(runner, "HALVES_DIR", halves)
+    monkeypatch.setattr(runner, "CACHE_ROOT", tmp_path / "tmp-cache")
     kernel_dir = tmp_path / "kernel"
     stage([parse_run("incumbent")], kernel_dir, sources, "owner/casmi26-validation", reuse=True)
     assert json.loads((kernel_dir / "kernel-metadata.json").read_text())["kernel_sources"] == [
@@ -101,6 +103,7 @@ def test_caches_pass_from_one_run_to_the_next(tmp_path, monkeypatch):
     _run_cell(cells[0], working)
     assert (working / "cache.pickle").read_bytes() == b"memos"
     assert (halves / "old.pickle").read_bytes() == b"old halves"
+    assert (tmp_path / "tmp-cache/peaks/rows.pickle").read_bytes() == b"peaks"
     for name in ("new1", "new2", "new3"):  # this run's splits, newer than the restored one
         (halves / f"{name}.pickle").write_bytes(name.encode())
     (working / "cache.pickle").write_bytes(b"more memos")
@@ -108,6 +111,7 @@ def test_caches_pass_from_one_run_to_the_next(tmp_path, monkeypatch):
     kept = working / "validation-cache"
     assert (kept / "metric_memos.pickle").read_bytes() == b"more memos"
     assert sorted(path.name for path in (kept / "halves").iterdir()) == ["new1.pickle", "new2.pickle", "new3.pickle"]
+    assert [path.name for path in (kept / "peaks").iterdir()] == ["rows.pickle"]
     assert not (working / "code").exists() and not (working / "cache.pickle").exists()
 
 
