@@ -419,8 +419,8 @@ def _read_train(data_dir: Path) -> pd.DataFrame:
     return pd.read_parquet(data_dir / "train.parquet", columns=META_COLUMNS, read_dictionary=CATEGORIES)
 
 
-def _split(n_rows: int, sources: np.ndarray | None = None, libraries: np.ndarray | None = None
-           ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _split(n_rows: int, sources: np.ndarray | None = None, libraries: np.ndarray | None = None,
+           apart: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Each train row's source, CV fold and the place of its source in that fold, both -1 for the holdout.
 
     The sources are main._cached_train_sources' array, read from
@@ -428,7 +428,8 @@ def _split(n_rows: int, sources: np.ndarray | None = None, libraries: np.ndarray
     validation does. A fold's first EVALUATION_SOURCES sources are its
     evaluation molecules. Given each row's library, main._test_like's
     sources are kept apart as main's validation keeps them, in fold -1 with
-    the holdout, every other source keeping its fold and place.
+    the holdout, every other source keeping its fold and place. So are the
+    `apart` sources, such as main.TEST_LIKE_NOVEL_SPLIT's.
     """
     if sources is None:
         sources = np.load(io.BytesIO(lzma.decompress(SOURCES_PATH.read_bytes())))
@@ -443,7 +444,9 @@ def _split(n_rows: int, sources: np.ndarray | None = None, libraries: np.ndarray
     if (place[holdout] != -1).any() or (fold_of[holdout] != -1).any():
         raise AssertionError("A holdout source is in a fold")
     if libraries is not None:
-        apart = main._test_like(sources, libraries)
+        test_like = main._test_like(sources, libraries)
+        fold_of[test_like], place[test_like] = -1, -1
+    if apart is not None:
         fold_of[apart], place[apart] = -1, -1
     return sources, fold_of[sources], place[sources]
 
@@ -622,8 +625,8 @@ QUERY_FOLD = -2  # the fold of query rows _train_data appends, guessed from all 
 QUERY_COLUMNS = ["adduct", "precursor_mz", "instrument_type", "collision_energy_ev", "ionization_mode"]
 
 
-def _train_data(data_dir: Path, sources: np.ndarray | None = None, queries: pd.DataFrame | None = None
-                ) -> TrainData:
+def _train_data(data_dir: Path, sources: np.ndarray | None = None, queries: pd.DataFrame | None = None,
+                apart: np.ndarray | None = None) -> TrainData:
     """Reads train's metadata and derives each row's split, formula, masses and instrument.
 
     Args:
@@ -633,10 +636,11 @@ def _train_data(data_dir: Path, sources: np.ndarray | None = None, queries: pd.D
             appended after train's rows without a formula, each molecule a source of QUERY_FOLD.
             Without them, the rows are split for validation, main._test_like's sources kept apart;
             with them, every train source stays in its fold, as a submission learns from them all.
+        apart: Sources kept apart in fold -1 too, as _split keeps them.
     """
     train = _read_train(data_dir)
     sources, folds, places = _split(len(train), sources,
-                                    train["ingest_lib"].to_numpy() if queries is None else None)
+                                    train["ingest_lib"].to_numpy() if queries is None else None, apart)
     if queries is not None:
         molecules = pd.factorize(queries["molecule_id"])[0]
         extra = queries[QUERY_COLUMNS].assign(ingest_lib="query")

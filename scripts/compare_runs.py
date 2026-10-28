@@ -9,7 +9,8 @@ the same molecules differ only where a molecule's rank changed, so they are comp
 A scope is IMPROVED (or WORSE) when its interval excludes 0 and its p-value is under ALPHA, NO CHANGE when no
 molecule moved, and NOT PROVEN otherwise. The verdict is the test-like split's: TEST_LIKE's molecules, the closest to
 the test set, held out of every library as the holdout is; from their changes comes how far a leaderboard of
-LB_MOLECULES molecules would spread such a change by chance alone. The overall verdict is the CV's, which the
+LB_MOLECULES molecules would spread such a change by chance alone. The de novo verdict is the same molecules', every
+spectrum of theirs in any library kept out of train, so that only de novo guesses can find them. The overall verdict is the CV's, which the
 holdout, read once a version is chosen, can only object to (CONFLICT).
 A candidate chosen as the best of several tried against one baseline must clear ALPHA divided by their number
 (--tried), as the best of several chance changes looks better than any one of them.
@@ -35,6 +36,7 @@ SEED = 0  # draws every scope's resamples and flips, so a report repeats exactly
 LB_MOLECULES = 400  # hidden test molecules; the public leaderboard scores a share of them, its size unpublished
 TEST_LIKE = "enveda-np-examples"  # main.TEST_LIKE: "the closest library to the test set" (the data page)
 TEST_LIKE_SPLIT = "np"  # main.TEST_LIKE_SPLIT, the split of its molecules
+NOVEL_SPLIT = "novel"  # main.TEST_LIKE_NOVEL_SPLIT: its molecules again, every spectrum of theirs out of train
 
 
 @dataclass(frozen=True)
@@ -241,7 +243,8 @@ def report(baseline_run: Path, candidate_run: Path, lb_molecules: int = LB_MOLEC
                   f"        p    up  down  verdict"]
     folds = pairs["split"].str.startswith("fold")
     scopes = {"CV": pairs[folds], "holdout": pairs[pairs["split"] == "holdout"],
-              f"{TEST_LIKE_SPLIT} ({TEST_LIKE})": pairs[pairs["split"] == TEST_LIKE_SPLIT]}
+              f"{TEST_LIKE_SPLIT} ({TEST_LIKE})": pairs[pairs["split"] == TEST_LIKE_SPLIT],
+              f"{NOVEL_SPLIT} (np, none in train)": pairs[pairs["split"] == NOVEL_SPLIT]}
     results = {}
     for name, scope in scopes.items():
         if len(scope):
@@ -252,11 +255,15 @@ def report(baseline_run: Path, candidate_run: Path, lb_molecules: int = LB_MOLEC
                           for split, part in scope.groupby("split", sort=False)]
     cv, holdout = results.get("CV"), results.get("holdout")
     test_like = results.get(f"{TEST_LIKE_SPLIT} ({TEST_LIKE})")
+    novel = results.get(f"{NOVEL_SPLIT} (np, none in train)")
     overall = verdict(cv, holdout) if cv or holdout else None
     lines.append("")
     if test_like:
         lines.append(f"Verdict: {test_like.verdict} on the {test_like.molecules:,} molecules of {TEST_LIKE}, the "
                      f"closest to the test set: {_describe(test_like)}.")
+    if novel:
+        lines.append(f"De novo: {novel.verdict} on the same {novel.molecules:,} molecules with no spectrum of theirs in "
+                     f"train: {_describe(novel)}.")
     if overall:
         decisive = cv or holdout
         lines.append(f"{'Overall' if test_like else 'Verdict'}: {overall}. {'The CV' if cv else 'The holdout'} changes "

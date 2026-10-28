@@ -69,6 +69,19 @@ def test_validation_keeps_test_like_sources_apart_as_main_does(tmp_path):
         assert sorted(sources[data.folds == fold]) == sorted(fold_sources)
 
 
+def test_validation_keeps_more_sources_apart_when_asked(tmp_path):
+    """Sources asked apart, such as every source of a test-like molecule, join the holdout's fold; no other moves"""
+    n = 3_000
+    sources = np.arange(n)
+    _molecules_train(tmp_path, ["gnps"] * n)
+    without = ffm._train_data(tmp_path, sources)
+    apart = sources[sources % 7 == 3]
+    data = ffm._train_data(tmp_path, sources, apart=apart)
+    kept = np.isin(sources, apart)
+    assert (data.folds[kept] == -1).all() and (data.places[kept] == -1).all()
+    assert (data.folds[~kept] == without.folds[~kept]).all() and (data.places[~kept] == without.places[~kept]).all()
+
+
 def test_submissions_keep_every_train_source_in_its_fold(tmp_path):
     """With test rows appended, train's test-like sources stay in their folds: a submission learns from them all"""
     n = 3_000

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from scripts.compare_runs import (
-    ALPHA, TEST_LIKE, TEST_LIKE_SPLIT, Comparison, bootstrap_changes, compare, lb_interval, main, paired, sign_flip_p,
+    ALPHA, NOVEL_SPLIT, TEST_LIKE, TEST_LIKE_SPLIT, Comparison, bootstrap_changes, compare, lb_interval, main, paired, sign_flip_p,
     verdict,
 )
 
@@ -224,6 +224,21 @@ def test_changes_name_what_differs(baseline, candidate, expected):
     """Settings both runs read and differ are named, and code unless both ran one clean commit"""
     from scripts.compare_runs import _changes
     assert _changes(baseline, candidate) == expected
+
+
+def test_de_novo_gains_show_on_the_test_like_molecules_withheld(tmp_path):
+    """TEST_LIKE's molecules again, every spectrum of theirs out of train: only de novo guesses can move them"""
+    from scripts.compare_runs import report
+    record = _record()
+    withheld = record[record["split"] == TEST_LIKE_SPLIT].assign(split=NOVEL_SPLIT, reciprocal_rank=0.0)
+    record = pd.concat([record, withheld], ignore_index=True)
+    text = report(_save(tmp_path / "baseline", record), _save(tmp_path / "same", record))
+    assert "De novo: NO CHANGE on the same 250 molecules" in text
+    denovo = _moved(record, _split_rows(record, 0.0, 30, NOVEL_SPLIT), 1.0)
+    text = report(tmp_path / "baseline", _save(tmp_path / "denovo", denovo))
+    assert f"Verdict: NO CHANGE on the 250 molecules of {TEST_LIKE}" in text
+    assert "De novo: IMPROVED on the same 250 molecules with no spectrum of theirs in train: +0.1200" in text
+    assert "Overall: NO CHANGE." in text
 
 
 def _save(directory: Path, record: pd.DataFrame) -> Path:
