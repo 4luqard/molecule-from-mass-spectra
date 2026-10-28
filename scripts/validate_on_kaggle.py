@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Runs main._validate on Kaggle for versions of the code, and downloads every version's per-molecule record.
+
+Each RUN is LABEL[@SOURCE][:NAME=VALUE,...]. SOURCE is a git ref or a directory holding the modules, the working
+tree when omitted; each NAME=VALUE sets a constant of main, or of the module NAME names ("DENOVO=False",
+"denovo.GUESSES=3"). The runs share one private notebook, KERNEL, each in its own process, so the vector store is
+built once and the metric's RDKit calls are canonicalized once. Every run's record lands in
+runs/<UTC time>-<LABEL>/, its run.json noting where its code came from, for scripts/compare_runs.py.
+
+Usage: python3 scripts/validate_on_kaggle.py [--stage-only] [--kernel OWNER/SLUG] RUN [RUN ...]
+Example: python3 scripts/validate_on_kaggle.py shortlist:DENOVO=False incumbent
+The Kaggle CLI must be signed in (KAGGLE_CONFIG_DIR names the directory of kaggle.json when it is not ~/.kaggle).
+"""
+import argparse
+import ast
+import base64
+import hashlib
+import json
+import lzma
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import pyarrow.parquet as pq
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+KERNEL = "turhantas/casmi26-validation"
+COMPETITION = "enveda-CASMI26-molecule-id-mass-spectra"
+RDKIT_WHEELS = "metric/rdkit-2026-3-3-wheel"  # the competition metric's RDKit, which Kaggle's image lacks
+MODULES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denovo.py", "formula_from_mass.py",
+           "formula_from_spectrum.py", "formula_lists.py", "formula_scoring.py")
+RECORDS = b"def _save_run("  # what a main.py saving per-molecule records defines
+KERNEL_DIR = REPO_ROOT / "build" / "validation"
+RUNS_DIR = REPO_ROOT / "runs"
+POLL_SECONDS = 30
+STATUS_FAILURES = 10  # consecutive failed status checks after which the wait gives up
+LABEL = re.compile(r"[A-Za-z0-9_.-]+")
+CACHE = b'''"""Stands in for the gitignored local cache.py: GlobalCache's dictionary, pickled in the working directory."""
+import os
+import pickle
+
+
+class GlobalCache:
+    def __init__(self, path="cache.pickle"):
+        self.path = path
+        self.cache = pickle.load(open(path, "rb")) if os.path.exists(path) else {}
+
+    def save(self):
+        with open(self.path, "wb") as file:
+            pickle.dump(self.cache, file)
+'''
+
+
+@dataclass(frozen=True)
+class Run:
+    """A version of the code to validate: its label, where its modules come from, and the constants it sets."""
+    label: str
+    source: str | None  # a git ref or a directory; None for the working tree
+    settings: dict = field(default_factory=dict)
+
+
+def log(message: str) -> None:
+    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}", flush=True)
+
+
+def parse_run(spec: str) -> Run:
+    """The Run that LABEL[@SOURCE][:NAME=VALUE,...] describes; values are Python literals, or else text.
+
+    Raises:
+        ValueError: If the label is not a plain name or a setting has no value.
+    """
+    head, _, assignments = spec.partition(":")
+    label, _, source = head.partition("@")
+    if not LABEL.fullmatch(label):
+        raise ValueError(f"Run label {label!r} must be letters, digits, '_', '.' or '-'")
+    settings = {}
+    for assignment in filter(None, assignments.split(",")):
+        name, assigned, value = assignment.partition("=")
+        if not assigned:
+            raise ValueError(f"Setting {assignment!r} of run {label} needs a value: NAME=VALUE")
+        try:
+            settings[name] = ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            settings[name] = value
+    return Run(label, source or None, settings)
+
+
+def _git(*arguments: str) -> str:
+    return subprocess.run(["git", "-C", str(REPO_ROOT), *arguments], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def module_files(source: str | None) -> dict[str, bytes]:
+    """The MODULES of a version, by name: of the working tree, a directory or a git ref; those it lacks left out.
+
+    Raises:
+        ValueError: If the version has no main.py, or one saving no per-molecule records.
+    """
+    if source is None or Path(source).is_dir():
+        directory = REPO_ROOT if source is None else Path(source)
+        files = {name: (directory / name).read_bytes() for name in MODULES if (directory / name).is_file()}
+    else:
+        files = {}
+        for name in MODULES:
+            shown = subprocess.run(["git", "-C", str(REPO_ROOT), "show", f"{source}:{name}"], capture_output=True)
+            if not shown.returncode:
+                files[name] = shown.stdout
+    if "main.py" not in files:
+        raise ValueError(f"{source} is neither a directory nor a git ref holding main.py")
+    if RECORDS not in files["main.py"]:
+        raise ValueError(f"main.py of {source} saves no per-molecule records: cherry-pick the commit adding "
+                         f"_save_run onto it first")
+    return files
+
+
+def provenance(run: Run) -> dict:
+    """Where a run's code comes from, and the constants it sets, for its run.json."""
+    if run.source is None:
+        dirty = _git("status", "--porcelain", "--", *MODULES)
+        return {"source": "working tree", "commit": _git("rev-parse", "--short", "HEAD") + ("-dirty" if dirty else ""),
+                "overrides": run.settings}
+    if Path(run.source).is_dir():
+        return {"source": str(Path(run.source).resolve()), "overrides": run.settings}
+    return {"source": run.source, "commit": _git("rev-parse", "--short", run.source), "overrides": run.settings}
+
+
+def train_sources() -> Path:
+    """The train sources main._cached_train_sources last cached, by which every Kaggle run splits train."""
+    cached = sorted((REPO_ROOT / "data/cache/train_sources").glob("*.npy"), key=lambda path: path.stat().st_mtime)
+    rows = pq.ParquetFile(REPO_ROOT / "data/raw/train.parquet").metadata.num_rows
+    if not cached or len(np.load(cached[-1], mmap_mode="r")) != rows:
+        raise SystemExit("Run main.py locally first: Kaggle runs split train by the sources it caches")
+    return cached[-1]
+
+
+def _cell(source: str) -> dict:
+    return {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": source}
+
+
+def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL) -> None:
+    """Writes the notebook validating `runs` and its Kaggle metadata to kernel_dir.
+
+    Its first cell restores each run's modules into code/<label>/, the
+    driver, the stand-in for cache.py and the train `sources`; the next runs
+    the driver once per run; the last leaves only runs/ and the log.
+    """
+    blobs, layouts = {}, {}
+
+    def blob(content: bytes) -> str:
+        key = hashlib.sha256(content).hexdigest()
+        blobs[key] = base64.b64encode(lzma.compress(content)).decode("ascii")
+        return key
+
+    for run in runs:
+        layouts[run.label] = {name: blob(content) for name, content in module_files(run.source).items()}
+    files = {"driver.py": blob((REPO_ROOT / "scripts/validation_driver.py").read_bytes()), "cache.py": blob(CACHE)}
+    restore = (
+        "# Restore every run's modules, the driver, the stand-in for the local cache.py and the train sources.\n"
+        "import base64\nimport lzma\nfrom pathlib import Path\n\n"
+        f"_blobs = {blobs!r}\n_layouts = {layouts!r}\n_files = {files!r}\n"
+        "for _label, _layout in _layouts.items():\n"
+        "    for _name, _key in _layout.items():\n"
+        "        Path('code', _label).mkdir(parents=True, exist_ok=True)\n"
+        "        Path('code', _label, _name).write_bytes(lzma.decompress(base64.b64decode(_blobs[_key])))\n"
+        "for _name, _key in _files.items():\n"
+        "    Path(_name).write_bytes(lzma.decompress(base64.b64decode(_blobs[_key])))\n"
+        f"Path('train_sources.npy.xz').write_bytes(base64.b64decode({base64.b64encode(lzma.compress(sources.read_bytes())).decode('ascii')!r}))\n"
+    )
+    settings = json.dumps({run.label: run.settings for run in runs})
+    validate = (
+        "# Validate each run in its own process, so one failing leaves the others' records.\n"
+        "import json\nimport subprocess\nimport sys\nimport time\n\n"
+        f"for _label, _settings in json.loads({settings!r}).items():\n"
+        "    _started = time.time()\n"
+        "    _code = subprocess.run([sys.executable, 'driver.py', _label, json.dumps(_settings)]).returncode\n"
+        "    print(f'{_label}: exit {_code} after {time.time() - _started:.0f} s', flush=True)\n"
+    )
+    cleanup = (
+        "# Leave only the records and the log as output.\n"
+        "import shutil\nfrom pathlib import Path\n\n"
+        "shutil.rmtree('code', ignore_errors=True)\n"
+        "for _name in ('driver.py', 'cache.py', 'cache.pickle', 'train_sources.npy.xz'):\n"
+        "    Path(_name).unlink(missing_ok=True)\n"
+    )
+    notebook = {"cells": [_cell(restore), _cell(validate), _cell(cleanup)],
+                "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+                             "language_info": {"name": "python"}},
+                "nbformat": 4, "nbformat_minor": 4}
+    kernel_dir.mkdir(parents=True, exist_ok=True)
+    (kernel_dir / "validation.ipynb").write_text(json.dumps(notebook))
+    metadata = {"id": kernel, "title": kernel.split("/")[-1], "code_file": "validation.ipynb", "language": "python",
+                "kernel_type": "notebook", "is_private": True, "enable_gpu": False, "enable_tpu": False,
+                "enable_internet": False, "dataset_sources": [RDKIT_WHEELS], "competition_sources": [COMPETITION],
+                "kernel_sources": [], "model_sources": []}
+    (kernel_dir / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+
+
+def push(kernel_dir: Path) -> int:
+    """Pushes kernel_dir as a new version of its kernel, which Kaggle then runs; returns the version."""
+    reply = subprocess.run(["kaggle", "kernels", "push", "-p", str(kernel_dir)], capture_output=True, text=True)
+    pushed = re.search(r"Kernel version (\d+) successfully pushed", reply.stdout)
+    if not pushed:
+        raise RuntimeError(f"Kaggle did not accept the push: {reply.stdout}{reply.stderr}")
+    return int(pushed.group(1))
+
+
+def wait(kernel: str) -> str:
+    """Polls the kernel's latest version until its run ends, logging its status; returns the last one."""
+    failures = 0
+    while True:
+        time.sleep(POLL_SECONDS)
+        status = subprocess.run(["kaggle", "kernels", "status", kernel], capture_output=True, text=True)
+        if status.returncode:
+            failures += 1
+            if failures == STATUS_FAILURES:
+                raise RuntimeError(f"Status checks of {kernel} keep failing: {status.stderr.strip()}")
+            continue
+        failures = 0
+        log(status.stdout.strip())
+        if not any(state in status.stdout for state in ("QUEUED", "RUNNING")):
+            return status.stdout.strip()
+
+
+def collect(output: Path, runs_dir: Path, stamp: str, notes: dict[str, dict]) -> tuple[list[Path], list[str]]:
+    """Moves each run's record from a kernel's output to runs_dir/<stamp>-<label>/, noting its provenance.
+
+    Args:
+        output: The kernel's downloaded output, holding runs/<label>/ and its log.
+        runs_dir: Where records are kept.
+        stamp: When the runs were pushed.
+        notes: Each run's provenance, by label, merged into its run.json.
+
+    Returns:
+        The records' new directories, and the labels of runs that saved none.
+    """
+    logs = sorted(output.glob("*.log"))
+    collected, missing = [], []
+    for label, note in notes.items():
+        record = output / "runs" / label
+        if not (record / "molecules.parquet").is_file():
+            missing.append(label)
+            continue
+        destination = runs_dir / f"{stamp}-{label}"
+        shutil.copytree(record, destination)
+        summary = destination / "run.json"
+        summary.write_text(json.dumps({**json.loads(summary.read_text()), "label": label, **note}, indent=1) + "\n")
+        if logs:
+            shutil.copyfile(logs[0], destination / "kaggle.log")
+        collected.append(destination)
+    return collected, missing
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("runs", nargs="+", type=parse_run, metavar="RUN",
+                        help="LABEL[@SOURCE][:NAME=VALUE,...], SOURCE a git ref or directory (default: working tree)")
+    parser.add_argument("--kernel", default=KERNEL, help="private Kaggle notebook to run them in")
+    parser.add_argument("--stage-only", action="store_true", help="write the notebook without pushing it")
+    args = parser.parse_args(argv)
+    if len({run.label for run in args.runs}) != len(args.runs):
+        parser.error("every run needs its own label")
+    notes = {run.label: provenance(run) for run in args.runs}
+    stage(args.runs, KERNEL_DIR, train_sources(), args.kernel)
+    log(f"Staged {', '.join(notes)} in {KERNEL_DIR}")
+    if args.stage_only:
+        return 0
+    stamp = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    version = push(KERNEL_DIR)
+    log(f"Pushed version {version} of {args.kernel}; waiting for its run")
+    status = wait(args.kernel)
+    with tempfile.TemporaryDirectory() as output:
+        subprocess.run(["kaggle", "kernels", "output", args.kernel, "-p", output], check=True,
+                       stdout=subprocess.DEVNULL)
+        collected, missing = collect(Path(output), RUNS_DIR, stamp, notes)
+        if missing:
+            RUNS_DIR.mkdir(exist_ok=True)
+            for kernel_log in Path(output).glob("*.log"):
+                shutil.copyfile(kernel_log, RUNS_DIR / f"{stamp}-kaggle.log")
+    for directory in collected:
+        log(f"Saved {directory}")
+    if missing:
+        log(f"No record of {', '.join(missing)} ({status}); see {RUNS_DIR / f'{stamp}-kaggle.log'}")
+    return 1 if missing else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
