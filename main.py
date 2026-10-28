@@ -153,6 +153,24 @@ PLACEMENT = "beaten_free"  # "beaten": right after the library guesses holding a
 NOVEL_FIRST_BELOW = 0.7  # cosine under which a library guess, not a copy, yields its place to the de novo ones
 NOVEL_CONFIDENT = 0.7  # cosine from which a de novo guess displaces all but the best library guess
 NOVEL_AFTER = 1  # best library guesses the de novo ones follow otherwise, under "after"
+PUBCHEM = True  # guess each molecule the best-documented PubChem structures of its mass too (_documented)
+PUBCHEM_DATASET = "casmi26-pubchem-popularity-prior"  # public Kaggle dataset of PubChem structures sorted by
+# neutral mass, with each one's substance records and PubMed articles: of the 250 enveda-np-examples molecules, the
+# best documented structure within 10 ppm of the answer's mass is the answer for 66% (its README)
+PUBCHEM_OWNER = "dmitriigluzdov"  # whose datasets Kaggle mounts under /kaggle/input/datasets/<owner>/ in new notebooks
+PUBCHEM_PARTS = (  # file prefixes of each part's masses, offsets and SMILES, then of its InChIKey14s and documentation
+    ("casmi26-pubchem-tier/pc_", "pc_"),  # 105,875,489 structures, sorted by neutral mass
+    ("delta_pc_", "delta_pc_"),  # 36,303 absent from it
+    ("growth_pc_", "growth_pc_"),  # 11,177 deposited since
+)
+PUBCHEM_PPM = 10.0  # ppm of a molecule's mass the PubChem structures guessed are within
+PUBCHEM_NP_BONUS = 0.0  # documentation a structure in COCONUT, LOTUS or NPAtlas gains, test molecules being natural
+# products
+PUBCHEM_BELOW = 0.7  # library cosine under which a library match yields its place to the PubChem guesses
+PUBCHEM_SEEN_PENALTY = 0.0  # documentation a structure the library holds loses unless its cosine reaches PUBCHEM_BELOW:
+# a molecule unlike its library spectra is likely not it, and test molecules without public spectra are in no library
+PUBCHEM_PLACEMENT = "confident"  # "confident": right after the library matches whose cosine reaches PUBCHEM_BELOW,
+# first when none does; "gate": first when none does, else in the places the library leaves free
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
@@ -1023,6 +1041,16 @@ def _legacy_guesses(
                 made[molecule_id] = ([guess for guess, _, _ in scored], scored)
     guesses = {molecule_id: _placed(smiles, scored, (novel or {}).get(molecule_id))
                for molecule_id, (smiles, scored) in made.items()}
+    if PUBCHEM:
+        library_keys = set(library["inchikey14"].astype(str).unique())
+        confident = {molecule_id: {key for _, key, score in scored if key in library_keys and score >= PUBCHEM_BELOW}
+                     for molecule_id, (_, scored) in made.items()}
+        documented = _documented(spectra, library_keys=library_keys, confident=confident)
+        guesses = {molecule_id: _documented_placed(smiles, made[molecule_id][1], documented.get(molecule_id, []),
+                                                   library_keys)
+                   for molecule_id, smiles in guesses.items()}
+        led = sum(bool(found) and guesses[molecule_id][0] == found[0][0] for molecule_id, found in documented.items())
+        console.log(f"A PubChem structure leads the guesses of {led:,} molecules")
     fallbacks = sum(not scored for _, scored in made.values())
     library_smiles = set(library["normalized_smiles"].unique())
     analogs = sum(guess not in library_smiles for _, scored in made.values() for guess, _, _ in scored)
@@ -1492,6 +1520,132 @@ def _configured_guesses(
         modified=bool(policy.get("modified", False)), analog_penalty=float(policy.get("analog_penalty", 0.1)),
         sibling_penalty=float(policy.get("sibling_penalty", 0.05)), model_tiebreak=policy.get("method") == "model_tiebreak",
     )
+
+
+# ---- PubChem ----
+
+def _pubchem_dir() -> Path:
+    """Finds PUBCHEM_DATASET's directory: where Kaggle mounts it, else data/external/ in the working directory or a
+    parent, which locally holds its supplements alone.
+
+    Raises:
+        FileNotFoundError: If no such directory exists.
+    """
+    candidates = [KAGGLE_INPUT / "datasets" / PUBCHEM_OWNER / PUBCHEM_DATASET, KAGGLE_INPUT / PUBCHEM_DATASET]
+    candidates += [base / "data" / "external" / PUBCHEM_DATASET for base in (Path.cwd(), *Path.cwd().parents)]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    raise FileNotFoundError(f"No directory holds {PUBCHEM_DATASET}; attach it to the notebook")
+
+
+def _pubchem_parts(directory: Path) -> list[dict[str, np.ndarray]]:
+    """PUBCHEM_PARTS' arrays found in `directory`, memory-mapped: "mass" (sorted), "off" and "smiles" (each row's
+    SMILES is smiles[off[row]:off[row + 1]]), "ik14", "lsid" and "lpmid" (ln(1 + substance records) and
+    ln(1 + PubMed articles)), and "np" (bits of membership in COCONUT, LOTUS and NPAtlas).
+
+    Raises:
+        FileNotFoundError: If a part is missing on Kaggle, where every one must be mounted.
+    """
+    parts = []
+    for structures, annotations in PUBCHEM_PARTS:
+        files = {name: directory / f"{structures}{name}.npy" for name in ("mass", "off", "smiles")}
+        files |= {name: directory / f"{annotations}{name}.npy" for name in ("ik14", "lsid", "lpmid", "np")}
+        if all(path.is_file() for path in files.values()):
+            parts.append({name: np.load(path, mmap_mode="r") for name, path in files.items()})
+        elif KAGGLE_INPUT.is_dir():
+            raise FileNotFoundError(f"{directory} lacks the PubChem part {structures}*")
+    return parts
+
+
+def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_keys: set | None = None,
+                confident: dict[str, set] | None = None) -> dict[str, list[tuple[str, str]]]:
+    """Each molecule's TOP_K best-documented PubChem structures within PUBCHEM_PPM of its mass, one per InChIKey14.
+
+    A molecule's mass is the median of those its spectra's adducts and
+    precursor m/z give (_molecule_mass). A structure is as documented as
+    ln(1 + its substance records) + ln(1 + its PubMed articles), the
+    dataset's prior, plus PUBCHEM_NP_BONUS when it is a known natural
+    product, less PUBCHEM_SEEN_PENALTY when the library holds it but it is
+    not one of the molecule's confident library matches; ties keep the order
+    of mass.
+
+    Args:
+        spectra: The molecules' spectra, with "molecule_id", "adduct" and "precursor_mz".
+        directory: PUBCHEM_DATASET's directory; _pubchem_dir() if None.
+        library_keys: The library's InChIKey14s; none if None.
+        confident: Each molecule's library matches whose cosine reaches PUBCHEM_BELOW, by InChIKey14.
+
+    Returns:
+        Each molecule's guesses as SMILES and InChIKey14, best documented first; none for a molecule without a mass.
+    """
+    parts = _pubchem_parts(directory or _pubchem_dir())
+    masses = pd.Series([_molecule_mass(str(adduct), float(mz)) for adduct, mz in
+                        zip(spectra["adduct"], spectra["precursor_mz"])], dtype=float)
+    medians = masses.groupby(spectra["molecule_id"].to_numpy(), sort=False).median()
+    guesses = {}
+    for molecule_id, mass in medians.items():
+        windows = []  # each part's index, first row and rows past the last within PUBCHEM_PPM of the mass
+        if np.isfinite(mass):
+            for index, part in enumerate(parts):
+                start = np.searchsorted(part["mass"], mass * (1 - PUBCHEM_PPM * 1e-6), side="left")
+                stop = np.searchsorted(part["mass"], mass * (1 + PUBCHEM_PPM * 1e-6), side="right")
+                if stop > start:
+                    windows.append((index, start, stop))
+        found = np.concatenate([np.full(stop - start, index) for index, start, stop in windows] or [np.empty(0, int)])
+        rows = np.concatenate([np.arange(start, stop) for _, start, stop in windows] or [np.empty(0, int)])
+        documentation = np.concatenate([
+            parts[index]["lsid"][start:stop].astype(np.float32) + parts[index]["lpmid"][start:stop].astype(np.float32)
+            + np.float32(PUBCHEM_NP_BONUS) * (parts[index]["np"][start:stop] > 0)
+            for index, start, stop in windows] or [np.empty(0, np.float32)])
+        if PUBCHEM_SEEN_PENALTY and library_keys:
+            kept = (confident or {}).get(molecule_id, set())
+            seen = [key in library_keys and key not in kept for key in (
+                key.decode() for index, start, stop in windows for key in parts[index]["ik14"][start:stop])]
+            documentation -= np.float32(PUBCHEM_SEEN_PENALTY) * np.array(seen, dtype=bool)
+        guessed = {}
+        for best in np.argsort(-documentation, kind="stable"):
+            part, row = parts[found[best]], rows[best]
+            key = part["ik14"][row].decode()
+            if key not in guessed:
+                guessed[key] = bytes(part["smiles"][part["off"][row]:part["off"][row + 1]]).decode()
+                if len(guessed) == TOP_K:
+                    break
+        guesses[molecule_id] = [(smiles, key) for key, smiles in guessed.items()]
+    console.log(f"Found PubChem structures within {PUBCHEM_PPM:g} ppm for "
+                f"{sum(map(bool, guesses.values())):,} of {len(guesses):,} molecules")
+    return guesses
+
+
+def _documented_placed(guesses: list[str], scored: list[tuple[str, str, float]], documented: list[tuple[str, str]],
+                       library_keys: set) -> list[str]:
+    """A molecule's guesses with its PubChem ones placed among them by PUBCHEM_PLACEMENT, at most TOP_K.
+
+    Args:
+        guesses: Its guesses, de novo ones placed.
+        scored: Its library matches and analogs as _scored_distinct gives them.
+        documented: Its PubChem guesses as _documented gives them.
+        library_keys: The library's InChIKey14s, which tell its matches from analogs.
+
+    Returns:
+        Its guesses, each InChIKey14 once, in the first of its places.
+    """
+    keys = {smiles: key for smiles, key, _ in scored}
+    confident = {key for _, key, score in scored if key in library_keys and score >= PUBCHEM_BELOW}
+    if PUBCHEM_PLACEMENT == "gate":
+        lead = guesses if confident else []
+    else:  # "confident"
+        lead = [smiles for smiles in guesses if keys.get(smiles) in confident]
+    led = set(lead)
+    ordered = [(smiles, keys.get(smiles) or _inchikey14(smiles)) for smiles in lead] + documented
+    ordered += [(smiles, keys.get(smiles) or _inchikey14(smiles)) for smiles in guesses if smiles not in led]
+    placed, seen = [], set()
+    for smiles, key in ordered:
+        key = key or smiles  # RDKit cannot read it: its own identity
+        if key not in seen:
+            seen.add(key)
+            placed.append(smiles)
+    return placed[:TOP_K]
 
 
 # ---- Submission ----

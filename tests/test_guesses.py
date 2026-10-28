@@ -94,8 +94,9 @@ def _analog_smiles(smiles, modification):
 
 @pytest.fixture(autouse=True)
 def ungated(monkeypatch):
-    """main without analogs, and merging them ungated in the order they are made when a test turns them on, as
-    these tests were written for; the gate and tie order have tests of their own"""
+    """main without analogs or PubChem guesses, and merging analogs ungated in the order they are made when a test
+    turns them on, as these tests were written for; the gate, tie order and PubChem guesses have tests of their own"""
+    monkeypatch.setattr(main, "PUBCHEM", False)
     monkeypatch.setattr(main, "ANALOGS", False)
     monkeypatch.setattr(main, "ANALOGS_BELOW", 1.01)
     monkeypatch.setattr(main, "ANALOG_TIES", "none")

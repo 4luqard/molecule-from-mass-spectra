@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, parent_dir)
+
+import main
+from main import TOP_K, _documented, _documented_placed
+
+PUBCHEM_DIR = Path(parent_dir) / "data" / "external" / main.PUBCHEM_DATASET  # the dataset's supplements, as on Kaggle
+PROTON = 1.007276452321  # Da, what an [M+H]+ ion weighs more than its molecule
+
+
+@pytest.fixture(scope="module")
+def delta():
+    """The dataset's version-4 supplement, in the layout of every part main reads"""
+    if not (PUBCHEM_DIR / "delta_pc_mass.npy").is_file():
+        pytest.skip(f"the PubChem supplements are not in {PUBCHEM_DIR}")
+    return {name: np.load(PUBCHEM_DIR / f"delta_pc_{name}.npy") for name in ("mass", "ik14", "lsid", "lpmid")}
+
+
+def _spectra(*masses):
+    """One [M+H]+ spectrum of each molecule of these masses, molecule i named m_i"""
+    return pd.DataFrame({"molecule_id": [f"m_{i}" for i in range(len(masses))], "adduct": "[M+H]+",
+                         "precursor_mz": [mass + PROTON for mass in masses]})
+
+
+def _crowded_mass(delta):
+    """The supplement's mass with the most distinct InChIKey14s within PUBCHEM_PPM of it"""
+    mass = delta["mass"]
+    stops = np.searchsorted(mass, mass * (1 + main.PUBCHEM_PPM * 1e-6), side="right")
+    return float(mass[np.argmax(stops - np.arange(len(mass)))])
+
+
+def test_guesses_the_best_documented_structures_of_the_molecules_mass(delta):
+    """A molecule's PubChem guesses are the structures within PUBCHEM_PPM of its mass, best documented first"""
+    mass = _crowded_mass(delta)
+    guessed = _documented(_spectra(mass), PUBCHEM_DIR)["m_0"]
+    near = np.abs(delta["mass"] - mass) <= mass * main.PUBCHEM_PPM * 1e-6
+    documentation = delta["lsid"].astype(np.float32) + delta["lpmid"].astype(np.float32)
+    best = {}
+    for key, value in zip(delta["ik14"][near], documentation[near]):
+        best[key.decode()] = max(best.get(key.decode(), -1.0), float(value))
+    assert 1 < len(guessed) <= TOP_K
+    assert {key for _, key in guessed} <= set(best)
+    assert [best[key] for _, key in guessed] == sorted((best[key] for _, key in guessed), reverse=True)
+    assert best[guessed[0][1]] == max(best.values())
+
+
+def test_guesses_one_structure_per_inchikey14(delta):
+    """Two PubChem rows of one InChIKey14 make one guess"""
+    keys = [key for _, key in _documented(_spectra(_crowded_mass(delta)), PUBCHEM_DIR)["m_0"]]
+    assert len(keys) == len(set(keys))
+
+
+def test_guesses_readable_smiles_of_the_structures(delta):
+    """Each guess is the SMILES PubChem holds for its InChIKey14"""
+    for smiles, key in _documented(_spectra(_crowded_mass(delta)), PUBCHEM_DIR)["m_0"]:
+        assert main._inchikey14(smiles) == key
+
+
+def test_a_known_natural_product_gains_the_bonus(delta, monkeypatch):
+    """With PUBCHEM_NP_BONUS, a structure in COCONUT, LOTUS or NPAtlas leads the better documented others"""
+    flags = np.load(PUBCHEM_DIR / "delta_pc_np.npy")
+    natural = {key.decode() for key in delta["ik14"][flags > 0]}
+    masses = [float(delta["mass"][row]) for row in np.flatnonzero(flags)]
+    led = [mass for mass in masses if _documented(_spectra(mass), PUBCHEM_DIR)["m_0"][0][1] not in natural]
+    assert led  # a known natural product another structure leads
+    monkeypatch.setattr(main, "PUBCHEM_NP_BONUS", 100.0)
+    assert _documented(_spectra(led[0]), PUBCHEM_DIR)["m_0"][0][1] in natural
+
+
+def test_a_structure_the_library_holds_loses_the_penalty_unless_confident(delta, monkeypatch):
+    """With PUBCHEM_SEEN_PENALTY, the best-documented structure yields its lead when the library holds it and it is
+    not one of the molecule's confident library matches, and keeps it when it is"""
+    spectra = _spectra(_crowded_mass(delta))
+    first = _documented(spectra, PUBCHEM_DIR)["m_0"][0][1]
+    monkeypatch.setattr(main, "PUBCHEM_SEEN_PENALTY", 100.0)
+    assert _documented(spectra, PUBCHEM_DIR, {first}, {})["m_0"][0][1] != first
+    assert _documented(spectra, PUBCHEM_DIR, {first}, {"m_0": {first}})["m_0"][0][1] == first
+    assert _documented(spectra, PUBCHEM_DIR)["m_0"][0][1] == first
+
+
+def test_a_mass_without_structures_gets_no_guess(delta):
+    """No PubChem structure weighs 5,000 Da, and an unknown adduct gives no mass to search"""
+    spectra = pd.concat([_spectra(5_000.0), _spectra(300.0).assign(molecule_id="m_1", adduct="[Cat]2+")])
+    assert _documented(spectra, PUBCHEM_DIR) == {"m_0": [], "m_1": []}
+
+
+LIBRARY = [(f"C{'C' * i}O", f"LIBRARY{i:07d}", 0.9 - 0.05 * i) for i in range(TOP_K)]  # cosines 0.9 down to -0.3
+DOCUMENTED = [(f"N{'C' * i}N", f"DOCUMENTED{i:04d}") for i in range(5)]
+
+
+@pytest.mark.parametrize("placement, best, first, after", [
+    ("confident", 0.9, 0, 5), ("confident", 0.65, 0, 0), ("gate", 0.9, 0, TOP_K), ("gate", 0.65, 0, 0),
+])
+def test_placement_rules(monkeypatch, placement, best, first, after):
+    """PUBCHEM_PLACEMENT puts the PubChem guesses right after the library matches whose cosine reaches PUBCHEM_BELOW
+    ("confident"), or first when none does and else in free places only ("gate")"""
+    monkeypatch.setattr(main, "PUBCHEM_PLACEMENT", placement)
+    scored = [(smiles, key, cosine - 0.9 + best) for smiles, key, cosine in LIBRARY]
+    placed = _documented_placed([smiles for smiles, _, _ in scored], scored, DOCUMENTED, {key for _, key, _ in scored})
+    assert len(placed) == TOP_K
+    assert placed[:after] == [smiles for smiles, _, _ in scored[:after]]
+    assert placed[after:after + len(DOCUMENTED)] == [smiles for smiles, _ in DOCUMENTED][:TOP_K - after]
+
+
+def test_a_library_match_is_not_guessed_again_from_pubchem(monkeypatch):
+    """A PubChem structure the library guesses keeps the better of its two places, and is guessed once"""
+    monkeypatch.setattr(main, "PUBCHEM_PLACEMENT", "confident")
+    scored = [(smiles, key, cosine - 0.3) for smiles, key, cosine in LIBRARY]  # none confident
+    documented = [DOCUMENTED[0], ("CCCCCCO", LIBRARY[5][1])]
+    placed = _documented_placed([smiles for smiles, _, _ in scored], scored, documented, {key for _, key, _ in scored})
+    assert placed[:2] == [DOCUMENTED[0][0], "CCCCCCO"]
+    assert placed.count("CCCCCCO") == 1
+    assert len(placed) == TOP_K
+
+
+def test_pubchem_guesses_lead_random_ones(monkeypatch):
+    """A molecule without library matches is guessed its PubChem structures before random library molecules"""
+    monkeypatch.setattr(main, "PUBCHEM_PLACEMENT", "confident")
+    placed = _documented_placed(["CCO", "CCN"], [], DOCUMENTED, set())
+    assert placed == [smiles for smiles, _ in DOCUMENTED] + ["CCO", "CCN"]
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

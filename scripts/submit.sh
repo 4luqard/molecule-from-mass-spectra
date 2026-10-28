@@ -22,6 +22,7 @@ set -euo pipefail
 readonly COMPETITION="enveda-CASMI26-molecule-id-mass-spectra"
 readonly KERNEL="turhantas/casmi26-mass-shortlist-baseline"
 readonly RDKIT_WHEELS="metric/rdkit-2026-3-3-wheel"  # the competition metric's RDKit, for Kaggle's image lacks it
+readonly PUBCHEM="dmitriigluzdov/casmi26-pubchem-popularity-prior"  # the PubChem structures main._documented guesses
 readonly POLL_SECONDS=15
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly REPO_ROOT
@@ -156,7 +157,7 @@ PYTHON
   "is_private": true,
   "enable_gpu": false,
   "enable_internet": false,
-  "dataset_sources": ["${RDKIT_WHEELS}"],
+  "dataset_sources": ["${RDKIT_WHEELS}", "${PUBCHEM}"],
   "competition_sources": ["${COMPETITION}"]
 }
 JSON
