@@ -28,12 +28,14 @@ import inspect
 import pickle
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from rdkit import Chem, RDLogger, rdBase
+from rdkit.Chem import rdMolDescriptors
 from scipy import sparse
 
 import formula_from_mass as ffm
@@ -500,8 +502,18 @@ def ranked_formulas(learned: Learned, fold: int, rows: np.ndarray) -> tuple[np.n
     return molecules.frame["source"].to_numpy(), out["top"].astype(np.int64), out["top_found"]
 
 
+@lru_cache(maxsize=262_144)
+def _made_of(smiles: str) -> tuple[tuple[tuple[str, str], ...], float]:
+    """A molecule's splits, as splits gives them, by their head's and tail's SMILES, and its monoisotopic mass;
+    no splits and NaN if RDKit cannot read it."""
+    molecule = Chem.MolFromSmiles(smiles)
+    if molecule is None:
+        return (), float("nan")
+    return tuple((head, tail) for _, head, tail in splits(smiles)), rdMolDescriptors.CalcExactMolWt(molecule)
+
+
 def guesses(learned: Learned, fold: int, rows: np.ndarray, queries: sparse.csr_matrix, query_rows: dict,
-            molecule_of_source: dict, row_vectors) -> dict:
+            molecule_of_source: dict, row_vectors, extra: dict | None = None) -> dict:
     """Each molecule's GUESSES de novo guesses, best first, and their cosines to the molecule's spectra.
 
     A molecule's candidates are the pairs of its FORMULAS first formulas'
@@ -520,6 +532,8 @@ def guesses(learned: Learned, fold: int, rows: np.ndarray, queries: sparse.csr_m
         query_rows: Each molecule's rows in `queries`, by molecule id.
         molecule_of_source: The molecule id of each source of `rows`.
         row_vectors: main._vectors of ascending train rows.
+        extra: More candidates of each molecule id, as SMILES, the analogs main makes; each made after its de novo
+            ones, its spectrum predicted the same way, from the profiles of its halves when library halves make it.
 
     Returns:
         Per molecule id with a candidate: its guesses' SMILES and cosines.
@@ -531,6 +545,8 @@ def guesses(learned: Learned, fold: int, rows: np.ndarray, queries: sparse.csr_m
     by_source = pd.Series(rows).groupby(data.sources[rows]).apply(np.asarray)
     positive = data.train["ionization_mode"].to_numpy().astype(str) == "positive"
     planned = []  # per molecule: its id, whether it is read in positive mode, and its candidates
+    index = {half: i for i, half in enumerate(halves_.smiles)} if extra else {}
+    extras = 0
     for source, ranked, has in zip(sources, formulas, found):
         tops = []
         for row in by_source[source]:
@@ -545,9 +561,17 @@ def guesses(learned: Learned, fold: int, rows: np.ndarray, queries: sparse.csr_m
                 smiles = join(halves_.smiles[head], halves_.smiles[tail])
                 if smiles is not None and smiles not in made:
                     made[smiles] = (head, tail, float(formula @ ffm.ELEMENT_MASSES))
+        for smiles in (extra or {}).get(molecule_of_source[source], ()):
+            cuts, mass = _made_of(smiles)
+            if smiles in made or not np.isfinite(mass):
+                continue
+            head, tail = next(((index[h], index[t]) for h, t in cuts if h in index and t in index), (-1, -1))
+            made[smiles] = (head, tail, mass)
+            extras += 1
         if made:
             planned.append((molecule_of_source[source], bool(positive[by_source[source][0]]), made))
-    halves_used = {half for _, _, made in planned for head, tail, _ in made.values() for half in (head, tail)}
+    halves_used = {half for _, _, made in planned for head, tail, _ in made.values() for half in (head, tail)
+                   if half >= 0}
     library_rows = np.unique(np.concatenate(
         [rules.spectra_of[m] for half in halves_used for m in rules.holders.get(half, [])] + [np.zeros(0, np.int64)]))
     library = row_vectors(library_rows) if len(library_rows) else None
@@ -575,7 +599,8 @@ def guesses(learned: Learned, fold: int, rows: np.ndarray, queries: sparse.csr_m
         best = np.argsort(-cosines, kind="stable")[:GUESSES]
         novel[molecule_id] = [(smiles[i], float(cosines[i])) for i in best]
         candidates_made += len(smiles)
-    _log(f"Guessed {len(novel):,} of {len(sources):,} molecules de novo from {candidates_made:,} candidates and "
+    _log(f"Guessed {len(novel):,} of {len(sources):,} molecules de novo from {candidates_made:,} candidates "
+         f"({extras:,} of them analogs) and "
          f"{len(profiles):,} half profiles ({int(found[:, 0].sum()):,} with a first formula) in "
          f"{time.time() - started:.0f} s")
     return novel
