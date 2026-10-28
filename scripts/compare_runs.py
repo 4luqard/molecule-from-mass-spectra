@@ -270,10 +270,11 @@ def report(baseline_run: Path, candidate_run: Path, lb_molecules: int = LB_MOLEC
                      f"libraries should not move either.")
     elif test_like:
         low, high = lb_interval(scopes[test_like.scope]["change"].to_numpy(), lb_molecules)
+        outlook = ("expect it higher" if low > 0 else "expect it lower" if high < 0
+                   else "so a flat or lower score would not mean the change is not real")
         lines.append(f"Leaderboard: were {lb_molecules} test molecules to change as these did, it would move by "
-                     f"{low:+.4f} to {high:+.4f} (95%)"
-                     + (", so a flat or lower score would not show the change is not real." if low <= 0 else ".")
-                     + " It shows 3 decimals, and its public part scores only a share of the molecules.")
+                     f"{low:+.4f} to {high:+.4f} (95%): {outlook}. It shows 3 decimals, and its public part scores "
+                     f"only a share of the molecules.")
     return "\n".join(lines)
 
 
