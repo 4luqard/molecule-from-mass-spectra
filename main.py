@@ -127,13 +127,14 @@ FITTED_RANKER = False  # rank candidates by the policy fitted offline instead of
 ANALOGS = False  # shortlist library molecules as parents of analogs gaining or losing SUBSTITUENTS; off for now
 DENOVO_ANALOGS = True  # hand the analogs ANALOGS would rank to denovo.guesses, to be ranked as its candidates are
 DENOVO = True  # guess each molecule a few de novo molecules of its first formulas (denovo.py), placed by PLACEMENT
-PLACEMENT = "beaten"  # "beaten": right after the library guesses holding a copy of the molecule's spectrum (cosine
+PLACEMENT = "beaten_free"  # "beaten": right after the library guesses holding a copy of the molecule's spectrum (cosine
 # COPY_COSINE) when their best cosine beats the next library guess's, else in free places only; "confident": first
 # when the best library guess's cosine is below NOVEL_FIRST_BELOW, else right after it when their best cosine
 # reaches NOVEL_CONFIDENT, else in free places only; "after": first then,
 # else right after the NOVEL_AFTER best; "copies": right after the library guesses with a copy of the molecule's
 # spectrum (cosine COPY_COSINE) when the next one's cosine is below NOVEL_FIRST_BELOW, else last; "below": first
 # then, else among the library's guesses by their own cosines; "cosine": by their own cosines only; "last": last.
+# "beaten_free": the best one as "beaten", the rest in free places only.
 # Public LB (shortlist alone 0.154), guesses from bond-cut spectra: "after" 1 with one guess of the first formula
 # 0.154, "after" 2 with three 0.140, "copies" with one of three formulas 0.145: on test, a library guess
 # displaced costs what de novo earns
@@ -906,6 +907,9 @@ def _placed(guesses: list[str], scored: list[tuple[str, str, float]], novel: lis
             placed = guesses[:copies] + made + guesses[copies:]
         else:
             placed = guesses + made
+    elif placement == "beaten_free":  # only the best may displace, as "beaten"; the rest take free places
+        beaten = copies == len(scored) or new[0][1] >= scored[copies][2]
+        placed = guesses[:copies] + made[:beaten] + guesses[copies:] + made[beaten:]
     elif placement == "confident":
         if not scored or scored[0][2] < first_below:
             placed = made + guesses
