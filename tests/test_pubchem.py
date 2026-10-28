@@ -11,7 +11,7 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
 import main
-from main import TOP_K, _documented, _documented_placed
+from main import TOP_K, _documented, _documented_placed, _matched
 
 PUBCHEM_DIR = Path(parent_dir) / "data" / "external" / main.PUBCHEM_DATASET  # the dataset's supplements, as on Kaggle
 PROTON = 1.007276452321  # Da, what an [M+H]+ ion weighs more than its molecule
@@ -19,10 +19,11 @@ PROTON = 1.007276452321  # Da, what an [M+H]+ ion weighs more than its molecule
 
 @pytest.fixture(autouse=True)
 def documentation_alone(monkeypatch):
-    """main ranking PubChem structures by their documentation alone, as these tests were written for; the bonus
-    and the penalty have tests of their own"""
+    """main ranking PubChem structures by their documentation alone, as these tests were written for; the bonus,
+    the penalty and support have tests of their own"""
     monkeypatch.setattr(main, "PUBCHEM_NP_BONUS", 0.0)
     monkeypatch.setattr(main, "PUBCHEM_SEEN_PENALTY", 0.0)
+    monkeypatch.setattr(main, "PUBCHEM_SUPPORT", 0.0)
 
 
 @pytest.fixture(scope="module")
@@ -84,15 +85,44 @@ def test_a_known_natural_product_gains_the_bonus(delta, monkeypatch):
     assert _documented(_spectra(led[0]), PUBCHEM_DIR)["m_0"][0][1] in natural
 
 
-def test_a_structure_the_library_holds_loses_the_penalty_unless_confident(delta, monkeypatch):
+def test_a_structure_the_library_holds_loses_the_penalty_unless_matched(delta, monkeypatch):
     """With PUBCHEM_SEEN_PENALTY, the best-documented structure yields its lead when the library holds it and it is
-    not one of the molecule's confident library matches, and keeps it when it is"""
+    not one of the molecule's matched library matches, and keeps it when it is"""
     spectra = _spectra(_crowded_mass(delta))
     first = _documented(spectra, PUBCHEM_DIR)["m_0"][0][1]
     monkeypatch.setattr(main, "PUBCHEM_SEEN_PENALTY", 100.0)
     assert _documented(spectra, PUBCHEM_DIR, {first}, {})["m_0"][0][1] != first
     assert _documented(spectra, PUBCHEM_DIR, {first}, {"m_0": {first}})["m_0"][0][1] == first
     assert _documented(spectra, PUBCHEM_DIR)["m_0"][0][1] == first
+
+
+@pytest.mark.parametrize("seen_below, kept", [(0.5, 2), (0.3, 3), (0.8, 1), (0.7, 1)])
+def test_library_matches_keep_their_documentation_from_seen_below(monkeypatch, seen_below, kept):
+    """Library matches whose cosine reaches PUBCHEM_SEEN_BELOW keep their documentation, those reaching PUBCHEM_BELOW
+    always; an analog, which the library does not hold, is no library match"""
+    monkeypatch.setattr(main, "PUBCHEM_SEEN_BELOW", seen_below)
+    scored = [("CCO", "MATCH000000001", 0.9), ("CCN", "MATCH000000002", 0.6), ("CCC", "ANALOG00000001", 0.5),
+              ("CCS", "MATCH000000003", 0.4), ("CCF", "MATCH000000004", 0.2)]
+    library_keys = {key for _, key, _ in scored if key.startswith("MATCH")}
+    assert _matched(scored, library_keys) == {f"MATCH00000000{i}" for i in range(1, kept + 1)}
+
+
+def test_support_is_the_greatest_similarity_to_a_supporter_times_its_cosine():
+    """A candidate that is a supporter is supported by its cosine; one unlike every supporter, barely"""
+    support = main._support(["CCO", "c1ccc2ccccc2c1"], [("CCO", 0.8), ("CCCCO", 0.5)])
+    assert support[0] == pytest.approx(0.8)
+    assert support[1] < 0.1
+
+
+def test_support_reranks_the_best_documented_structures(delta, monkeypatch):
+    """With PUBCHEM_SUPPORT, a structure like the molecule's best library match leads; without it, documentation
+    alone orders them"""
+    spectra = _spectra(_crowded_mass(delta))
+    alone = _documented(spectra, PUBCHEM_DIR)["m_0"]
+    supporters = {"m_0": [(alone[1][0], 1.0)]}
+    assert _documented(spectra, PUBCHEM_DIR, supporters=supporters)["m_0"] == alone
+    monkeypatch.setattr(main, "PUBCHEM_SUPPORT", 100.0)
+    assert _documented(spectra, PUBCHEM_DIR, supporters=supporters)["m_0"][0] == alone[1]
 
 
 def test_a_mass_without_structures_gets_no_guess(delta):
