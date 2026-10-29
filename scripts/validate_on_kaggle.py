@@ -34,7 +34,8 @@ KERNEL = "turhantas/casmi26-validation"
 COMPETITION = "enveda-CASMI26-molecule-id-mass-spectra"
 RDKIT_WHEELS = "metric/rdkit-2026-3-3-wheel"  # the competition metric's RDKit, which Kaggle's image lacks
 PUBCHEM = "dmitriigluzdov/casmi26-pubchem-popularity-prior"  # the PubChem structures main._documented guesses
-FPNET = ["dmitriigluzdov/casmi26-fold-safe-fpnet", "ahmedberatozer/casmi26-v2-pool"]  # main._fingerprinted reads
+FPNET = ["dmitriigluzdov/casmi26-fold-safe-fpnet", "ahmedberatozer/casmi26-v2-pool",  # main._fingerprinted reads,
+         "dmitriigluzdov/casmi26-identity-disjoint-validation-folds"]  # and main._fpnet_folds
 MODULES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denovo.py", "formula_from_mass.py",
            "formula_from_spectrum.py", "formula_lists.py", "formula_scoring.py")
 RECORDS = b"def _save_run("  # what a main.py saving per-molecule records defines
@@ -42,7 +43,7 @@ KERNEL_DIR = REPO_ROOT / "build" / "validation"
 RUNS_DIR = REPO_ROOT / "runs"
 INPUT_DIR = Path("/kaggle/input")  # where Kaggle mounts the kernel's last output, holding its warm caches
 CACHE_ROOT = Path("/tmp/cache")  # main's data/cache/, data/raw/ being /tmp/raw/ on Kaggle
-KEPT_CACHES = {"halves": 3, "peaks": 3, "analogs": 18, "learned": 2}  # CACHE_ROOT's directories carried to the next run, the newest files of each:
+KEPT_CACHES = {"halves": 3, "peaks": 3, "analogs": 18, "learned": 2, "fpnet": 2}  # CACHE_ROOT's directories carried to the next run, the newest files of each:
 # denovo.halves' splits of train molecules, denovo.learn's peaks of the rows it reads and its rules, and main's analog
 # parent rankings of each split, one per version of their code and data
 CACHE_DIR = "validation-cache"  # the output directory keeping warm caches for the next run
@@ -155,7 +156,8 @@ def _cell(source: str) -> dict:
     return {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": source}
 
 
-def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL, reuse: bool = False) -> None:
+def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL, reuse: bool = False,
+          gpu: bool = False) -> None:
     """Writes the notebook validating `runs` and its Kaggle metadata to kernel_dir.
 
     Its first cell restores each run's modules into code/<label>/, the
@@ -226,7 +228,7 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
     kernel_dir.mkdir(parents=True, exist_ok=True)
     (kernel_dir / "validation.ipynb").write_text(json.dumps(notebook))
     metadata = {"id": kernel, "title": kernel.split("/")[-1], "code_file": "validation.ipynb", "language": "python",
-                "kernel_type": "notebook", "is_private": True, "enable_gpu": False, "enable_tpu": False,
+                "kernel_type": "notebook", "is_private": True, "enable_gpu": gpu, "enable_tpu": False,
                 "enable_internet": False, "dataset_sources": [RDKIT_WHEELS, PUBCHEM, *FPNET],
                 "competition_sources": [COMPETITION], "kernel_sources": [kernel] if reuse else [], "model_sources": []}
     (kernel_dir / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
@@ -315,17 +317,19 @@ def main(argv: list[str] | None = None) -> int:
                         help="LABEL[@SOURCE][:NAME=VALUE,...], SOURCE a git ref or directory (default: working tree)")
     parser.add_argument("--kernel", default=KERNEL, help="private Kaggle notebook to run them in")
     parser.add_argument("--stage-only", action="store_true", help="write the notebook without pushing it")
+    parser.add_argument("--gpu", action="store_true", help="run on a GPU, where main._fpnet runs FPNet")
     args = parser.parse_args(argv)
+    kernel_dir = KERNEL_DIR if args.kernel == KERNEL else KERNEL_DIR.with_name(f"validation-{args.kernel.split('/')[-1]}")
     if len({run.label for run in args.runs}) != len(args.runs):
         parser.error("every run needs its own label")
     notes = {run.label: provenance(run) for run in args.runs}
     reuse = subprocess.run(["kaggle", "kernels", "status", args.kernel], capture_output=True).returncode == 0
-    stage(args.runs, KERNEL_DIR, train_sources(), args.kernel, reuse)
-    log(f"Staged {', '.join(notes)} in {KERNEL_DIR}" + (", reading the warm caches of its last run" if reuse else ""))
+    stage(args.runs, kernel_dir, train_sources(), args.kernel, reuse, args.gpu)
+    log(f"Staged {', '.join(notes)} in {kernel_dir}" + (", reading the warm caches of its last run" if reuse else ""))
     if args.stage_only:
         return 0
     stamp = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
-    version = push(KERNEL_DIR)
+    version = push(kernel_dir)
     log(f"Pushed version {version} of {args.kernel}; waiting for its run")
     status = wait(args.kernel)
     with tempfile.TemporaryDirectory() as output:
