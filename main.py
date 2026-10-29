@@ -180,8 +180,10 @@ PUBCHEM_PARTS = (  # file prefixes of each part's masses, offsets and SMILES, th
 )
 PUBCHEM_PPM = 10.0  # ppm of a molecule's mass the PubChem structures guessed are within
 PUBCHEM_LOADED = ("mass", "lsid", "lpmid", "np")  # PubChem arrays read into memory (1.4 GB), the rest memory-mapped
-PUBCHEM_NP_BONUS = 5.0  # documentation a structure in COCONUT, LOTUS or NPAtlas gains, test molecules being natural
-# products: 233 of the 234 enveda-np-examples answers the pool holds are in COCONUT, 9% of other train molecules
+PUBCHEM_NP_BONUS = 1.0  # documentation a structure in COCONUT, LOTUS or NPAtlas gains, test molecules being natural
+# products (233 of the 234 enveda-np-examples answers the pool holds are in COCONUT): 5 at first, but a test answer
+# the pool (all of COCONUT) lacks is mostly in none of them, and 5 put every flagged isomer above it; 1 balances
+# answers the pool holds against those it lacks on the leaderboard-fitted mix (0.362 -> 0.410 on a sixth fresh set)
 PUBCHEM_BELOW = 1.01  # library cosine under which a library match yields its place to the PubChem guesses: above
 # any cosine, as FPNET_LEARNED weighs a library match's cosine among the pool's own evidence (round 9)
 PUBCHEM_SEEN_PENALTY = 3.0  # documentation a structure the library holds loses unless its cosine reaches
@@ -195,9 +197,10 @@ PUBCHEM_SUPPORTERS = 5  # best library matches by cosine whose structures suppor
 PUBCHEM_POOL = 100  # best-documented structures per molecule that support reranks
 FPNET = True  # fuse each molecule's PubChem guesses with the candidate pool's structures of its mass ranked by FPNet
 # (_fingerprinted, _fused)
-FPNET_WEIGHT = 4.0  # weight of a guess's FPNet reciprocal rank against its documentation's in _fused: 2 lifted
-# the CV's out-of-fold MRR 0.331 -> 0.504 for novel's -0.055 (round 8a, LB 0.254 -> 0.276); with FPNET_LEARNED, 4 keeps
-# the PubChem-only structures validation cannot credit from rank ~13 on (round 9)
+FPNET_WEIGHT = 1.0  # weight of a guess's FPNet reciprocal rank against its documentation's in _fused: 4 kept the
+# PubChem-only structures validation cannot credit from rank ~13 on (round 9), but the leaderboard's history says
+# 40-65% of the test behaves like answers the pool lacks, which every such fusion scored ~0 on; with the tier list at
+# PUBCHEM_FPNET_WEIGHT 16 the pool list only fills in (docs/verification.md, 2026-10-29 16:38 and 16:43)
 FPNET_OFFSET = 3  # added to both ranks in _fused, as public notebooks fuse FPNet with their other rankings
 FPNET_POP = 0.15  # weight of a pool structure's documentation added to its FPNet score f.z, its authors' best for
 # natural products among 0.05-1.0 (casmi26-fold-safe-fpnet's results_prior_fold0.json)
@@ -229,10 +232,12 @@ PUBCHEM_FPNET = True  # also rank each molecule's PubChem tier structures by FPN
 # PUBCHEM_DATASET stores for them, as a third list _fused weighs by PUBCHEM_FPNET_WEIGHT (_pubchem_fingerprinted):
 # answers outside the pool, which only PubChem holds, found +0.046 to +0.047 on np and novel (round 10's outside
 # replay), the usual validation not worse (round 13)
-PUBCHEM_FPNET_WEIGHT = 1.0  # weight of that list's reciprocal rank in _fused
-PUBCHEM_FPNET_POP = 0.5  # weight of a PubChem structure's documentation added to its f.z standardized over the
-# window's best 60 (the public PubChem channel's 0.15 shipped first): 0.5 lifted 600 fresh natural products +0.0052
-# (46 up 10 down, p 0.0001; round 17), as its replay on another 600 had (+0.0060)
+PUBCHEM_FPNET_WEIGHT = 16.0  # weight of that list's reciprocal rank in _fused: it leads, as FPNet over every
+# PubChem structure of the window finds answers the pool lacks (outside the pool, natural-product flag cleared: 0.07
+# -> 0.47 on a sixth fresh set) and nearly matches the pool list on answers it holds (0.633 -> 0.572 there)
+PUBCHEM_FPNET_POP = 1.0  # weight of a PubChem structure's documentation added to its f.z standardized over the
+# window's best 60 (the public PubChem channel's 0.15 shipped first, 0.5 next): 1 is best with the tier list leading
+# (chosen on 1,200 fresh natural products among 0.5-1.5)
 PUBCHEM_FPNET_THREADS = 8  # windows _pubchem_fingerprinted reads at once: the reads wait on Kaggle's network mount
 PUBCHEM_FPNET_UNTIL: float | None = 600.0  # seconds from the start after which it reads no more windows, keeping a slow
 # machine's submission under 15 minutes (a slow one ran ~550 s without the channel, and the dedupe, fragments and the

@@ -71,6 +71,16 @@ def test_fusion_lifts_a_guess_both_rank_high(monkeypatch):
     assert len({key for _, key in fused}) == TOP_K
 
 
+def test_the_tier_list_leads_the_fusion():
+    """With the shipped weights the PubChem tier's list leads: its first guess is first, and even its tenth outranks
+    the pool's second, so an answer the pool lacks is not held behind the pool's list"""
+    tier = [(f"O{'C' * i}O", f"TIER{i:010d}") for i in range(TOP_K)]
+    keys = [key for _, key in main._fused(DOCUMENTED, FINGERPRINTED, tier)]
+    assert keys[0] == tier[0][1]
+    assert keys.index(tier[9][1]) < keys.index(FINGERPRINTED[1][1]) if FINGERPRINTED[1][1] in keys else True
+    assert keys[:TOP_K] == [key for _, key in tier]
+
+
 def test_fusion_alternates_equal_weights(monkeypatch):
     """At FPNET_WEIGHT 1, distinct lists interleave, the PubChem guess first on each tie"""
     monkeypatch.setattr(main, "FPNET_WEIGHT", 1.0)
