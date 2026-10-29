@@ -218,8 +218,9 @@ FPNET_FOLDS = ("dmitriigluzdov", "casmi26-identity-disjoint-validation-folds", "
 FPNET_POOL = ("ahmedberatozer", "casmi26-v2-pool")  # 710,701 COCONUT and train structures sorted by mass, with the
 # fingerprints FPNet predicts (pool_fp.npy), row for row as PUBCHEM_DATASET's pool_* arrays
 FPNET_SPECTRA = 8  # spectra of a molecule's polarity merged into one query, as FPNet was evaluated
-FPNET_SINGLE_VIEWS = False  # also read each of a polarity's spectra alone: its logits half the merged query's, half
-# the mean of the single spectra's, as public pipelines average FPNet's views of a molecule
+FPNET_SINGLE_VIEWS = True  # also read each of a polarity's spectra alone: its logits half the merged query's, half
+# the mean of the single spectra's, as public pipelines average FPNet's views of a molecule. Lifted 600 fresh natural
+# products of the CV folds +0.0075 (35 up 29 down, p 0.041; round 15), nothing worse elsewhere (round 14)
 PUBCHEM_FPNET = True  # also rank each molecule's PubChem tier structures by FPNet, from the fingerprints
 # PUBCHEM_DATASET stores for them, as a third list _fused weighs by PUBCHEM_FPNET_WEIGHT (_pubchem_fingerprinted):
 # answers outside the pool, which only PubChem holds, found +0.046 to +0.047 on np and novel (round 10's outside
@@ -228,8 +229,9 @@ PUBCHEM_FPNET_WEIGHT = 1.0  # weight of that list's reciprocal rank in _fused
 PUBCHEM_FPNET_POP = 0.15  # weight of a PubChem structure's documentation added to its f.z standardized over the
 # window's best 60, as the public PubChem channel scores them
 PUBCHEM_FPNET_THREADS = 8  # windows _pubchem_fingerprinted reads at once: the reads wait on Kaggle's network mount
-PUBCHEM_FPNET_UNTIL: float | None = 720.0  # seconds from the start after which it reads no more windows, keeping a slow
-# machine's submission under 15 minutes (it ran ~550 s without the channel); None reads them all, as validation does
+PUBCHEM_FPNET_UNTIL: float | None = 600.0  # seconds from the start after which it reads no more windows, keeping a slow
+# machine's submission under 15 minutes (a slow one ran ~550 s without the channel, and the dedupe, fragments and the
+# notebook's own overhead follow it); None reads them all, as validation does
 PUBCHEM_PLACEMENT = "confident"  # "confident": right after the library matches whose cosine reaches PUBCHEM_BELOW,
 # first when none does; "gate": first when none does, else in the places the library leaves free
 FRAGMENT_RERANK = 0.5  # weight of a candidate's standardized fragment score (_fragment_scores) against its
