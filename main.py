@@ -126,6 +126,8 @@ VALIDATION_SPLITS = ""  # the splits _validate scores, joined by "|" ("fold1|fol
 NATURAL_MOLECULES = 0  # natural products (answers among FPNET_POOL's COCONUT structures) of each CV fold scored beyond
 # its VALIDATION_MOLECULES, as split natural<k> from the fold's library; 0 scores none
 NATURAL_SKIP = 0  # of those, how many to pass over first, for a set no earlier change was chosen on
+VALIDATION_LOGITS_ONLY = False  # _validate only computes FPNet's logits of the molecules it would score, into
+# FPNET_CACHE, and stops: a GPU kernel does that in minutes, then a CPU kernel (fast at library matching) scores them
 # rule: like test molecules in no public library, they can only be found de novo
 ANALOG_CACHE: Path | None = None  # where _analog_rankings keeps its rankings between runs; _validate sets it
 FPNET_CACHE: Path | None = None  # where _fpnet_logits keeps validation molecules' logits between runs; _validate sets it
@@ -3426,6 +3428,9 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
                                   *natural])
         _QUERY_PEAKS = _query_peaks(data_dir / "train.parquet", np.flatnonzero(np.isin(sources, guessed)))
         _pool()
+        if VALIDATION_LOGITS_ONLY:
+            _cache_logits(train, sources, holdout, test_like, folds, natural)
+            return
     learned = _denovo_rules(data_dir, sources, holdout, folds, test_like) if DENOVO and not FITTED_RANKER else None
     withheld = _sources_of_molecules(sources, pd.Categorical(train["inchikey14"]).codes, test_like)
     learned_withheld = _withheld_rules(data_dir, sources, withheld, learned) if learned is not None else None
@@ -3477,6 +3482,22 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     if CANDIDATES is not None:
         pd.DataFrame(CANDIDATES).to_parquet(run_dir / "candidates.parquet", index=False)
     console.log(f"Saved every scored molecule's reciprocal rank to {run_dir}")
+
+
+def _cache_logits(train: pd.DataFrame, sources: np.ndarray, holdout: np.ndarray, test_like: np.ndarray,
+                  folds: list[np.ndarray], natural: list[np.ndarray]) -> None:
+    """FPNet's logits of every molecule _validate would score (VALIDATION_SPLITS' only, if set), into FPNET_CACHE,
+    each split's molecules read as _validation_ranks reads them, so that its run finds them there."""
+    splits = {"holdout": holdout, TEST_LIKE_SPLIT: test_like}
+    splits |= {f"fold{fold}": fold_sources[:VALIDATION_MOLECULES] for fold, fold_sources in enumerate(folds, 1)}
+    splits |= {f"natural{fold}": chosen for fold, chosen in enumerate(natural, 1) if len(chosen)}
+    for split, scored in splits.items():
+        if VALIDATION_SPLITS and split not in VALIDATION_SPLITS.split("|"):
+            continue
+        rows = np.flatnonzero(np.isin(sources, scored))
+        spectra = train.iloc[rows].assign(molecule_id=sources[rows])
+        _fpnet_logits(_QUERY_PEAKS.loc[rows].assign(molecule_id=sources[rows]), _fpnet_folds(spectra))
+        _stage(f"Cached FPNet's logits of {split}'s {len(scored):,} molecules")
 
 
 def main() -> None:
