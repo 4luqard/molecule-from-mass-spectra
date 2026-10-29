@@ -29,9 +29,10 @@ from compare_mixture import SCOPES, WEIGHTS  # noqa: E402
 POOL_FEATURES = ["fz_z", "fz_rank", "documentation", "seen", "cosine", "held", "library_rank", "confident",
                  "close", "first"]  # as main._pool_features, in order
 GBM_FEATURES = POOL_FEATURES + ["documentation_rank", "window"]  # what --gbm's ranker reads, as main._pool_features
-GBM = dict(objective="lambdarank", n_estimators=300, learning_rate=0.05, num_leaves=15, min_child_samples=50,
-           subsample=0.8, subsample_freq=1, colsample_bytree=0.8, lambdarank_truncation_level=25, random_state=13,
-           verbose=-1)  # LightGBM's ranker settings
+GBM = dict(objective="lambdarank", n_estimators=150, learning_rate=0.05, num_leaves=5, min_child_samples=3000,
+           reg_lambda=10.0, subsample=0.8, subsample_freq=1, colsample_bytree=0.8, lambdarank_truncation_level=25,
+           random_state=13, verbose=-1)  # LightGBM's ranker settings: the regularized ones that held on 1,200 fresh
+# natural products (+0.0124 over the linear score, round 18); 300 trees of 15 leaves had memorized molecules
 SEED = 13
 TOP = 60  # best f.z standardizing a molecule's f.z, as main's FPNET_STANDARDIZED would
 
