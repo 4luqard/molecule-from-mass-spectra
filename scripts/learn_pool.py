@@ -10,7 +10,9 @@ products (rare among CV answers, the test's whole kind) from the rest, would lea
 than the spectra. The report is cross-fitted: the molecules split in two by a seeded draw, each half replayed with the
 weights learned on the other.
 
-Usage: python3 scripts/learn_pool.py RUN_DIR [--l2 L2] [NAME=VALUE ...]  (tune_fusion Settings for the assembly)
+Usage: python3 scripts/learn_pool.py RUN_DIR [--l2 L2] [--gbm OUT [--natural DUMP ...]] [NAME=VALUE ...]
+(tune_fusion Settings for the assembly; --natural adds fresh natural products' dumps to the GBM's training as one
+scope weighing as much as RUN_DIR's scopes together, as pool_ranker_np.txt was learned)
 """
 import argparse
 import pickle
@@ -76,6 +78,19 @@ def fit_gbm(groups: list):
                                           sample_weight=weights)
 
 
+def natural_groups(molecules: list[tf.Molecule], weight: float) -> list:
+    """fit_gbm's groups of fresh natural products' dumps, one scope weighing `weight`: each molecule whose answer is
+    among its pool candidates weighs weight / their number"""
+    groups = []
+    for molecule in molecules:
+        if molecule.pool is None:
+            continue
+        answer = np.flatnonzero(np.isin(molecule.pool["key"], list(molecule.answers)))
+        if len(answer):
+            groups.append((gbm_features(molecule), answer))
+    return [(features, answer, weight / len(groups)) for features, answer in groups]
+
+
 def fit(groups: list, l2: float) -> np.ndarray:
     """Weights maximising the weighted log-likelihood of the answers among the pool candidates, less l2 |w|^2"""
     scale = sum(weight for _, _, weight in groups)
@@ -113,15 +128,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("run", type=Path)
     parser.add_argument("--l2", type=float, default=1e-3)
     parser.add_argument("--gbm", type=Path, help="learn a LightGBM ranker instead, saved (text) to this path")
+    parser.add_argument("--natural", type=Path, action="append", default=[],
+                        help="with --gbm, a fresh natural products' dump to learn from as well (repeatable)")
     parser.add_argument("settings", nargs="*", help="NAME=VALUE overrides of tune_fusion.Settings")
     args = parser.parse_args(argv)
-    cache = Path("/tmp/claude-1000/-workspace/f7758ee7-3ff7-450b-811a-6b59ca6e37db/scratchpad/work") \
-        / f"{args.run.name}.molecules.pickle"
-    if cache.is_file():
-        molecules, records = pickle.loads(cache.read_bytes())
-    else:
-        candidates, records = tf.load(args.run)
-        molecules = tf.prepare(candidates, records)
+    molecules, records = _molecules(args.run)
+    natural = natural_groups([m for run in args.natural for m in _molecules(run)[0]], sum(WEIGHTS.values()))
     overrides = dict(setting.split("=", 1) for setting in args.settings)
     base = tf.Settings()
     settings = replace(base, **{name: type(getattr(base, name))(value) for name, value in overrides.items()})
@@ -144,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
     half = {key: side_of[key[1]] for key in x}
     ranks = []
     for side in (False, True):
-        chosen = [group for key, group in groups.items() if half[key] == side]
+        chosen = [group for key, group in groups.items() if half[key] == side] + natural
         held_out = [m for m in molecules if half.get((m.split, m.molecule), False) != side]
         if args.gbm:
             model = fit_gbm(chosen)
@@ -155,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     print(tf.summary("base (main's pool score)", tf.replay(molecules, settings)))
     print(tf.summary("cross-fitted learned pool score", pd.concat(ranks)))
     if args.gbm:
-        model = fit_gbm(list(groups.values()))
+        model = fit_gbm(list(groups.values()) + natural)
         model.booster_.save_model(str(args.gbm))
         scored = {key: model.predict(features) for key, features in x.items()}
         print(tf.summary("in-sample learned pool score", tf.replay(learned(molecules, scored, None), pooled)))
@@ -164,6 +176,16 @@ def main(argv: list[str] | None = None) -> int:
     print("weights on every molecule: " + ", ".join(f"{name} {value:+.4f}" for name, value in zip(POOL_FEATURES, w)))
     print(tf.summary("in-sample learned pool score", tf.replay(learned(molecules, x, w), pooled)))
     return 0
+
+
+def _molecules(run: Path) -> tuple[list[tf.Molecule], pd.DataFrame]:
+    """The run's prepared molecules and records, from the scratchpad's pickle when an earlier call left one"""
+    cache = Path("/tmp/claude-1000/-workspace/f7758ee7-3ff7-450b-811a-6b59ca6e37db/scratchpad/work") \
+        / f"{run.name}.molecules.pickle"
+    if cache.is_file():
+        return pickle.loads(cache.read_bytes())
+    candidates, records = tf.load(run)
+    return tf.prepare(candidates, records), records
 
 
 if __name__ == "__main__":

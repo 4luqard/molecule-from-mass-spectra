@@ -182,11 +182,12 @@ def test_a_learned_score_can_lift_a_confident_library_match(apigenin, fingerprin
                                scored=scored)["m_0"][0] == last
 
 
-def test_the_learned_ranker_guesses_pool_structures_and_finds_apigenin(apigenin, monkeypatch):
+@pytest.mark.parametrize("ranker", ["pool_ranker.txt", "pool_ranker_np.txt"])
+def test_the_learned_ranker_guesses_pool_structures_and_finds_apigenin(apigenin, monkeypatch, ranker):
     """With FPNET_RANKER, the ranker's guesses are pool structures of the mass, apigenin among the first five"""
-    monkeypatch.setattr(main, "FPNET_RANKER", "turhantas/casmi26-pool-ranker/pool_ranker.txt")
+    monkeypatch.setattr(main, "FPNET_RANKER", f"turhantas/casmi26-pool-ranker/{ranker}")
     monkeypatch.setattr(main, "_RANKER", None)
-    if not (EXTERNAL / "casmi26-pool-ranker" / "pool_ranker.txt").is_file():
+    if not (EXTERNAL / "casmi26-pool-ranker" / ranker).is_file():
         pytest.skip("the pool ranker is not in data/external")
     masses, keys, _, _, _ = main._pool()
     near = {str(key) for key, mass in zip(keys, masses) if abs(mass - APIGENIN[1]) <= APIGENIN[1] * 1e-5}
