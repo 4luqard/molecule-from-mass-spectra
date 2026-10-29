@@ -218,12 +218,16 @@ FPNET_FOLDS = ("dmitriigluzdov", "casmi26-identity-disjoint-validation-folds", "
 FPNET_POOL = ("ahmedberatozer", "casmi26-v2-pool")  # 710,701 COCONUT and train structures sorted by mass, with the
 # fingerprints FPNet predicts (pool_fp.npy), row for row as PUBCHEM_DATASET's pool_* arrays
 FPNET_SPECTRA = 8  # spectra of a molecule's polarity merged into one query, as FPNet was evaluated
-PUBCHEM_FPNET = False  # also rank each molecule's PubChem tier structures by FPNet, from the fingerprints
-# PUBCHEM_DATASET stores for them, as a third list _fused weighs by PUBCHEM_FPNET_WEIGHT (_pubchem_fingerprinted)
+PUBCHEM_FPNET = True  # also rank each molecule's PubChem tier structures by FPNet, from the fingerprints
+# PUBCHEM_DATASET stores for them, as a third list _fused weighs by PUBCHEM_FPNET_WEIGHT (_pubchem_fingerprinted):
+# answers outside the pool, which only PubChem holds, found +0.046 to +0.047 on np and novel (round 10's outside
+# replay), the usual validation not worse (round 13)
 PUBCHEM_FPNET_WEIGHT = 1.0  # weight of that list's reciprocal rank in _fused
 PUBCHEM_FPNET_POP = 0.15  # weight of a PubChem structure's documentation added to its f.z standardized over the
 # window's best 60, as the public PubChem channel scores them
 PUBCHEM_FPNET_THREADS = 8  # windows _pubchem_fingerprinted reads at once: the reads wait on Kaggle's network mount
+PUBCHEM_FPNET_UNTIL: float | None = 720.0  # seconds from the start after which it reads no more windows, keeping a slow
+# machine's submission under 15 minutes (it ran ~550 s without the channel); None reads them all, as validation does
 PUBCHEM_PLACEMENT = "confident"  # "confident": right after the library matches whose cosine reaches PUBCHEM_BELOW,
 # first when none does; "gate": first when none does, else in the places the library leaves free
 FRAGMENT_RERANK = 0.5  # weight of a candidate's standardized fragment score (_fragment_scores) against its
@@ -2349,9 +2353,13 @@ def _pubchem_fingerprinted(spectra: pd.DataFrame, logits: dict[str, np.ndarray],
         matched: Each molecule's library matches that keep their documentation, as _matched gives them.
 
     Returns:
-        Each molecule's guesses as SMILES and InChIKey14, best first.
+        Each molecule's guesses as SMILES and InChIKey14, best first; none at all where the tier is not mounted.
     """
-    tier = _pubchem_parts(_pubchem_dir())[0]
+    directory = _pubchem_dir()
+    if not (directory / f"{PUBCHEM_PARTS[0][0]}mass.npy").is_file() or not (directory / "INDEX.json").is_file():
+        console.log(f"{directory} holds no PubChem tier fingerprints: no list of FPNet-ranked PubChem structures")
+        return {}  # the tier is mounted on Kaggle; a local copy of its 69 GB is optional
+    tier = _pubchem_parts(directory)[0]
     held = np.unique(np.array([key.encode() for key in library_keys or ()], dtype="S14"))
     guesses, windows = {}, []
     for molecule_id, mass in _masses(spectra).sort_values().items():  # in the files' order
@@ -2360,8 +2368,6 @@ def _pubchem_fingerprinted(spectra: pd.DataFrame, logits: dict[str, np.ndarray],
         stop = np.searchsorted(tier["mass"], mass * (1 + PUBCHEM_PPM * 1e-6), side="right")
         if molecule_id in logits and np.isfinite(mass) and stop > start:
             windows.append((molecule_id, int(start), int(stop)))
-    _tier_fingerprints(0, 0)  # the index, read once before the threads
-
     def read(window):
         """A window's fingerprints, validity, SMILES offsets, SMILES bytes and InChIKey14s: its reads, in a thread"""
         _, start, stop = window
@@ -2371,6 +2377,11 @@ def _pubchem_fingerprinted(spectra: pd.DataFrame, logits: dict[str, np.ndarray],
 
     with ThreadPoolExecutor(PUBCHEM_FPNET_THREADS) as threads:
         for first in range(0, len(windows), 4 * PUBCHEM_FPNET_THREADS):  # a bounded batch of windows in memory
+            if PUBCHEM_FPNET_UNTIL is not None and time.time() - _STARTED > PUBCHEM_FPNET_UNTIL:
+                _stage(f"Out of time for the PubChem tier: {len(windows) - first:,} molecules left without its list")
+                break
+            if first == 0:
+                _tier_fingerprints(0, 0)  # the index, read once before the threads
             batch = windows[first:first + 4 * PUBCHEM_FPNET_THREADS]
             for (molecule_id, start, stop), read_window in zip(batch, threads.map(read, batch)):
                 guesses[molecule_id] = _tier_guesses(molecule_id, start, stop, *read_window, tier, logits, held,
@@ -3302,10 +3313,11 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     """
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
-    global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, METRIC_DISTINCT, _QUERY_PEAKS
+    global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, METRIC_DISTINCT, PUBCHEM_FPNET_UNTIL, _QUERY_PEAKS
     ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     FPNET_CACHE = data_dir.parent / "cache" / "fpnet"
     METRIC_DISTINCT = False  # monotone by construction, and minutes of tautomer canonicalization here
+    PUBCHEM_FPNET_UNTIL = None  # every split's molecules get the tier's list, however long validation runs
     if CANDIDATE_DUMP and VALIDATION_PROCESSES > 1:
         raise ValueError("CANDIDATE_DUMP collects in this process: set VALIDATION_PROCESSES to 1")
     CANDIDATES = [] if CANDIDATE_DUMP else None
