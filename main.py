@@ -180,7 +180,7 @@ PUBCHEM_PARTS = (  # file prefixes of each part's masses, offsets and SMILES, th
 )
 PUBCHEM_PPM = 10.0  # ppm of a molecule's mass the PubChem structures guessed are within
 PUBCHEM_LOADED = ("mass", "lsid", "lpmid", "np")  # PubChem arrays read into memory (1.4 GB), the rest memory-mapped
-PUBCHEM_NP_BONUS = 1.0  # documentation a structure in COCONUT, LOTUS or NPAtlas gains, test molecules being natural
+PUBCHEM_NP_BONUS = 5.0  # (candidate A of docs/backlog.md: tier-led with the first bonus) documentation a structure in COCONUT, LOTUS or NPAtlas gains, test molecules being natural
 # products (233 of the 234 enveda-np-examples answers the pool holds are in COCONUT): 5 at first, but a test answer
 # the pool (all of COCONUT) lacks is mostly in none of them, and 5 put every flagged isomer above it; 1 balances
 # answers the pool holds against those it lacks on the leaderboard-fitted mix (0.362 -> 0.410 on a sixth fresh set)
