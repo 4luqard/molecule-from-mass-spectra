@@ -96,6 +96,7 @@ def fingerprinted(apigenin):
 def test_standardized_scores_keep_fpnets_order_without_documentation(apigenin, monkeypatch):
     """Standardizing f.z over the window's best FPNET_STANDARDIZED is monotone: alone it reorders nothing"""
     monkeypatch.setattr(main, "FPNET_LEARNED", None)
+    monkeypatch.setattr(main, "FPNET_RANKER", None)
     needed = [EXTERNAL / "casmi26-v2-pool" / "pool_fp.npy", EXTERNAL / "casmi26-pubchem-popularity-prior" / "pool_lsid.npy"]
     if not all(path.is_file() for path in needed):
         pytest.skip(f"FPNet's pool is not in {EXTERNAL}")
@@ -109,6 +110,7 @@ def test_standardized_scores_keep_fpnets_order_without_documentation(apigenin, m
 def test_standardized_scores_let_documentation_lead(apigenin, monkeypatch):
     """With f.z standardized and a heavy FPNET_POP, the window's best-documented structure leads"""
     monkeypatch.setattr(main, "FPNET_LEARNED", None)
+    monkeypatch.setattr(main, "FPNET_RANKER", None)
     needed = [EXTERNAL / "casmi26-v2-pool" / "pool_fp.npy", EXTERNAL / "casmi26-pubchem-popularity-prior" / "pool_lsid.npy"]
     if not all(path.is_file() for path in needed):
         pytest.skip(f"FPNet's pool is not in {EXTERNAL}")
@@ -123,6 +125,7 @@ def test_dumped_pool_candidates_hold_the_guesses_and_their_scores(apigenin, monk
     """With CANDIDATES collecting, _fingerprinted records the window's structures with their f.z, documentation and
     natural-product flag, its first guess the one of best score"""
     monkeypatch.setattr(main, "FPNET_LEARNED", None)
+    monkeypatch.setattr(main, "FPNET_RANKER", None)
     needed = [EXTERNAL / "casmi26-v2-pool" / "pool_fp.npy", EXTERNAL / "casmi26-pubchem-popularity-prior" / "pool_np.npy"]
     if not all(path.is_file() for path in needed):
         pytest.skip(f"FPNet's pool is not in {EXTERNAL}")
@@ -141,6 +144,7 @@ def test_a_pool_structure_the_library_holds_loses_the_penalty_unless_matched(api
     """With FPNET_SEEN_PENALTY, FPNet's first guess yields its lead when the library holds it and it is not one of the
     molecule's matched library matches, and keeps it when it is"""
     monkeypatch.setattr(main, "FPNET_LEARNED", None)
+    monkeypatch.setattr(main, "FPNET_RANKER", None)
     first = main._fingerprinted(*apigenin)["m_0"][0][1]
     monkeypatch.setattr(main, "FPNET_SEEN_PENALTY", 1e6)
     assert main._fingerprinted(*apigenin, library_keys={first}, matched={})["m_0"][0][1] != first
@@ -151,8 +155,10 @@ def test_a_learned_score_of_fpnet_alone_keeps_its_order(apigenin, fingerprinted,
     """FPNET_LEARNED weighing only standardized f.z ranks the pool as f.z does"""
     monkeypatch.setattr(main, "FPNET_POP", 0.0)
     monkeypatch.setattr(main, "FPNET_LEARNED", None)
+    monkeypatch.setattr(main, "FPNET_RANKER", None)
     raw = main._fingerprinted(*apigenin)["m_0"]
     monkeypatch.setattr(main, "FPNET_LEARNED", (1.0, 0, 0, 0, 0, 0, 0, 0))
+    monkeypatch.setattr(main, "FPNET_RANKER", None)
     assert main._fingerprinted(*apigenin)["m_0"] == raw
 
 
@@ -161,8 +167,20 @@ def test_a_learned_score_can_lift_a_confident_library_match(apigenin, fingerprin
     last = fingerprinted[-1]
     scored = {"m_0": [(last[0], last[1], 0.95)]}
     monkeypatch.setattr(main, "FPNET_LEARNED", (0.1, 0, 0, 0, 10.0, 0, 0, 0))
+    monkeypatch.setattr(main, "FPNET_RANKER", None)
     assert main._fingerprinted(*apigenin, library_keys={last[1]}, matched={"m_0": {last[1]}},
                                scored=scored)["m_0"][0] == last
+
+
+def test_the_learned_ranker_guesses_pool_structures_and_finds_apigenin(apigenin, monkeypatch):
+    """With FPNET_RANKER, the ranker's guesses are pool structures of the mass, apigenin among the first five"""
+    if main.FPNET_RANKER is None or not (EXTERNAL / main.FPNET_RANKER[1] / main.FPNET_RANKER[2]).is_file():
+        pytest.skip("no pool ranker is configured, or it is not in data/external")
+    masses, keys, _, _, _ = main._pool()
+    near = {str(key) for key, mass in zip(keys, masses) if abs(mass - APIGENIN[1]) <= APIGENIN[1] * 1e-5}
+    found = [key for _, key in main._fingerprinted(*apigenin)["m_0"]]
+    assert 1 < len(found) <= TOP_K and set(found) <= near
+    assert APIGENIN[0] in found[:5]
 
 
 def test_the_ensemble_reads_the_mean_of_its_models_logits(apigenin):
