@@ -58,3 +58,14 @@ def test_a_loss_on_a_natural_product_split_refuses(tmp_path, capsys):
 
 def test_a_loss_on_the_other_answers_refuses(tmp_path, capsys):
     assert _verdict(tmp_path, capsys, {"novel": (60, 0.5), "other": (300, -0.5)}).endswith("REFUSED: cv other WORSE")
+
+
+def test_new_natural_product_splits_are_their_own_scope(tmp_path, capsys):
+    """Molecules of splits named natural<k> are reported apart from the CV's"""
+    baseline, candidate, natural = _runs(tmp_path, {})
+    for path in (baseline, candidate):
+        records = pd.read_parquet(path / "molecules.parquet")
+        records.loc[records["split"] == "fold3", "split"] = "natural3"
+        records.to_parquet(path / "molecules.parquet")
+    assert main([str(baseline), str(candidate), "--natural", str(natural)]) == 0
+    assert any(line.startswith("natural new") for line in capsys.readouterr().out.splitlines())

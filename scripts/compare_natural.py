@@ -37,8 +37,12 @@ def scopes(pairs: pd.DataFrame, natural: set) -> dict[str, pd.DataFrame]:
     """compare_runs.paired's pairs (with "inchikey14") by scope: np, novel, cv natural, cv other"""
     cv = pairs["split"].isin(CV)
     found = pairs["inchikey14"].isin(natural)
-    return {"np": pairs[pairs["split"] == "np"], "novel": pairs[pairs["split"] == "novel"],
-            "cv natural": pairs[cv & found], "cv other": pairs[cv & ~found]}
+    found_scopes = {"np": pairs[pairs["split"] == "np"], "novel": pairs[pairs["split"] == "novel"],
+                    "cv natural": pairs[cv & found], "cv other": pairs[cv & ~found]}
+    fresh = pairs["split"].str.startswith("natural")
+    if fresh.any():  # main's NATURAL_MOLECULES splits: further natural products of the CV folds
+        found_scopes["natural new"] = pairs[fresh]
+    return found_scopes
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -59,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
         verdicts[scope] = result.verdict
         print(compare_runs._row(result))
     worse = [scope for scope, verdict in verdicts.items() if verdict == "WORSE"]
-    improved = [scope for scope in ("np", "novel", "cv natural") if verdicts[scope] == "IMPROVED"]
+    improved = [scope for scope in ("np", "novel", "cv natural", "natural new") if verdicts.get(scope) == "IMPROVED"]
     print(f"REFUSED: {worse[0]} WORSE" if worse else "PROMOTABLE" if improved else "NOT PROVEN")
     return 0
 

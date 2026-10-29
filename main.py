@@ -121,6 +121,8 @@ TEST_LIKE = "enveda-np-examples"  # "the closest library to the test set": commo
 # test set's instruments and processed by its pipeline (the competition's data page)
 TEST_LIKE_SPLIT = "np"  # the validation split of TEST_LIKE's molecules, held out of every library as the holdout is
 TEST_LIKE_NOVEL_SPLIT = "novel"  # TEST_LIKE's molecules again, every source of theirs out of every library and de novo
+NATURAL_MOLECULES = 0  # natural products (answers among FPNET_POOL's COCONUT structures) of each CV fold scored beyond
+# its VALIDATION_MOLECULES, as split natural<k> from the fold's library; 0 scores none
 # rule: like test molecules in no public library, they can only be found de novo
 ANALOG_CACHE: Path | None = None  # where _analog_rankings keeps its rankings between runs; _validate sets it
 FPNET_CACHE: Path | None = None  # where _fpnet_logits keeps validation molecules' logits between runs; _validate sets it
@@ -214,8 +216,60 @@ FPNET_FOLDS = ("dmitriigluzdov", "casmi26-identity-disjoint-validation-folds", "
 FPNET_POOL = ("ahmedberatozer", "casmi26-v2-pool")  # 710,701 COCONUT and train structures sorted by mass, with the
 # fingerprints FPNet predicts (pool_fp.npy), row for row as PUBCHEM_DATASET's pool_* arrays
 FPNET_SPECTRA = 8  # spectra of a molecule's polarity merged into one query, as FPNet was evaluated
+PUBCHEM_FPNET = False  # also rank each molecule's PubChem tier structures by FPNet, from the fingerprints
+# PUBCHEM_DATASET stores for them, as a third list _fused weighs by PUBCHEM_FPNET_WEIGHT (_pubchem_fingerprinted)
+PUBCHEM_FPNET_WEIGHT = 1.0  # weight of that list's reciprocal rank in _fused
+PUBCHEM_FPNET_POP = 0.15  # weight of a PubChem structure's documentation added to its f.z standardized over the
+# window's best 60, as the public PubChem channel scores them
+PUBCHEM_FPNET_THREADS = 8  # windows _pubchem_fingerprinted reads at once: the reads wait on Kaggle's network mount
 PUBCHEM_PLACEMENT = "confident"  # "confident": right after the library matches whose cosine reaches PUBCHEM_BELOW,
 # first when none does; "gate": first when none does, else in the places the library leaves free
+FRAGMENT_RERANK = 0.5  # weight of a candidate's standardized fragment score (_fragment_scores) against its
+# standardized fused score when the fused top FRAGMENT_WINDOW are reordered within each formula's own slots
+# (_fragment_reranked); 0 reorders nothing. 0.5 lifted 600 fresh natural products of the CV folds +0.017 (87 up 38
+# down, p 0.0001; round 12), np and novel not worse
+FRAGMENT_WINDOW = 40  # fused guesses a molecule's fragment re-rank reorders, and _metric_distinct fills from
+METRIC_DISTINCT = True  # drop a test guess the metric reads as an earlier one (_metric_identity), filling the list
+# from deeper fused guesses: monotone, no molecule's first hit can move down. Off in validation, where its RDKit
+# tautomer canonicalization of ~40 guesses a molecule would cost minutes
+FRAGMENT_SPECTRA = 8  # most spectra of a molecule its fragment scores are the mean over
+FRAGMENT_TOLERANCE = 0.005  # Da a peak's m/z, less its carrier and hydrogen shift, may be from a fragment's mass
+FRAGMENT_H_SHIFTS = (-2, -1, 0, 1, 2, 3)  # hydrogens a fragment ion may hold beyond (+) or short of (-) its piece's
+FRAGMENT_CREDITS = (1.0, 1.0, 0.6)  # what a peak earns when the fewest bonds cut to explain it are 0, 1 or 2
+FRAGMENT_PAIR_BONDS = 100  # most bonds a molecule may have for pairs of its bonds to be cut, not single ones only
+FRAGMENT_DECIMALS = 5  # decimals of a Da that fragment masses are rounded to; equal rounded masses merge
+FRAGMENT_ATOM_MASSES = {  # Da, monoisotopic; atoms of other elements weigh their most common isotope
+    "H": 1.00782503207, "C": 12.0, "N": 14.0030740048, "O": 15.9949146196, "F": 18.99840322, "P": 30.97376163,
+    "S": 31.97207100, "Cl": 34.96885268, "Br": 78.9183371, "I": 126.904473,
+}
+FRAGMENT_ELEMENT_MASSES = np.array([  # Da, of an atom of each atomic number from 0 ("*", weightless) to 118
+    FRAGMENT_ATOM_MASSES.get(Chem.GetPeriodicTable().GetElementSymbol(number),
+                             Chem.GetPeriodicTable().GetMostCommonIsotopeMass(number))
+    for number in range(119)
+])
+FRAGMENT_ELECTRON_MASS = 0.00054857990  # Da
+FRAGMENT_PROTON_MASS = 1.00727646677  # Da
+FRAGMENT_ION_MASSES = {  # Da, of the ions other than a proton that a fragment ion may carry its charge as
+    "NH4+": FRAGMENT_ATOM_MASSES["N"] + 4 * FRAGMENT_ATOM_MASSES["H"] - FRAGMENT_ELECTRON_MASS,
+    "Na+": 22.9897692809 - FRAGMENT_ELECTRON_MASS,
+    "K+": 38.96370668 - FRAGMENT_ELECTRON_MASS,
+    "HCOO-": FRAGMENT_ATOM_MASSES["C"] + 2 * FRAGMENT_ATOM_MASSES["H"] + 2 * FRAGMENT_ATOM_MASSES["O"]
+    - FRAGMENT_PROTON_MASS,
+    "Cl-": FRAGMENT_ATOM_MASSES["Cl"] + FRAGMENT_ELECTRON_MASS,
+}
+FRAGMENT_CARRIERS = {  # Da the fragment ions of each precursor adduct may add to their fragment's mass, carrying their
+    # charge: a proton gained (+) or lost (-), or the adduct's own ion; other adducts' carriers are _fragment_carriers'
+    "[M+H]+": (FRAGMENT_PROTON_MASS,),
+    "[M-H2O+H]+": (FRAGMENT_PROTON_MASS,),
+    "[M-2H2O+H]+": (FRAGMENT_PROTON_MASS,),
+    "[M+NH4]+": (FRAGMENT_PROTON_MASS, FRAGMENT_ION_MASSES["NH4+"]),
+    "[M+Na]+": (FRAGMENT_PROTON_MASS, FRAGMENT_ION_MASSES["Na+"]),
+    "[M+K]+": (FRAGMENT_PROTON_MASS, FRAGMENT_ION_MASSES["K+"]),
+    "[M-H]-": (-FRAGMENT_PROTON_MASS,),
+    "[M-H2O-H]-": (-FRAGMENT_PROTON_MASS,),
+    "[M+CH2O2-H]-": (-FRAGMENT_PROTON_MASS, FRAGMENT_ION_MASSES["HCOO-"]),
+    "[M+Cl]-": (-FRAGMENT_PROTON_MASS, FRAGMENT_ION_MASSES["Cl-"]),
+}
 METRIC_MEMOS = ("canonicalize_smiles_to_ik14", "heavy_atom_composition")  # metric.py's RDKit calls, kept across runs
 CATEGORICAL_COLUMNS = [  # row lookups ~20x faster than on Arrow strings
     "normalized_smiles", "inchikey14", "adduct", "molecular_formula",
@@ -1111,10 +1165,23 @@ def _legacy_guesses(
                       [:PUBCHEM_SUPPORTERS] for molecule_id, (_, scored) in made.items()}
         documented = _documented(spectra, library_keys=library_keys, matched=matched, supporters=supporters)
         if FPNET and peaks is not None:
+            logits = _fpnet_logits(peaks, models)
             fingerprinted = _fingerprinted(spectra, peaks, models, library_keys, matched,
-                                           {molecule_id: scored for molecule_id, (_, scored) in made.items()})
-            documented = {molecule_id: _fused(found, fingerprinted.get(molecule_id, []))
+                                           {molecule_id: scored for molecule_id, (_, scored) in made.items()}, logits)
+            pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched) if PUBCHEM_FPNET else {}
+            measured = {molecule_id: [(mz, intensity, adduct, mode) for mz, intensity, adduct, mode in zip(
+                group["ms2_mzs"], group["ms2_normalized_intensities"], group["adduct"].astype(str),
+                group["ionization_mode"].astype(str))][:FRAGMENT_SPECTRA]
+                for molecule_id, group in peaks.groupby("molecule_id", sort=False)} if FRAGMENT_RERANK else {}
+            documented = {molecule_id: _fragment_reranked(
+                _fused_scored(found, fingerprinted.get(molecule_id, []), pubchem.get(molecule_id), FRAGMENT_WINDOW),
+                measured.get(molecule_id, [])) for molecule_id, found in documented.items()}
+            if FRAGMENT_RERANK:
+                _stage(f"Reranked {len(documented):,} molecules' formula groups by fragments")
+            documented = {molecule_id: _metric_distinct(found) if METRIC_DISTINCT else found[:TOP_K]
                           for molecule_id, found in documented.items()}
+            if METRIC_DISTINCT:
+                _stage(f"Kept {len(documented):,} molecules' guesses of distinct metric identities")
         guesses = {molecule_id: _documented_placed(smiles, made[molecule_id][1], documented.get(molecule_id, []),
                                                    library_keys)
                    for molecule_id, smiles in guesses.items()}
@@ -2086,7 +2153,8 @@ def _pool() -> tuple[np.ndarray, ...]:
 
 def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None = None,
                    library_keys: set | None = None, matched: dict[str, set] | None = None,
-                   scored: dict[str, list[tuple[str, str, float]]] | None = None) -> dict[str, list[tuple[str, str]]]:
+                   scored: dict[str, list[tuple[str, str, float]]] | None = None,
+                   logits: dict[str, np.ndarray] | None = None) -> dict[str, list[tuple[str, str]]]:
     """Each molecule's TOP_K candidate-pool structures within PUBCHEM_PPM of its mass, ranked by FPNet.
 
     A structure scores its fingerprint dotted with the FPNet logits of the
@@ -2105,11 +2173,12 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
         library_keys: The library's InChIKey14s; none if None.
         matched: Each molecule's library matches that escape FPNET_SEEN_PENALTY, as _matched gives them.
         scored: Each molecule's library matches as _scored_distinct gives them, which FPNET_LEARNED's features read.
+        logits: The molecules' _fpnet_logits, if already read.
 
     Returns:
         Each molecule's guesses as SMILES and InChIKey14, best first; none without a mass or a spectrum.
     """
-    logits = _fpnet_logits(peaks, models)
+    logits = _fpnet_logits(peaks, models) if logits is None else logits
     masses, keys, smiles, documentation, fingerprints = _pool()
     nbits = _fpnet()[0].nbits
     held = np.sort(np.array(list(library_keys or ()), dtype=object))  # to search
@@ -2202,6 +2271,140 @@ def _pool_ranker():
     return _RANKER
 
 
+_BYTE_BITS = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1).astype(np.float32)  # each byte's bits
+_TIER = None  # PUBCHEM_DATASET's fingerprint index of its tier: the collection's layout, its parts' first rows and the
+# public view's bit order (None if the stored order), read once per process
+
+
+def _byte_scores(logits: np.ndarray, packed: np.ndarray) -> np.ndarray:
+    """Packed fingerprints' bits dotted with logits: each byte position's sum of the logits of a value's bits, looked
+    up for every byte and summed, without unpacking them (14,000 tier rows would take 0.6 GB as floats)."""
+    padded = np.zeros(packed.shape[1] * 8, np.float32)
+    padded[:min(len(logits), len(padded))] = logits[:len(padded)]
+    table = padded.reshape(-1, 8) @ _BYTE_BITS.T  # (byte position, byte value)
+    return table[np.arange(packed.shape[1]), packed].sum(axis=1, dtype=np.float64)
+
+
+def _tier_fingerprints(start: int, stop: int) -> tuple[np.ndarray, np.ndarray]:
+    """The packed FPNet fingerprints of PUBCHEM_DATASET's tier rows start to stop (PUBCHEM_PARTS' first part), and
+    whether each is valid, as its INDEX.json lays them out: per part of the tier, a bit mask of each row's nonzero
+    bytes, offsets into them and the bytes, each read as one slice of its fingerprints-*.bin.
+
+    Raises:
+        ValueError: If the layout is not the one read here (one-byte words).
+    """
+    global _TIER
+    directory = _pubchem_dir()
+    if _TIER is None:
+        spec = json.loads((directory / "INDEX.json").read_text())["collections"]["pubchem"]
+        if spec["unit_bytes"] != 1 or spec["bitorder"] != "big":
+            raise ValueError(f"{directory}/INDEX.json lays fingerprints out otherwise than _tier_fingerprints reads")
+        view = spec["views"]["public"]["native_positions"]
+        positions = np.fromfile(directory / view["file"], dtype=view["dtype"], count=int(np.prod(view["shape"])),
+                                offset=int(view["offset"])).astype(np.int64)
+        _TIER = (spec, np.array([part["start"] for part in spec["parts"]]),
+                 None if np.array_equal(positions, np.arange(len(positions))) else positions)
+    spec, starts, positions = _TIER
+    width = spec["packed_bytes"]
+    packed, valid = np.zeros((stop - start, width), np.uint8), np.zeros(stop - start, bool)
+    for part in spec["parts"][np.searchsorted(starts, start, side="right") - 1:np.searchsorted(starts, stop)]:
+        first, last = max(start, part["start"]), min(stop, part["start"] + part["rows"])
+        if first >= last:
+            continue
+        rows = slice(first - part["start"], last - part["start"])
+        layout = part["arrays"]
+
+        def read(name, count, skip):
+            return np.fromfile(directory / layout[name]["file"], dtype=layout[name]["dtype"], count=count,
+                               offset=int(layout[name]["offset"]) + skip)
+
+        mask_bytes = layout["word_mask"]["shape"][1]
+        mask = read("word_mask", (last - first) * mask_bytes, rows.start * mask_bytes).reshape(last - first, -1)
+        offsets = read("word_off", last - first + 1, 4 * rows.start).astype(np.int64)
+        present = np.unpackbits(mask, axis=1, count=width, bitorder="little").astype(bool)
+        block = np.zeros((last - first, width), np.uint8)
+        block[present] = read("words", int(offsets[-1] - offsets[0]), int(offsets[0]))
+        packed[first - start:last - start] = block
+        valid[first - start:last - start] = read("status", last - first, rows.start) == 0
+    if positions is not None:
+        packed = np.packbits(np.unpackbits(packed, axis=1, count=spec["bits"])[:, positions], axis=1)
+    return packed, valid
+
+
+def _pubchem_fingerprinted(spectra: pd.DataFrame, logits: dict[str, np.ndarray], library_keys: set | None = None,
+                           matched: dict[str, set] | None = None) -> dict[str, list[tuple[str, str]]]:
+    """Each molecule's TOP_K PubChem tier structures within PUBCHEM_PPM of its mass, ranked by FPNet and documentation.
+
+    A structure scores its f.z (_byte_scores of its stored fingerprint and
+    the molecule's FPNet logits) standardized over the window's best 60,
+    plus PUBCHEM_FPNET_POP times its documentation as _documented counts it
+    (NP bonus, seen penalty); structures RDKit could not read are left out.
+
+    Args:
+        spectra: The molecules' spectra, with "molecule_id", "adduct" and "precursor_mz".
+        logits: Their _fpnet_logits.
+        library_keys: The library's InChIKey14s; none if None.
+        matched: Each molecule's library matches that keep their documentation, as _matched gives them.
+
+    Returns:
+        Each molecule's guesses as SMILES and InChIKey14, best first.
+    """
+    tier = _pubchem_parts(_pubchem_dir())[0]
+    held = np.unique(np.array([key.encode() for key in library_keys or ()], dtype="S14"))
+    guesses, windows = {}, []
+    for molecule_id, mass in _masses(spectra).sort_values().items():  # in the files' order
+        guesses[molecule_id] = []
+        start = np.searchsorted(tier["mass"], mass * (1 - PUBCHEM_PPM * 1e-6), side="left")
+        stop = np.searchsorted(tier["mass"], mass * (1 + PUBCHEM_PPM * 1e-6), side="right")
+        if molecule_id in logits and np.isfinite(mass) and stop > start:
+            windows.append((molecule_id, int(start), int(stop)))
+    _tier_fingerprints(0, 0)  # the index, read once before the threads
+
+    def read(window):
+        """A window's fingerprints, validity, SMILES offsets, SMILES bytes and InChIKey14s: its reads, in a thread"""
+        _, start, stop = window
+        offsets = np.asarray(tier["off"][start:stop + 1])
+        return (*_tier_fingerprints(start, stop), offsets, np.asarray(tier["smiles"][offsets[0]:offsets[-1]]).tobytes(),
+                np.asarray(tier["ik14"][start:stop]))
+
+    with ThreadPoolExecutor(PUBCHEM_FPNET_THREADS) as threads:
+        for first in range(0, len(windows), 4 * PUBCHEM_FPNET_THREADS):  # a bounded batch of windows in memory
+            batch = windows[first:first + 4 * PUBCHEM_FPNET_THREADS]
+            for (molecule_id, start, stop), read_window in zip(batch, threads.map(read, batch)):
+                guesses[molecule_id] = _tier_guesses(molecule_id, start, stop, *read_window, tier, logits, held,
+                                                     matched)
+    _stage(f"Ranked PubChem structures by FPNet for {len(guesses):,} molecules")
+    return guesses
+
+
+def _tier_guesses(molecule_id: str, start: int, stop: int, packed: np.ndarray, valid: np.ndarray,
+                  offsets: np.ndarray, text: bytes, keys: np.ndarray, tier: dict, logits: dict, held: np.ndarray,
+                  matched: dict | None) -> list[tuple[str, str]]:
+    """_pubchem_fingerprinted's guesses for one molecule, from its tier window start to stop as read"""
+    if not valid.any():
+        return []
+    fz = _byte_scores(logits[molecule_id], packed)
+    cited = tier["lsid"][start:stop].astype(np.float32) + tier["lpmid"][start:stop].astype(np.float32)
+    natural = tier["np"][start:stop] > 0
+    seen = np.zeros(len(keys), bool)
+    if PUBCHEM_SEEN_PENALTY and len(held):
+        kept = np.array([key.encode() for key in (matched or {}).get(molecule_id, ())], dtype="S14")
+        seen = (held[np.minimum(np.searchsorted(held, keys), len(held) - 1)] == keys) & ~np.isin(keys, kept)
+    documentation = cited + np.float32(PUBCHEM_NP_BONUS) * natural - np.float32(PUBCHEM_SEEN_PENALTY) * seen
+    best = np.sort(fz[valid])[-60:]
+    scores = np.where(valid, (fz - best.mean()) / max(float(best.std()), 1e-6) + PUBCHEM_FPNET_POP * documentation,
+                      -np.inf)
+    order = np.argsort(-scores, kind="stable")
+    rows = order[np.sort(np.unique(keys[order], return_index=True)[1])]  # each key's best row, best first
+    rows = rows[np.isfinite(scores[rows])]
+    if CANDIDATES is not None:
+        CANDIDATES.extend({"split": _CANDIDATE_SPLIT, "molecule_id": molecule_id, "source": "pubchem_fp",
+                           "key": keys[row].decode(), "fz": float(fz[row]), "cited": float(cited[row]),
+                           "natural": bool(natural[row]), "seen": bool(seen[row])} for row in rows[:CANDIDATE_DEPTH])
+    return [(text[offsets[row] - offsets[0]:offsets[row + 1] - offsets[0]].decode(), keys[row].decode())
+            for row in rows[:TOP_K]]
+
+
 _POOL_NATURAL = None  # PUBCHEM_DATASET's pool_np flags, read once per process for the CANDIDATES dump
 
 
@@ -2231,20 +2434,28 @@ def _dump_documented(molecule_id: str, keys: np.ndarray, documentation: np.ndarr
                       for rank, row in enumerate(order[first], 1))
 
 
-def _fused(documented: list[tuple[str, str]], fingerprinted: list[tuple[str, str]]) -> list[tuple[str, str]]:
+def _fused(documented: list[tuple[str, str]], fingerprinted: list[tuple[str, str]],
+           pubchem: list[tuple[str, str]] | None = None) -> list[tuple[str, str]]:
     """A molecule's PubChem and FPNet guesses, as SMILES and InChIKey14, fused into its TOP_K best by reciprocal rank.
 
     A guess scores 1 / (FPNET_OFFSET + its rank among the PubChem guesses)
-    + FPNET_WEIGHT / (FPNET_OFFSET + its rank among FPNet's), ranks from 1,
-    a list it is not in adding nothing; ties keep the PubChem order, then
-    FPNet's.
+    + FPNET_WEIGHT / (FPNET_OFFSET + its rank among FPNet's) and, given
+    them, + PUBCHEM_FPNET_WEIGHT / (FPNET_OFFSET + its rank among FPNet's
+    PubChem guesses), ranks from 1, a list it is not in adding nothing; ties
+    keep the PubChem order, then FPNet's.
     """
+    return [(text, key) for text, key, _ in _fused_scored(documented, fingerprinted, pubchem)]
+
+
+def _fused_scored(documented: list[tuple[str, str]], fingerprinted: list[tuple[str, str]],
+                  pubchem: list[tuple[str, str]] | None = None, depth: int = TOP_K) -> list[tuple[str, str, float]]:
+    """_fused's guesses with their fused scores, the best `depth`"""
     scores, smiles = {}, {}
-    for weight, guesses in ((1.0, documented), (FPNET_WEIGHT, fingerprinted)):
+    for weight, guesses in ((1.0, documented), (FPNET_WEIGHT, fingerprinted), (PUBCHEM_FPNET_WEIGHT, pubchem or [])):
         for rank, (text, key) in enumerate(guesses, 1):
             scores[key] = scores.get(key, 0.0) + weight / (FPNET_OFFSET + rank)
             smiles.setdefault(key, text)
-    return [(smiles[key], key) for key in sorted(scores, key=lambda key: -scores[key])][:TOP_K]
+    return [(smiles[key], key, scores[key]) for key in sorted(scores, key=lambda key: -scores[key])][:depth]
 
 
 def _query_peaks(path: Path, rows: np.ndarray) -> pd.DataFrame:
@@ -2261,6 +2472,309 @@ def _query_peaks(path: Path, rows: np.ndarray) -> pd.DataFrame:
     frame = pa.concat_tables(tables).to_pandas()
     frame.index = rows
     return frame
+
+
+# ---- Fragments ----
+
+@numba.njit(cache=True, nogil=True)
+def _piece_root(parent, atom):
+    """The atom naming `atom`'s piece in the union-find forest `parent`, halving the path to it on the way."""
+    while parent[atom] != atom:
+        parent[atom] = parent[parent[atom]]
+        atom = parent[atom]
+    return atom
+
+
+@numba.njit(cache=True, nogil=True)
+def _join_pieces(atom_masses, begins, ends, kept, parent, sums):
+    """Joins the atoms of the `kept` bonds into pieces, by union-find.
+
+    Afterwards `parent` is the forest of the pieces, and sums[root] the mass
+    of the piece `root` names.
+    """
+    for atom in range(len(atom_masses)):
+        parent[atom], sums[atom] = atom, 0.0
+    for bond in range(len(begins)):
+        if kept[bond]:
+            begin, end = _piece_root(parent, begins[bond]), _piece_root(parent, ends[bond])
+            if begin != end:
+                parent[begin] = end
+    for atom in range(len(atom_masses)):
+        sums[_piece_root(parent, atom)] += atom_masses[atom]
+
+
+@numba.njit(cache=True, nogil=True)
+def _record_pieces(parent, sums, atoms, masses, cuts, count):
+    """Records each distinct piece holding one of the `atoms` of the bonds just cut, from masses[count] on.
+
+    Returns:
+        The count of pieces recorded, these included.
+    """
+    for index in range(len(atoms)):
+        root = _piece_root(parent, atoms[index])
+        new = True
+        for earlier in range(index):
+            new = new and _piece_root(parent, atoms[earlier]) != root
+        if new:
+            masses[count], cuts[count] = sums[root], len(atoms) // 2
+            count += 1
+    return count
+
+
+@numba.njit(cache=True, nogil=True)
+def _cut_masses(atom_masses, begins, ends, pairs):
+    """Masses of the pieces a molecule falls into with no bond, any one bond or, with `pairs`, any two bonds cut.
+
+    Each cut joins the atoms of the bonds it keeps into pieces afresh. Only
+    the pieces holding an atom of a cut bond are new; the others are parts
+    of the uncut molecule. A pair is skipped when it can make no piece that
+    a single cut does not: a bridge (a bond whose cut splits its part) cut
+    with a ring bond leaves the bridge's two pieces, and ring bonds of two
+    ring systems (atoms joined by ring bonds) leave every part whole.
+
+    Args:
+        atom_masses: Mass of each atom of the molecule's graph, with its hydrogens.
+        begins: First atom of each bond.
+        ends: Second atom of each bond.
+        pairs: Whether pairs of bonds are cut too, not single ones only.
+
+    Returns:
+        The pieces' masses, repeats included, and how many bonds were cut to
+        make each (int8): the whole molecule and its disconnected parts with
+        none cut, then each cut's new pieces.
+    """
+    n_atoms, n_bonds = len(atom_masses), len(begins)
+    # Room for the whole molecule, its parts, 2 new pieces per bond cut and 4 per pair of bonds cut.
+    masses = np.empty(1 + n_atoms + 2 * n_bonds + (2 * n_bonds * (n_bonds - 1) if pairs else 0))
+    cuts = np.empty(len(masses), dtype=np.int8)
+    parent = np.empty(n_atoms, dtype=np.int64)
+    sums = np.empty(n_atoms)
+    kept = np.ones(n_bonds, dtype=np.bool_)
+    bridges = np.zeros(n_bonds, dtype=np.bool_)
+    bond_atoms, pair_atoms = np.empty(2, dtype=np.int64), np.empty(4, dtype=np.int64)
+    masses[0], cuts[0] = 0.0, 0
+    for atom in range(n_atoms):
+        masses[0] += atom_masses[atom]
+    count = np.int64(1)  # int64 from the start: a literal 1 would compile _record_pieces a second time
+    _join_pieces(atom_masses, begins, ends, kept, parent, sums)
+    for atom in range(n_atoms):
+        if parent[atom] == atom:
+            masses[count], cuts[count] = sums[atom], 0
+            count += 1
+    for bond in range(n_bonds):
+        kept[bond] = False
+        _join_pieces(atom_masses, begins, ends, kept, parent, sums)
+        kept[bond] = True
+        bond_atoms[0], bond_atoms[1] = begins[bond], ends[bond]
+        bridges[bond] = _piece_root(parent, begins[bond]) != _piece_root(parent, ends[bond])
+        count = _record_pieces(parent, sums, bond_atoms, masses, cuts, count)
+    if not pairs:
+        return masses[:count], cuts[:count]
+    _join_pieces(atom_masses, begins, ends, ~bridges, parent, sums)
+    systems = np.empty(n_atoms, dtype=np.int64)  # the ring system of each atom, by its root atom
+    for atom in range(n_atoms):
+        systems[atom] = _piece_root(parent, atom)
+    for first in range(n_bonds):
+        for second in range(first + 1, n_bonds):
+            if bridges[first] != bridges[second]:
+                continue
+            if not bridges[first] and systems[begins[first]] != systems[begins[second]]:
+                continue
+            kept[first] = kept[second] = False
+            _join_pieces(atom_masses, begins, ends, kept, parent, sums)
+            kept[first] = kept[second] = True
+            pair_atoms[0], pair_atoms[1], pair_atoms[2], pair_atoms[3] = (
+                begins[first], ends[first], begins[second], ends[second])
+            count = _record_pieces(parent, sums, pair_atoms, masses, cuts, count)
+    return masses[:count], cuts[:count]
+
+
+@lru_cache(maxsize=200_000)
+def _fragment_masses(smiles: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """The distinct masses of a SMILES' fragments, ascending, and the fewest bonds cut to make each (int8).
+
+    Fragments are the pieces its heavy atoms, each weighed with its
+    hydrogens (FRAGMENT_ELEMENT_MASSES, isotope labels ignored), fall into
+    with no bond cut, the whole molecule, with one bond cut, and with two
+    when it has at most FRAGMENT_PAIR_BONDS bonds between heavy atoms.
+    Masses are rounded to FRAGMENT_DECIMALS decimals, equal ones merging.
+    Both arrays are read-only, every caller sharing the cached ones.
+
+    Returns:
+        The masses and cuts; None if RDKit cannot read the SMILES.
+    """
+    molecule = Chem.MolFromSmiles(smiles)
+    if molecule is None:
+        return None
+    # Atoms and bonds by index: twice as fast as iterating GetAtoms() and GetBonds().
+    atoms = [molecule.GetAtomWithIdx(index) for index in range(molecule.GetNumAtoms())]
+    bonds = [molecule.GetBondWithIdx(index) for index in range(molecule.GetNumBonds())]
+    numbers = np.array([atom.GetAtomicNum() for atom in atoms], dtype=np.int64)
+    hydrogens = np.array([atom.GetTotalNumHs(includeNeighbors=True) for atom in atoms], dtype=np.int64)
+    bonds = np.array([(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()) for bond in bonds], dtype=np.int64).reshape(-1, 2)
+    heavy = numbers != 1  # hydrogen atoms the SMILES keeps, like [2H], count on their heavy neighbors instead
+    bonds = (np.cumsum(heavy) - 1)[bonds[heavy[bonds].all(axis=1)]]  # in heavy atoms' indices
+    atom_masses = FRAGMENT_ELEMENT_MASSES[numbers[heavy]] + FRAGMENT_ATOM_MASSES["H"] * hydrogens[heavy]
+    begins, ends = np.ascontiguousarray(bonds.T)
+    masses, cuts = _cut_masses(atom_masses, begins, ends, len(bonds) <= FRAGMENT_PAIR_BONDS)
+    keys = np.rint(masses * 10.0 ** FRAGMENT_DECIMALS).astype(np.int64)
+    order = np.lexsort((cuts, keys))  # by mass, the fewest cuts first
+    keys, cuts = keys[order], cuts[order]
+    first = np.ones(len(keys), dtype=bool)
+    first[1:] = keys[1:] != keys[:-1]
+    masses, cuts = keys[first] / 10.0 ** FRAGMENT_DECIMALS, cuts[first]
+    masses.flags.writeable = cuts.flags.writeable = False
+    return masses, cuts
+
+
+def _fragment_carriers(adduct: str, mode: str) -> tuple[float, ...]:
+    """Masses a fragment ion of a spectrum of precursor `adduct` may add to its fragment's, carrying its charge.
+
+    They are the adduct's FRAGMENT_CARRIERS; for another adduct, a proton
+    gained or lost as its charge is positive or negative; for one that shows
+    no charge (not a string ending in "+" or "-", like a missing NaN), as
+    the ionization `mode` is "positive" or "negative", and both if neither.
+    """
+    adduct = adduct.strip() if isinstance(adduct, str) else ""
+    if adduct in FRAGMENT_CARRIERS:
+        return FRAGMENT_CARRIERS[adduct]
+    sign = adduct[-1:] if adduct[-1:] in ("+", "-") else {"positive": "+", "negative": "-"}.get(mode, "")
+    if sign == "+":
+        return (FRAGMENT_PROTON_MASS,)
+    if sign == "-":
+        return (-FRAGMENT_PROTON_MASS,)
+    return FRAGMENT_PROTON_MASS, -FRAGMENT_PROTON_MASS
+
+
+def _fragment_scores(spectra: list[tuple[np.ndarray, np.ndarray, str, str]],
+                     candidates: list[str]) -> list[float | None]:
+    """How much of a molecule's spectra each candidate SMILES' fragments explain, from 0 to 1: MetFrag-lite.
+
+    A peak is explained when its m/z, less a carrier its spectrum's adduct
+    allows (_fragment_carriers) and FRAGMENT_H_SHIFTS hydrogens, is within
+    FRAGMENT_TOLERANCE of one of the candidate's _fragment_masses, and earns
+    the FRAGMENT_CREDITS of the fewest bonds cut to explain it, else nothing.
+    A spectrum scores its peaks' credits weighted by their intensities, as
+    given, over its peaks of positive, finite intensity; a candidate scores
+    the mean of its molecule's spectra that have such peaks.
+
+    Args:
+        spectra: The molecule's spectra, as m/z and intensity arrays, precursor
+            adduct and ionization mode ("positive" or "negative").
+        candidates: SMILES of the structures to score.
+
+    Returns:
+        Each candidate's score; None if RDKit cannot read it, 0.0 if no
+        spectrum has a peak.
+    """
+    shifts = FRAGMENT_ATOM_MASSES["H"] * np.array(FRAGMENT_H_SHIFTS)
+    targets, weights, peak_starts, spectrum_starts, totals = [], [], [], [], []
+    n_targets = n_peaks = 0
+    for mzs, intensities, adduct, mode in spectra:
+        intensities = np.asarray(intensities, dtype=np.float64)
+        kept = np.isfinite(intensities) & (intensities > 0)
+        if not kept.any():
+            continue
+        offsets = np.add.outer(_fragment_carriers(adduct, mode), shifts).ravel()  # every carrier with every shift
+        targets.append((np.asarray(mzs, dtype=np.float64)[kept, None] - offsets).ravel())  # each peak's in a run
+        weights.append(intensities[kept])
+        peak_starts.append(n_targets + len(offsets) * np.arange(kept.sum()))
+        spectrum_starts.append(n_peaks)
+        totals.append(intensities[kept].sum())
+        n_targets += len(targets[-1])
+        n_peaks += int(kept.sum())
+    if not targets:
+        return [None if _fragment_masses(smiles) is None else 0.0 for smiles in candidates]
+    targets = np.concatenate(targets)
+    lows, highs = targets - FRAGMENT_TOLERANCE, targets + FRAGMENT_TOLERANCE
+    weights, peak_starts, totals = np.concatenate(weights), np.concatenate(peak_starts), np.array(totals)
+    scores = []
+    for smiles in candidates:
+        fragments = _fragment_masses(smiles)
+        if fragments is None:
+            scores.append(None)
+            continue
+        masses, cuts = fragments
+        first, last = np.searchsorted(masses, lows, side="left"), np.searchsorted(masses, highs, side="right")
+        credits = np.zeros(len(targets))
+        for fewest in reversed(range(len(FRAGMENT_CREDITS))):  # ending with the fewest cuts that explain a target
+            made = np.concatenate(([0], np.cumsum(cuts <= fewest)))  # fragments of at most `fewest` cuts below each
+            credits = np.where(made[last] > made[first], FRAGMENT_CREDITS[fewest], credits)
+        peak_credits = np.maximum.reduceat(credits, peak_starts)
+        scores.append(float(np.mean(np.add.reduceat(weights * peak_credits, spectrum_starts) / totals)))
+    return scores
+
+
+def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple[np.ndarray, np.ndarray, str, str]]
+                       ) -> list[tuple[str, str]]:
+    """A molecule's fused guesses with each molecular formula's members reordered within the slots it holds, by their
+    fused score standardized over the guesses plus FRAGMENT_RERANK times their _fragment_scores standardized over
+    those RDKit reads (an unread one adds nothing).
+
+    Moving only within a formula's own slots, a structure never passes one of another formula: the re-rank weighs
+    isomers' fragments, which FPNet's fingerprints and documentation do not tell apart.
+
+    Args:
+        scored: The fused guesses as SMILES, InChIKey14 and fused score, best first.
+        spectra: The molecule's spectra as _fragment_scores takes them.
+    """
+    if not FRAGMENT_RERANK or len(scored) < 2:
+        return [(smiles, key) for smiles, key, _ in scored]
+    fused = np.array([score for _, _, score in scored], dtype=float)
+    fragments = np.array([np.nan if value is None else value
+                          for value in _fragment_scores(spectra, [smiles for smiles, _, _ in scored])], dtype=float)
+    known = np.isfinite(fragments)
+    standard = lambda values: (values - values.mean()) / max(float(values.std()), 1e-9)
+    weight = standard(fused)
+    if known.sum() > 1:
+        weight[known] += FRAGMENT_RERANK * standard(fragments[known])
+    formulas = [_formula(smiles) for smiles, _, _ in scored]
+    order = list(range(len(scored)))
+    for formula in set(formulas) - {None}:
+        slots = [index for index, found in enumerate(formulas) if found == formula]
+        for slot, index in zip(slots, sorted(slots, key=lambda index: -weight[index])):
+            order[slot] = index
+    return [(scored[index][0], scored[index][1]) for index in order]
+
+
+_TAUTOMERS = None  # RDKit's tautomer enumerator, made once per process for _metric_identity
+
+
+@lru_cache(maxsize=200_000)
+def _metric_identity(smiles: str) -> str | None:
+    """The InChIKey14 of a SMILES' canonical tautomer, as the competition's metric compares guesses with answers
+    (metric.canonicalize_smiles_to_ik14); None if RDKit cannot read it."""
+    global _TAUTOMERS
+    if _TAUTOMERS is None:
+        from rdkit.Chem.MolStandardize import rdMolStandardize
+        _TAUTOMERS = rdMolStandardize.TautomerEnumerator()
+    try:
+        molecule = Chem.MolFromSmiles(smiles)
+        return None if molecule is None else Chem.MolToInchiKey(_TAUTOMERS.Canonicalize(molecule))[:14]
+    except (ValueError, RuntimeError, TypeError):
+        return None
+
+
+def _metric_distinct(guesses: list[tuple[str, str]], count: int = TOP_K) -> list[tuple[str, str]]:
+    """The first `count` guesses, in order, of distinct _metric_identity: a guess the metric would read as an
+    earlier one cannot be a molecule's first correct guess, so dropping it moves later guesses up and none down. A
+    guess RDKit cannot read is kept, as its own identity."""
+    kept, identities = [], set()
+    for smiles, key in guesses:
+        identity = _metric_identity(smiles) or smiles
+        if identity not in identities:
+            identities.add(identity)
+            kept.append((smiles, key))
+            if len(kept) == count:
+                break
+    return kept
+
+
+@lru_cache(maxsize=200_000)
+def _formula(smiles: str) -> str | None:
+    """A SMILES' molecular formula, None if RDKit cannot read it"""
+    molecule = Chem.MolFromSmiles(smiles)
+    return None if molecule is None else rdMolDescriptors.CalcMolFormula(molecule)
 
 
 # ---- Submission ----
@@ -2399,6 +2913,23 @@ def _splits(
     if apart is None:
         return holdout, folds
     return holdout[~np.isin(holdout, apart)], [fold[~np.isin(fold, apart)] for fold in folds]
+
+
+def _natural_sources(keys: np.ndarray, sources: np.ndarray, folds: list[np.ndarray], natural: set, scored: int,
+                     count: int) -> list[np.ndarray]:
+    """Each fold's first `count` sources past its `scored` whose answers are natural products.
+
+    Args:
+        keys: InChIKey14 of every train spectrum's answer.
+        sources: _sources of every train spectrum.
+        folds: Each CV fold's sources, in their drawn order.
+        natural: The natural products' InChIKey14s.
+        scored: Sources at the head of each fold that are scored already.
+        count: Natural-product sources to take from each fold.
+    """
+    answer = pd.Series(np.asarray(keys).astype(str)).groupby(np.asarray(sources)).first()
+    return [np.array([source for source in fold[scored:] if answer.get(source) in natural][:count], dtype=fold.dtype)
+            for fold in folds]
 
 
 def _test_like(sources: np.ndarray, libraries: np.ndarray) -> np.ndarray:
@@ -2769,9 +3300,10 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     """
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
-    global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, _QUERY_PEAKS
+    global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, METRIC_DISTINCT, _QUERY_PEAKS
     ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     FPNET_CACHE = data_dir.parent / "cache" / "fpnet"
+    METRIC_DISTINCT = False  # monotone by construction, and minutes of tautomer canonicalization here
     if CANDIDATE_DUMP and VALIDATION_PROCESSES > 1:
         raise ValueError("CANDIDATE_DUMP collects in this process: set VALIDATION_PROCESSES to 1")
     CANDIDATES = [] if CANDIDATE_DUMP else None
@@ -2785,13 +3317,20 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     holdout, folds = _splits(sources, np.random.default_rng(SEED), apart=test_like)
     console.log(f"Held out {len(holdout):,} of {sources.max() + 1:,} sources and the {len(test_like):,} of "
                 f"{TEST_LIKE}; {len(folds)} folds hold the rest")
+    natural = []
+    if NATURAL_MOLECULES:
+        meta = pd.read_parquet(_dataset_dir(*FPNET_POOL) / "pool_meta.parquet", columns=["key", "src"])
+        natural = _natural_sources(train["inchikey14"].to_numpy(), sources, folds,
+                                   set(meta.loc[meta["src"].isin([2, 3]), "key"]), VALIDATION_MOLECULES,
+                                   NATURAL_MOLECULES)
     policy, model = _ranking_policy(data_dir) if FITTED_RANKER else ({}, None)
     if ANALOGS and ANALOG_TIES == "prior":
         _train_morgan(train)  # once, before the splits fork
     if PUBCHEM:
         _pubchem_parts(_pubchem_dir())  # once, before the splits fork
     if FPNET:  # the guessed spectra's peaks in one pass over train, before the splits fork
-        guessed = np.concatenate([holdout, test_like, *(fold_sources[:VALIDATION_MOLECULES] for fold_sources in folds)])
+        guessed = np.concatenate([holdout, test_like, *(fold_sources[:VALIDATION_MOLECULES] for fold_sources in folds),
+                                  *natural])
         _QUERY_PEAKS = _query_peaks(data_dir / "train.parquet", np.flatnonzero(np.isin(sources, guessed)))
         _pool()
     learned = _denovo_rules(data_dir, sources, holdout, folds, test_like) if DENOVO and not FITTED_RANKER else None
@@ -2811,6 +3350,10 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
                 jobs[f"fold{fold}"] = partial(_validation_ranks, train, sources, held_out, scored, row_vectors, memos,
                                               chemistry_cache=chemistry_cache, novel_of=_novel_of(learned, fold - 1),
                                               label=f"fold{fold}")
+                if len(natural) and len(natural[fold - 1]):
+                    jobs[f"natural{fold}"] = partial(_validation_ranks, train, sources, held_out, natural[fold - 1],
+                                                     row_vectors, memos, chemistry_cache=chemistry_cache,
+                                                     novel_of=_novel_of(learned, fold - 1), label=f"natural{fold}")
         for split, scored in (("holdout", holdout), (TEST_LIKE_SPLIT, test_like)):
             jobs[split] = partial(_validation_ranks, train, sources, apart, scored, row_vectors, memos,
                                   policy=policy, model=model, chemistry_cache=chemistry_cache,
@@ -2829,6 +3372,9 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     console.log(f"Holdout MRR@25: {ranks['holdout'].mean():.4f}")
     console.log(f"{TEST_LIKE} MRR@25: {ranks[TEST_LIKE_SPLIT].mean():.4f}")
     console.log(f"{TEST_LIKE}, none in train, MRR@25: {ranks[TEST_LIKE_NOVEL_SPLIT].mean():.4f}")
+    fresh = [split_ranks for split, split_ranks in ranks.items() if split.startswith("natural")]
+    if fresh:
+        console.log(f"Further natural products of the CV folds MRR@25: {pd.concat(fresh).mean():.4f}")
     cache.save()
     run_dir = run_dir or RUNS_DIR / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{_code_key()[:8]}"
     _save_run(run_dir, _molecule_records(train, sources, libraries, ranks))

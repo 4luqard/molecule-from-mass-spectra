@@ -41,6 +41,15 @@ def test_merged_spectra_keep_the_most_intense_of_near_duplicates():
     assert intensities.tolist() == pytest.approx([1.0, 1.0, 1.0])
 
 
+def test_byte_scores_dot_packed_fingerprints_with_logits():
+    """Summing a packed fingerprint's bytes' table entries gives its bits dotted with the logits, as unpacked"""
+    rng = np.random.default_rng(13)
+    logits = rng.normal(size=10226).astype(np.float32)
+    packed = rng.integers(0, 256, (50, 1279), dtype=np.uint8)
+    unpacked = np.unpackbits(packed, axis=1)[:, :10226].astype(np.float64)
+    assert main._byte_scores(logits, packed) == pytest.approx(unpacked @ logits, abs=1e-3)
+
+
 DOCUMENTED = [(f"C{'C' * i}O", f"DOCUMENTED{i:04d}") for i in range(TOP_K)]
 FINGERPRINTED = [(f"N{'C' * i}N", f"PREDICTED{i:05d}") for i in range(TOP_K)]
 
@@ -181,6 +190,15 @@ def test_the_learned_ranker_guesses_pool_structures_and_finds_apigenin(apigenin,
     found = [key for _, key in main._fingerprinted(*apigenin)["m_0"]]
     assert 1 < len(found) <= TOP_K and set(found) <= near
     assert APIGENIN[0] in found[:5]
+
+
+def test_natural_sources_are_unscored_fold_sources_with_natural_answers():
+    """_natural_sources picks, per fold, sources past the scored ones whose answers are natural products"""
+    sources = np.array([0, 0, 1, 2, 3, 4, 5, 6])
+    keys = np.array(["N0", "N0", "X1", "N2", "N3", "X4", "N5", "N6"])
+    folds = [np.array([0, 1, 2, 3]), np.array([4, 5, 6])]
+    found = main._natural_sources(keys, sources, folds, {"N0", "N2", "N3", "N5", "N6"}, scored=1, count=2)
+    assert [list(fold) for fold in found] == [[2, 3], [5, 6]]
 
 
 def test_the_ensemble_reads_the_mean_of_its_models_logits(apigenin):
