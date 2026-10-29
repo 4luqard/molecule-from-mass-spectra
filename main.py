@@ -201,6 +201,8 @@ FPNET_WEIGHT = 1.0  # weight of a guess's FPNet reciprocal rank against its docu
 # PubChem-only structures validation cannot credit from rank ~13 on (round 9), but the leaderboard's history says
 # 40-65% of the test behaves like answers the pool lacks, which every such fusion scored ~0 on; with the tier list at
 # PUBCHEM_FPNET_WEIGHT 16 the pool list only fills in (docs/verification.md, 2026-10-29 16:38 and 16:43)
+FPNET_WEIGHT_UNTIERED = 4.0  # FPNET_WEIGHT for a molecule without its tier list (window unread before
+# PUBCHEM_FPNET_UNTIL, or empty): the pool list leads it as before the tier list did (_pool_weight)
 FPNET_OFFSET = 3  # added to both ranks in _fused, as public notebooks fuse FPNet with their other rankings
 FPNET_POP = 0.15  # weight of a pool structure's documentation added to its FPNet score f.z, its authors' best for
 # natural products among 0.05-1.0 (casmi26-fold-safe-fpnet's results_prior_fold0.json)
@@ -1194,7 +1196,8 @@ def _legacy_guesses(
                 group["ionization_mode"].astype(str))][:FRAGMENT_SPECTRA]
                 for molecule_id, group in peaks.groupby("molecule_id", sort=False)} if FRAGMENT_RERANK else {}
             documented = {molecule_id: _fragment_reranked(
-                _fused_scored(found, fingerprinted.get(molecule_id, []), pubchem.get(molecule_id), FRAGMENT_WINDOW),
+                _fused_scored(found, fingerprinted.get(molecule_id, []), pubchem.get(molecule_id), FRAGMENT_WINDOW,
+                              _pool_weight(pubchem.get(molecule_id))),
                 measured.get(molecule_id, [])) for molecule_id, found in documented.items()}
             if FRAGMENT_RERANK:
                 _stage(f"Reranked {len(documented):,} molecules' formula groups by fragments")
@@ -2549,14 +2552,23 @@ def _fused(documented: list[tuple[str, str]], fingerprinted: list[tuple[str, str
 
 
 def _fused_scored(documented: list[tuple[str, str]], fingerprinted: list[tuple[str, str]],
-                  pubchem: list[tuple[str, str]] | None = None, depth: int = TOP_K) -> list[tuple[str, str, float]]:
-    """_fused's guesses with their fused scores, the best `depth`"""
+                  pubchem: list[tuple[str, str]] | None = None, depth: int = TOP_K,
+                  pool_weight: float | None = None) -> list[tuple[str, str, float]]:
+    """_fused's guesses with their fused scores, the best `depth`; the pool list weighs pool_weight if given, else
+    FPNET_WEIGHT"""
     scores, smiles = {}, {}
-    for weight, guesses in ((1.0, documented), (FPNET_WEIGHT, fingerprinted), (PUBCHEM_FPNET_WEIGHT, pubchem or [])):
+    pool_weight = FPNET_WEIGHT if pool_weight is None else pool_weight
+    for weight, guesses in ((1.0, documented), (pool_weight, fingerprinted), (PUBCHEM_FPNET_WEIGHT, pubchem or [])):
         for rank, (text, key) in enumerate(guesses, 1):
             scores[key] = scores.get(key, 0.0) + weight / (FPNET_OFFSET + rank)
             smiles.setdefault(key, text)
     return [(smiles[key], key, scores[key]) for key in sorted(scores, key=lambda key: -scores[key])][:depth]
+
+
+def _pool_weight(tier: list[tuple[str, str]] | None) -> float:
+    """The pool list's weight in a molecule's fusion: FPNET_WEIGHT beside its tier list, FPNET_WEIGHT_UNTIERED
+    without one (a window unread before PUBCHEM_FPNET_UNTIL, or empty)"""
+    return FPNET_WEIGHT if tier else FPNET_WEIGHT_UNTIERED
 
 
 def _query_peaks(path: Path, rows: np.ndarray) -> pd.DataFrame:

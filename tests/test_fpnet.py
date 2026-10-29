@@ -81,6 +81,17 @@ def test_the_tier_list_leads_the_fusion():
     assert keys[:TOP_K] == [key for _, key in tier]
 
 
+def test_a_molecule_without_its_tier_list_keeps_the_pool_led_fusion():
+    """A molecule whose tier window went unread (PUBCHEM_FPNET_UNTIL) or held nothing fuses its pool list at
+    FPNET_WEIGHT_UNTIERED, as before the tier list led, not at the tier-led FPNET_WEIGHT"""
+    assert main._pool_weight(None) == main.FPNET_WEIGHT_UNTIERED
+    assert main._pool_weight([]) == main.FPNET_WEIGHT_UNTIERED
+    assert main._pool_weight([("CCO", "TIER0000000000")]) == main.FPNET_WEIGHT
+    keys = [key for _, key, _ in main._fused_scored(DOCUMENTED, FINGERPRINTED, None,
+                                                     pool_weight=main._pool_weight(None))]
+    assert keys[:3] == [key for _, key in FINGERPRINTED[:3]]
+
+
 def test_fusion_alternates_equal_weights(monkeypatch):
     """At FPNET_WEIGHT 1, distinct lists interleave, the PubChem guess first on each tie"""
     monkeypatch.setattr(main, "FPNET_WEIGHT", 1.0)
