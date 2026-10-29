@@ -91,7 +91,7 @@ def fit(groups: list, l2: float) -> np.ndarray:
             gradient -= weight / scale * ((p[answer] / max(hit, 1e-300)) @ x[answer] - p @ x)
         return total, gradient
 
-    return minimize(loss, np.zeros(len(POOL_FEATURES)), jac=True, method="L-BFGS-B").x
+    return minimize(loss, np.zeros(groups[0][0].shape[1]), jac=True, method="L-BFGS-B").x
 
 
 def learned(molecules: list[tf.Molecule], x: dict, w: np.ndarray | None) -> list[tf.Molecule]:

@@ -41,6 +41,8 @@ class Settings:
     FPNET_NATURAL: float = 0.0  # pool documentation a natural product gains (not in main yet)
     DOCUMENTED_WEIGHT: float = 1.0  # weight of the PubChem list's reciprocal rank in the fusion (1 in main)
     PUBCHEM_FPNET_WEIGHT: float = 0.0
+    CONSENSUS_BELOW: float = 0.7  # cosine from which a held library match leads, if the fused list agrees
+    CONSENSUS_TOP: int = 0  # fused rank within which it must already be to lead; 0 leads none (main today)
     PUBCHEM_FPNET_POP: float = 0.15
 
 
@@ -136,6 +138,10 @@ def guesses(molecule: Molecule, settings: Settings) -> list[str]:
         library = molecule.library
         confident = (library["held"] > 0) & (library["cosine"] >= settings.PUBCHEM_BELOW)
         lead, rest = list(library["key"][confident]), list(library["key"][~confident])
+        if settings.CONSENSUS_TOP:
+            agreed = set(fused[:settings.CONSENSUS_TOP])
+            lead += [key for key, cosine, held in zip(library["key"], library["cosine"], library["held"])
+                     if held > 0 and cosine >= settings.CONSENSUS_BELOW and key in agreed and key not in lead]
     return list(dict.fromkeys(lead + fused + rest))[:TOP_K]
 
 
