@@ -125,6 +125,7 @@ VALIDATION_SPLITS = ""  # the splits _validate scores, joined by "|" ("fold1|fol
 # between kernels; empty scores every split
 NATURAL_MOLECULES = 0  # natural products (answers among FPNET_POOL's COCONUT structures) of each CV fold scored beyond
 # its VALIDATION_MOLECULES, as split natural<k> from the fold's library; 0 scores none
+NATURAL_SKIP = 0  # of those, how many to pass over first, for a set no earlier change was chosen on
 # rule: like test molecules in no public library, they can only be found de novo
 ANALOG_CACHE: Path | None = None  # where _analog_rankings keeps its rankings between runs; _validate sets it
 FPNET_CACHE: Path | None = None  # where _fpnet_logits keeps validation molecules' logits between runs; _validate sets it
@@ -3006,8 +3007,8 @@ def _splits(
 
 
 def _natural_sources(keys: np.ndarray, sources: np.ndarray, folds: list[np.ndarray], natural: set, scored: int,
-                     count: int) -> list[np.ndarray]:
-    """Each fold's first `count` sources past its `scored` whose answers are natural products.
+                     count: int, skip: int = 0) -> list[np.ndarray]:
+    """Each fold's `count` sources past its `scored` whose answers are natural products, the first `skip` passed over.
 
     Args:
         keys: InChIKey14 of every train spectrum's answer.
@@ -3016,10 +3017,11 @@ def _natural_sources(keys: np.ndarray, sources: np.ndarray, folds: list[np.ndarr
         natural: The natural products' InChIKey14s.
         scored: Sources at the head of each fold that are scored already.
         count: Natural-product sources to take from each fold.
+        skip: Natural-product sources of each fold to pass over first.
     """
     answer = pd.Series(np.asarray(keys).astype(str)).groupby(np.asarray(sources)).first()
-    return [np.array([source for source in fold[scored:] if answer.get(source) in natural][:count], dtype=fold.dtype)
-            for fold in folds]
+    return [np.array([source for source in fold[scored:] if answer.get(source) in natural][skip:skip + count],
+                     dtype=fold.dtype) for fold in folds]
 
 
 def _test_like(sources: np.ndarray, libraries: np.ndarray) -> np.ndarray:
@@ -3413,7 +3415,7 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
         meta = pd.read_parquet(_dataset_dir(*FPNET_POOL) / "pool_meta.parquet", columns=["key", "src"])
         natural = _natural_sources(train["inchikey14"].to_numpy(), sources, folds,
                                    set(meta.loc[meta["src"].isin([2, 3]), "key"]), VALIDATION_MOLECULES,
-                                   NATURAL_MOLECULES)
+                                   NATURAL_MOLECULES, NATURAL_SKIP)
     policy, model = _ranking_policy(data_dir) if FITTED_RANKER else ({}, None)
     if ANALOGS and ANALOG_TIES == "prior":
         _train_morgan(train)  # once, before the splits fork
