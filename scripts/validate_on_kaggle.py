@@ -35,7 +35,8 @@ COMPETITION = "enveda-CASMI26-molecule-id-mass-spectra"
 RDKIT_WHEELS = "metric/rdkit-2026-3-3-wheel"  # the competition metric's RDKit, which Kaggle's image lacks
 PUBCHEM = "dmitriigluzdov/casmi26-pubchem-popularity-prior"  # the PubChem structures main._documented guesses
 FPNET = ["dmitriigluzdov/casmi26-fold-safe-fpnet", "ahmedberatozer/casmi26-v2-pool",  # main._fingerprinted reads,
-         "dmitriigluzdov/casmi26-identity-disjoint-validation-folds"]  # and main._fpnet_folds
+         "dmitriigluzdov/casmi26-identity-disjoint-validation-folds",  # and main._fpnet_folds,
+         "turhantas/casmi26-pool-ranker"]  # and main._pool_ranker (the private GBM pool ranker)
 MODULES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denovo.py", "formula_from_mass.py",
            "formula_from_spectrum.py", "formula_lists.py", "formula_scoring.py")
 RECORDS = b"def _save_run("  # what a main.py saving per-molecule records defines
