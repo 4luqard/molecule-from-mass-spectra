@@ -206,8 +206,10 @@ FPNET_SEEN_PENALTY = 0.0  # score a pool structure loses when the library holds 
 FPNET_LEARNED: tuple | None = (1.8047, 0.0033, 0.5066, -2.4426, -1.5228, -2.9152, -1.0108, 0.6576)  # weights of
 # _pool_features scoring the pool list in place of f.z, documentation and penalty, learned from a validation run's
 # CANDIDATE_DUMP by scripts/learn_pool.py (runs/20261029T054125Z-dump, every molecule); None scores as those say
-FPNET_RANKER: str | None = None  # "owner/dataset/file" of a LightGBM ranker of all _pool_features, learned by
-# scripts/learn_pool.py --gbm, scoring the pool list in place of FPNET_LEARNED; None leaves that to FPNET_LEARNED
+FPNET_RANKER: str | None = "turhantas/casmi26-pool-ranker/pool_ranker.txt"  # "owner/dataset/file" of a LightGBM
+# ranker of all _pool_features, learned by scripts/learn_pool.py --gbm, scoring the pool list in place of
+# FPNET_LEARNED; None leaves that to FPNET_LEARNED. On 1,200 fresh natural products it ranked +0.0143 over the linear
+# score (184 up, 137 down, p 0.0036; round 18's exact Kaggle runs)
 FPNET_STANDARDIZED = 0  # best f.z of a molecule's window whose mean and deviation standardize its f.z before
 # FPNET_POP's documentation is added, as the public pool re-rank does over its top 60; 0 adds it to f.z as it is
 FPNET_MODELS = ("dmitriigluzdov", "casmi26-fold-safe-fpnet")  # the dataset of FPNET_CHECKPOINTS

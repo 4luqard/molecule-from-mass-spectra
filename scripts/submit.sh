@@ -25,6 +25,7 @@ readonly RDKIT_WHEELS="metric/rdkit-2026-3-3-wheel"  # the competition metric's 
 readonly PUBCHEM="dmitriigluzdov/casmi26-pubchem-popularity-prior"  # the PubChem structures main._documented guesses
 readonly FPNET_MODEL="dmitriigluzdov/casmi26-fold-safe-fpnet"  # main._fingerprinted's FPNet
 readonly FPNET_POOL="ahmedberatozer/casmi26-v2-pool"  # the structures and fingerprints it ranks
+readonly POOL_RANKER="turhantas/casmi26-pool-ranker"  # main._pool_ranker's LightGBM ranker of them (private)
 readonly POLL_SECONDS=15
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly REPO_ROOT
@@ -159,7 +160,7 @@ PYTHON
   "is_private": true,
   "enable_gpu": true,
   "enable_internet": false,
-  "dataset_sources": ["${RDKIT_WHEELS}", "${PUBCHEM}", "${FPNET_MODEL}", "${FPNET_POOL}"],
+  "dataset_sources": ["${RDKIT_WHEELS}", "${PUBCHEM}", "${FPNET_MODEL}", "${FPNET_POOL}", "${POOL_RANKER}"],
   "competition_sources": ["${COMPETITION}"]
 }
 JSON
