@@ -241,6 +241,8 @@ PUBCHEM_FPNET_POP = 1.0  # weight of a PubChem structure's documentation added t
 # window's best 60 (the public PubChem channel's 0.15 shipped first, 0.5 next): 1 is best with the tier list leading
 # (chosen on 1,200 fresh natural products among 0.5-1.5)
 PUBCHEM_FPNET_THREADS = 8  # windows _pubchem_fingerprinted reads at once: the reads wait on Kaggle's network mount
+FPNET_POOL_UNTIL: float | None = 800.0  # seconds from the start after which _fingerprinted ranks no more pool windows:
+# with the tier list leading (and read first), the pool list is what a slow machine gives up; None ranks them all
 PUBCHEM_FPNET_UNTIL: float | None = 750.0  # seconds from the start after which it reads no more windows: with the tier
 # list leading, a slow machine (v34: 604 s before the tier's turn) must still read most windows; the fragment re-rank
 # (~20-30 s) follows and the dedupe stops at METRIC_DISTINCT_UNTIL, keeping the run inside 15 minutes; None reads them
@@ -1191,9 +1193,10 @@ def _legacy_guesses(
         documented = _documented(spectra, library_keys=library_keys, matched=matched, supporters=supporters)
         if FPNET and peaks is not None:
             logits = _fpnet_logits(peaks, models)
+            # the tier list first: it leads the fusion, so on a slow machine the pool list is what runs short
+            pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched) if PUBCHEM_FPNET else {}
             fingerprinted = _fingerprinted(spectra, peaks, models, library_keys, matched,
                                            {molecule_id: scored for molecule_id, (_, scored) in made.items()}, logits)
-            pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched) if PUBCHEM_FPNET else {}
             measured = {molecule_id: [(mz, intensity, adduct, mode) for mz, intensity, adduct, mode in zip(
                 group["ms2_mzs"], group["ms2_normalized_intensities"], group["adduct"].astype(str),
                 group["ionization_mode"].astype(str))][:FRAGMENT_SPECTRA]
@@ -2283,9 +2286,12 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
     masses, keys, smiles, documentation, fingerprints = _pool()
     nbits = _fpnet()[0].nbits
     held = np.sort(np.array(list(library_keys or ()), dtype=object))  # to search
-    guesses = {}
+    guesses, late = {}, 0
     for molecule_id, mass in _masses(spectra).sort_values().items():  # in the file's order
         guesses[molecule_id] = []
+        if FPNET_POOL_UNTIL is not None and time.time() - _STARTED > FPNET_POOL_UNTIL:
+            late += 1
+            continue
         if molecule_id not in logits or not np.isfinite(mass):
             continue
         start = np.searchsorted(masses, mass * (1 - PUBCHEM_PPM * 1e-6), side="left")
@@ -2323,6 +2329,8 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
         guesses[molecule_id] = [(text, key) for key, text in guessed.items()]
     console.log(f"Ranked pool structures by FPNet for {sum(map(bool, guesses.values())):,} of {len(guesses):,} "
                 f"molecules")
+    if late:
+        _stage(f"Out of time for the pool list: {late:,} molecules left without it")
     _stage(f"Ranked pool structures for {len(guesses):,} molecules")
     return guesses
 
@@ -3427,11 +3435,12 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     """
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
-    global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, METRIC_DISTINCT, PUBCHEM_FPNET_UNTIL, _QUERY_PEAKS
+    global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, FPNET_POOL_UNTIL, METRIC_DISTINCT, PUBCHEM_FPNET_UNTIL, _QUERY_PEAKS
     ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     FPNET_CACHE = data_dir.parent / "cache" / "fpnet"
     METRIC_DISTINCT = False  # monotone by construction, and minutes of tautomer canonicalization here
     PUBCHEM_FPNET_UNTIL = None  # every split's molecules get the tier's list, however long validation runs
+    FPNET_POOL_UNTIL = None  # and the pool's
     if CANDIDATE_DUMP and VALIDATION_PROCESSES > 1:
         raise ValueError("CANDIDATE_DUMP collects in this process: set VALIDATION_PROCESSES to 1")
     CANDIDATES = [] if CANDIDATE_DUMP else None
