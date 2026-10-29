@@ -15,7 +15,7 @@ from pathlib import Path
 
 RAW = Path("/tmp/raw")  # the competition's files linked where main expects data/raw/; its store goes to /tmp/cache/
 SOURCES = Path("train_sources.npy.xz")
-PROCESSES = 4  # splits scored at once unless a run sets main.VALIDATION_PROCESSES: Kaggle's 30 GB hold them all
+PROCESSES = 1  # splits scored at once unless a run sets main.VALIDATION_PROCESSES: four on the GPU box took 64 min, one 7
 
 
 def apply_settings(settings: dict) -> None:

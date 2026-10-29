@@ -40,6 +40,8 @@ class Settings:
     FPNET_SEEN_PENALTY: float = 0.0
     FPNET_NATURAL: float = 0.0  # pool documentation a natural product gains (not in main yet)
     DOCUMENTED_WEIGHT: float = 1.0  # weight of the PubChem list's reciprocal rank in the fusion (1 in main)
+    PUBCHEM_FPNET_WEIGHT: float = 0.0
+    PUBCHEM_FPNET_POP: float = 0.15
 
 
 @dataclass
@@ -51,6 +53,7 @@ class Molecule:
     pubchem: dict | None
     pool: dict | None
     library: dict | None
+    pubchem_fp: dict | None = None  # the PubChem tier's structures with their f.z, from a PUBCHEM_FPNET dump
 
 
 def load(run_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -75,7 +78,7 @@ def prepare(candidates: pd.DataFrame, records: pd.DataFrame) -> list[Molecule]:
     """Every record's Molecule, candidates in arrays (None for a source the dump lacks for it)"""
     keys = aliases()
     columns = {"pubchem": ["key", "cited", "natural", "seen"], "pool": ["key", "fz", "documentation", "natural", "seen"],
-               "library": ["key", "cosine", "held", "rank"]}
+               "library": ["key", "cosine", "held", "rank"], "pubchem_fp": ["key", "fz", "cited", "natural", "seen"]}
     grouped = {}
     for source, frame in candidates.groupby("source"):
         if source == "library":
@@ -89,7 +92,7 @@ def prepare(candidates: pd.DataFrame, records: pd.DataFrame) -> list[Molecule]:
             arrays[source] = None if rows is None else {
                 name: rows[name].to_numpy() if name == "key" else rows[name].to_numpy(float) for name in names}
         molecules.append(Molecule(split, molecule, keys.get(answer, {answer}), arrays["pubchem"], arrays["pool"],
-                                  arrays["library"]))
+                                  arrays["library"], arrays["pubchem_fp"]))
     return molecules
 
 
@@ -116,8 +119,15 @@ def guesses(molecule: Molecule, settings: Settings) -> list[str]:
         scores += settings.FPNET_POP * (p["documentation"] + settings.FPNET_NATURAL * p["natural"])
         scores -= settings.FPNET_SEEN_PENALTY * p["seen"]
         fingerprinted = _top(p["key"], scores)
+    tiered = []
+    if molecule.pubchem_fp is not None and settings.PUBCHEM_FPNET_WEIGHT:
+        p = molecule.pubchem_fp
+        best = np.sort(p["fz"])[-60:]
+        tiered = _top(p["key"], (p["fz"] - best.mean()) / max(best.std(), 1e-6) + settings.PUBCHEM_FPNET_POP * (
+            p["cited"] + settings.PUBCHEM_NP_BONUS * p["natural"] - settings.PUBCHEM_SEEN_PENALTY * p["seen"]))
     fused = {}
-    for weight, ranked in ((settings.DOCUMENTED_WEIGHT, documented), (settings.FPNET_WEIGHT, fingerprinted)):
+    for weight, ranked in ((settings.DOCUMENTED_WEIGHT, documented), (settings.FPNET_WEIGHT, fingerprinted),
+                           (settings.PUBCHEM_FPNET_WEIGHT, tiered)):
         for rank, key in enumerate(ranked, 1):
             fused[key] = fused.get(key, 0.0) + weight / (settings.FPNET_OFFSET + rank)
     fused = sorted(fused, key=lambda key: -fused[key])[:TOP_K]

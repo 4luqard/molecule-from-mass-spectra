@@ -103,9 +103,7 @@ def learned(molecules: list[tf.Molecule], x: dict, w: np.ndarray | None) -> list
             out.append(molecule)
             continue
         features = x[(molecule.split, molecule.molecule)]
-        pool = dict(molecule.pool, fz=features if w is None else features @ w)
-        out.append(tf.Molecule(molecule.split, molecule.molecule, molecule.answers, molecule.pubchem, pool,
-                               molecule.library))
+        out.append(replace(molecule, pool=dict(molecule.pool, fz=features if w is None else features @ w)))
     return out
 
 
