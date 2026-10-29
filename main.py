@@ -228,8 +228,9 @@ PUBCHEM_FPNET = True  # also rank each molecule's PubChem tier structures by FPN
 # answers outside the pool, which only PubChem holds, found +0.046 to +0.047 on np and novel (round 10's outside
 # replay), the usual validation not worse (round 13)
 PUBCHEM_FPNET_WEIGHT = 1.0  # weight of that list's reciprocal rank in _fused
-PUBCHEM_FPNET_POP = 0.15  # weight of a PubChem structure's documentation added to its f.z standardized over the
-# window's best 60, as the public PubChem channel scores them
+PUBCHEM_FPNET_POP = 0.5  # weight of a PubChem structure's documentation added to its f.z standardized over the
+# window's best 60 (the public PubChem channel's 0.15 shipped first): 0.5 lifted 600 fresh natural products +0.0052
+# (46 up 10 down, p 0.0001; round 17), as its replay on another 600 had (+0.0060)
 PUBCHEM_FPNET_THREADS = 8  # windows _pubchem_fingerprinted reads at once: the reads wait on Kaggle's network mount
 PUBCHEM_FPNET_UNTIL: float | None = 600.0  # seconds from the start after which it reads no more windows, keeping a slow
 # machine's submission under 15 minutes (a slow one ran ~550 s without the channel, and the dedupe, fragments and the
