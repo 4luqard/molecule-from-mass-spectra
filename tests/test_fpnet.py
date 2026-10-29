@@ -217,6 +217,14 @@ def test_the_learned_ranker_guesses_pool_structures_and_finds_apigenin(apigenin,
     assert APIGENIN[0] in found[:5]
 
 
+def test_the_pool_list_is_skipped_once_the_run_is_late(apigenin, monkeypatch):
+    """Past FPNET_POOL_UNTIL seconds from the start no more pool windows are ranked: with the tier list leading, the
+    pool list is what a slow machine gives up, so the run stays inside 15 minutes"""
+    monkeypatch.setattr(main, "FPNET_POOL_UNTIL", 100.0)
+    monkeypatch.setattr(main, "_STARTED", main.time.time() - 1000.0)
+    assert main._fingerprinted(*apigenin) == {"m_0": []}
+
+
 def test_natural_sources_are_unscored_fold_sources_with_natural_answers():
     """_natural_sources picks, per fold, sources past the scored ones whose answers are natural products"""
     sources = np.array([0, 0, 1, 2, 3, 4, 5, 6])
