@@ -121,6 +121,8 @@ TEST_LIKE = "enveda-np-examples"  # "the closest library to the test set": commo
 # test set's instruments and processed by its pipeline (the competition's data page)
 TEST_LIKE_SPLIT = "np"  # the validation split of TEST_LIKE's molecules, held out of every library as the holdout is
 TEST_LIKE_NOVEL_SPLIT = "novel"  # TEST_LIKE's molecules again, every source of theirs out of every library and de novo
+VALIDATION_SPLITS = ""  # the splits _validate scores, joined by "|" ("fold1|fold2"), so one validation can be shared
+# between kernels; empty scores every split
 NATURAL_MOLECULES = 0  # natural products (answers among FPNET_POOL's COCONUT structures) of each CV fold scored beyond
 # its VALIDATION_MOLECULES, as split natural<k> from the fold's library; 0 scores none
 # rule: like test molecules in no public library, they can only be found de novo
@@ -3362,6 +3364,8 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
                                               test_like, row_vectors, memos, policy=policy, model=model,
                                               chemistry_cache=chemistry_cache,
                                               novel_of=_novel_of(learned_withheld, -1), label=TEST_LIKE_NOVEL_SPLIT)
+        if VALIDATION_SPLITS:
+            jobs = {split: job for split, job in jobs.items() if split in VALIDATION_SPLITS.split("|")}
         # A forked process cannot share the chemistry cache's SQLite connection.
         ranks = _run_jobs(jobs, memos, VALIDATION_PROCESSES if chemistry_cache is None else 1)
     scores = [split_ranks.mean() for split, split_ranks in ranks.items() if split.startswith("fold")]
@@ -3369,9 +3373,10 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
         console.log(f"Fold {fold}/{len(folds)} MRR@25: {score:.4f}")
     if scores:
         console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
-    console.log(f"Holdout MRR@25: {ranks['holdout'].mean():.4f}")
-    console.log(f"{TEST_LIKE} MRR@25: {ranks[TEST_LIKE_SPLIT].mean():.4f}")
-    console.log(f"{TEST_LIKE}, none in train, MRR@25: {ranks[TEST_LIKE_NOVEL_SPLIT].mean():.4f}")
+    for split, label in (("holdout", "Holdout"), (TEST_LIKE_SPLIT, TEST_LIKE),
+                         (TEST_LIKE_NOVEL_SPLIT, f"{TEST_LIKE}, none in train")):
+        if split in ranks:
+            console.log(f"{label} MRR@25: {ranks[split].mean():.4f}")
     fresh = [split_ranks for split, split_ranks in ranks.items() if split.startswith("natural")]
     if fresh:
         console.log(f"Further natural products of the CV folds MRR@25: {pd.concat(fresh).mean():.4f}")
