@@ -199,6 +199,8 @@ def test_natural_sources_are_unscored_fold_sources_with_natural_answers():
     folds = [np.array([0, 1, 2, 3]), np.array([4, 5, 6])]
     found = main._natural_sources(keys, sources, folds, {"N0", "N2", "N3", "N5", "N6"}, scored=1, count=2)
     assert [list(fold) for fold in found] == [[2, 3], [5, 6]]
+    found = main._natural_sources(keys, sources, folds, {"N0", "N2", "N3", "N5", "N6"}, scored=1, count=2, skip=1)
+    assert [list(fold) for fold in found] == [[3], [6]]
 
 
 def test_the_tier_channel_is_skipped_where_the_tier_is_not_mounted(apigenin):
