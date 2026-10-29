@@ -201,6 +201,26 @@ def test_natural_sources_are_unscored_fold_sources_with_natural_answers():
     assert [list(fold) for fold in found] == [[2, 3], [5, 6]]
 
 
+def test_the_tier_channel_is_skipped_where_the_tier_is_not_mounted(apigenin):
+    """Without the tier's fingerprints (69 GB, mounted on Kaggle) the channel gives no list, so main runs locally"""
+    directory = main._pubchem_dir()
+    if (directory / f"{main.PUBCHEM_PARTS[0][0]}mass.npy").is_file() and (directory / "INDEX.json").is_file():
+        pytest.skip("the PubChem tier is here")
+    spectra, _ = apigenin
+    assert main._pubchem_fingerprinted(spectra, {"m_0": np.zeros(10226, np.float32)}) == {}
+
+
+def test_the_tier_channel_reads_nothing_once_out_of_time(apigenin, monkeypatch):
+    """Past PUBCHEM_FPNET_UNTIL seconds the PubChem tier channel reads no more windows: those molecules get no list"""
+    directory = main._pubchem_dir()
+    if not (directory / f"{main.PUBCHEM_PARTS[0][0]}mass.npy").is_file() or not (directory / "INDEX.json").is_file():
+        pytest.skip("the PubChem tier is not mounted here")
+    spectra, _ = apigenin
+    monkeypatch.setattr(main, "PUBCHEM_FPNET_UNTIL", 1e-9)
+    logits = {"m_0": np.zeros(10226, np.float32)}
+    assert main._pubchem_fingerprinted(spectra, logits) == {"m_0": []}
+
+
 def test_the_ensemble_reads_the_mean_of_its_models_logits(apigenin):
     """Unless told otherwise, a molecule's logits are the mean of every model's"""
     _, peaks = apigenin
