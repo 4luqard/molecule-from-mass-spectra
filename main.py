@@ -57,6 +57,7 @@ import pickle
 import re
 import subprocess
 import sys
+import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -198,6 +199,9 @@ FPNET_SEEN_PENALTY = 0.0  # score a pool structure loses when the library holds 
 FPNET_LEARNED: tuple | None = (1.8047, 0.0033, 0.5066, -2.4426, -1.5228, -2.9152, -1.0108, 0.6576)  # weights of
 # _pool_features scoring the pool list in place of f.z, documentation and penalty, learned from a validation run's
 # CANDIDATE_DUMP by scripts/learn_pool.py (runs/20261029T054125Z-dump, every molecule); None scores as those say
+FPNET_RANKER: tuple | None = None  # a LightGBM ranker of all _pool_features (owner, dataset, file), learned by
+# scripts/learn_pool.py --gbm, scoring the pool list in place of FPNET_LEARNED; None leaves that to FPNET_LEARNED.
+# Off: cross-fitted it beat the linear score by 0.012, but scored 0.03 better on the molecules it learned from
 FPNET_STANDARDIZED = 0  # best f.z of a molecule's window whose mean and deviation standardize its f.z before
 # FPNET_POP's documentation is added, as the public pool re-rank does over its top 60; 0 adds it to f.z as it is
 FPNET_MODELS = ("dmitriigluzdov", "casmi26-fold-safe-fpnet")  # the dataset of FPNET_CHECKPOINTS
@@ -252,6 +256,14 @@ RDLogger.DisableLog("rdApp.*")  # analogs that fail to sanitize are skipped, wit
 
 
 # ---- Progress ----
+
+_STARTED = time.time()  # when this module was loaded, which _stage reports times from
+
+
+def _stage(message: str) -> None:
+    """Prints the time since _STARTED and a message to stdout, which Kaggle's log keeps (rich's console does not)"""
+    print(f"[{time.time() - _STARTED:7.1f} s] {message}", flush=True)
+
 
 def _progress(sequence: Iterable, description: str) -> Iterable:
     """`sequence`, shown on the console as a progress bar labeled `description`.
@@ -1749,6 +1761,7 @@ def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_ke
         guesses[molecule_id] = [(smiles, key) for key, smiles in ranked[:TOP_K]]
     console.log(f"Found PubChem structures within {PUBCHEM_PPM:g} ppm for "
                 f"{sum(map(bool, guesses.values())):,} of {len(guesses):,} molecules")
+    _stage(f"Found PubChem structures for {len(guesses):,} molecules")
     return guesses
 
 
@@ -1931,6 +1944,7 @@ def _fpnet() -> list:
         import torch
         torch.set_num_threads(max(1, N_JOBS // VALIDATION_PROCESSES))
         device = "cuda" if torch.cuda.is_available() else "cpu"
+        _stage(f"Loading {len(FPNET_CHECKPOINTS)} FPNets on the {device}")
         directory = _dataset_dir(*FPNET_MODELS)
         _FPNET = [_fpnet_network(torch.load(directory / name, map_location="cpu", weights_only=True)).to(device)
                   for name in FPNET_CHECKPOINTS]
@@ -2081,7 +2095,8 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
     FPNET_POP times its documentation, less FPNET_SEEN_PENALTY when the
     library holds it but it is not one of the molecule's `matched` library
     matches; ties keep the order of mass. With FPNET_LEARNED, the structures
-    _pool_rows keeps score their _pool_features weighted by it instead.
+    _pool_rows keeps score their _pool_features weighted by it instead, and
+    with FPNET_RANKER that ranker's score of them.
 
     Args:
         spectra: The molecules' spectra, with "molecule_id", "adduct" and "precursor_mz".
@@ -2119,12 +2134,13 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
             scores = scores - np.float32(FPNET_SEEN_PENALTY) * seen
         if CANDIDATES is not None:
             _dump_pooled(molecule_id, keys[start:stop], fz, scores, documentation[start:stop], seen, start, stop)
-        if FPNET_LEARNED is not None:
+        if FPNET_RANKER is not None or FPNET_LEARNED is not None:
             rows = _pool_rows(keys[start:stop], fz, scores, documentation[start:stop])
             features = _pool_features(keys[start:stop][rows], fz[rows], documentation[start:stop][rows], seen[rows],
                                       (scored or {}).get(molecule_id, []), library_keys or set())
             scores = np.full(stop - start, -np.inf)
-            scores[rows] = features @ np.asarray(FPNET_LEARNED, np.float64)
+            scores[rows] = _pool_ranker().predict(features) if FPNET_RANKER is not None \
+                else features[:, :len(FPNET_LEARNED)] @ np.asarray(FPNET_LEARNED, np.float64)
         guessed = {}
         for best in np.argsort(-scores, kind="stable"):
             if not np.isfinite(scores[best]):
@@ -2137,6 +2153,7 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
         guesses[molecule_id] = [(text, key) for key, text in guessed.items()]
     console.log(f"Ranked pool structures by FPNet for {sum(map(bool, guesses.values())):,} of {len(guesses):,} "
                 f"molecules")
+    _stage(f"Ranked pool structures for {len(guesses):,} molecules")
     return guesses
 
 
@@ -2154,7 +2171,9 @@ def _pool_features(keys: np.ndarray, fz: np.ndarray, documentation: np.ndarray, 
     """The features FPNET_LEARNED weighs, a row per pool structure, as scripts/learn_pool.py learns them: f.z
     standardized over the best 60, the log of its rank by f.z, its documentation, whether the library holds it
     unmatched, and, if it is one of the molecule's `scored` library matches, that match's cosine, whether the
-    library holds it, the log of its rank (else 0, 0 and ln 26) and whether it is held at a cosine of 0.7 or more."""
+    library holds it, the log of its rank (else 0, 0 and ln 26), whether it is held at a cosine of 0.7 or more, of
+    0.9 or more, and as the first library match, the log of its rank by documentation and the log of how many
+    structures are scored."""
     best = np.sort(fz)[-60:]
     rank = np.empty(len(fz))
     rank[np.argsort(-fz, kind="stable")] = np.arange(1, len(fz) + 1)
@@ -2164,8 +2183,23 @@ def _pool_features(keys: np.ndarray, fz: np.ndarray, documentation: np.ndarray, 
         found = where.get(str(key))
         if found is not None:
             cosine[row], held[row], library_rank[row] = found[1], str(key) in library_keys, np.log(found[0])
+    cited = np.empty(len(fz))
+    cited[np.argsort(-documentation, kind="stable")] = np.arange(1, len(fz) + 1)
     return np.column_stack([(fz - best.mean()) / max(float(best.std()), 1e-6), np.log(rank), documentation, seen,
-                            cosine, held, library_rank, held * (cosine >= 0.7)])
+                            cosine, held, library_rank, held * (cosine >= 0.7), held * (cosine >= 0.9),
+                            held * (library_rank == 0), np.log(cited), np.full(len(fz), np.log(len(fz)))])
+
+
+_RANKER = None  # FPNET_RANKER's LightGBM booster, read once per process
+
+
+def _pool_ranker():
+    """FPNET_RANKER's ranker, read once per process (a LightGBM text model: data, no code)"""
+    global _RANKER
+    if _RANKER is None:
+        import lightgbm
+        _RANKER = lightgbm.Booster(model_file=str(_dataset_dir(*FPNET_RANKER[:2]) / FPNET_RANKER[2]))
+    return _RANKER
 
 
 _POOL_NATURAL = None  # PUBCHEM_DATASET's pool_np flags, read once per process for the CANDIDATES dump
@@ -2243,6 +2277,7 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     test = pd.read_parquet(data_dir / "test.parquet", columns=TEST_COLUMNS)
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
+    _stage(f"Read {len(train):,} train and {len(test):,} test spectra")
     row_vectors = partial(_streamed_vectors, data_dir)
     extra = _analog_candidates(train, test, queries, row_vectors, train) \
         if DENOVO and DENOVO_ANALOGS and not FITTED_RANKER else None
@@ -2257,6 +2292,7 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
         guesses = _legacy_guesses(train, train, test, queries, row_vectors, novel, peaks)
     _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
+    _stage(f"Wrote {SUBMISSION_PATH.resolve()}")
 
 
 def _test_novel(data_dir: Path, test: pd.DataFrame, queries: sparse.csr_matrix, row_vectors: RowVectors,

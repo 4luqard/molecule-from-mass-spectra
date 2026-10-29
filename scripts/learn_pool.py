@@ -26,7 +26,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tune_fusion as tf  # noqa: E402
 from compare_mixture import SCOPES, WEIGHTS  # noqa: E402
 
-POOL_FEATURES = ["fz_z", "fz_rank", "documentation", "seen", "cosine", "held", "library_rank", "confident"]
+POOL_FEATURES = ["fz_z", "fz_rank", "documentation", "seen", "cosine", "held", "library_rank", "confident",
+                 "close", "first"]  # as main._pool_features, in order
+GBM_FEATURES = POOL_FEATURES + ["documentation_rank", "window"]  # what --gbm's ranker reads, as main._pool_features
+GBM = dict(objective="lambdarank", n_estimators=300, learning_rate=0.05, num_leaves=15, min_child_samples=50,
+           subsample=0.8, subsample_freq=1, colsample_bytree=0.8, lambdarank_truncation_level=25, random_state=13,
+           verbose=-1)  # LightGBM's ranker settings
 SEED = 13
 TOP = 60  # best f.z standardizing a molecule's f.z, as main's FPNET_STANDARDIZED would
 
@@ -47,7 +52,27 @@ def pool_features(molecule: tf.Molecule) -> np.ndarray:
                 cosine[row], held[row] = library["cosine"][index], library["held"][index]
                 library_rank[row] = np.log(library["rank"][index])
     return np.column_stack([(fz - best.mean()) / max(best.std(), 1e-6), np.log(rank), pool["documentation"],
-                            pool["seen"], cosine, held, library_rank, held * (cosine >= 0.7)])
+                            pool["seen"], cosine, held, library_rank, held * (cosine >= 0.7), held * (cosine >= 0.9),
+                            held * (library_rank == 0)])
+
+
+def gbm_features(molecule: tf.Molecule) -> np.ndarray:
+    """pool_features, then each candidate's log rank by documentation in the window and the log of the window's size"""
+    documentation = molecule.pool["documentation"]
+    rank = np.empty(len(documentation))
+    rank[np.argsort(-documentation, kind="stable")] = np.arange(1, len(documentation) + 1)
+    return np.column_stack([pool_features(molecule), np.log(rank),
+                            np.full(len(documentation), np.log(len(documentation)))])
+
+
+def fit_gbm(groups: list):
+    """A LightGBM lambdarank model of the answers among the pool candidates, molecules weighted as in fit"""
+    import lightgbm
+    features = np.vstack([x for x, _, _ in groups])
+    labels = np.concatenate([np.isin(np.arange(len(x)), answer).astype(int) for x, answer, _ in groups])
+    weights = np.concatenate([np.full(len(x), weight * 1e4) for x, _, weight in groups])
+    return lightgbm.LGBMRanker(**GBM).fit(features, labels, group=[len(x) for x, _, _ in groups],
+                                          sample_weight=weights)
 
 
 def fit(groups: list, l2: float) -> np.ndarray:
@@ -69,14 +94,16 @@ def fit(groups: list, l2: float) -> np.ndarray:
     return minimize(loss, np.zeros(len(POOL_FEATURES)), jac=True, method="L-BFGS-B").x
 
 
-def learned(molecules: list[tf.Molecule], x: dict, w: np.ndarray) -> list[tf.Molecule]:
-    """The molecules with their pool f.z replaced by the learned score, FPNET_POP and the rest to be set to zero"""
+def learned(molecules: list[tf.Molecule], x: dict, w: np.ndarray | None) -> list[tf.Molecule]:
+    """The molecules with their pool f.z replaced by the learned score (x's features weighted by w, or x itself
+    when w is None), FPNET_POP and the rest to be set to zero"""
     out = []
     for molecule in molecules:
         if molecule.pool is None:
             out.append(molecule)
             continue
-        pool = dict(molecule.pool, fz=x[(molecule.split, molecule.molecule)] @ w)
+        features = x[(molecule.split, molecule.molecule)]
+        pool = dict(molecule.pool, fz=features if w is None else features @ w)
         out.append(tf.Molecule(molecule.split, molecule.molecule, molecule.answers, molecule.pubchem, pool,
                                molecule.library))
     return out
@@ -86,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("run", type=Path)
     parser.add_argument("--l2", type=float, default=1e-3)
+    parser.add_argument("--gbm", type=Path, help="learn a LightGBM ranker instead, saved (text) to this path")
     parser.add_argument("settings", nargs="*", help="NAME=VALUE overrides of tune_fusion.Settings")
     args = parser.parse_args(argv)
     cache = Path("/tmp/claude-1000/-workspace/f7758ee7-3ff7-450b-811a-6b59ca6e37db/scratchpad/work") \
@@ -106,20 +134,33 @@ def main(argv: list[str] | None = None) -> int:
     for molecule in molecules:
         if molecule.pool is None:
             continue
-        features = pool_features(molecule)
+        features = gbm_features(molecule) if args.gbm else pool_features(molecule)
         x[(molecule.split, molecule.molecule)] = features
         answer = np.flatnonzero(np.isin(molecule.pool["key"], list(molecule.answers)))
         if len(answer):
             scope = scope_of[molecule.split]
             groups[(molecule.split, molecule.molecule)] = (features, answer, WEIGHTS[scope] / scope_size[scope])
-    half = {key: side for key, side in zip(x, np.random.default_rng(SEED).random(len(x)) < 0.5)}
+    ids = sorted({key[1] for key in x})  # a molecule's np and novel copies share a side
+    side_of = dict(zip(ids, np.random.default_rng(SEED).random(len(ids)) < 0.5))
+    half = {key: side_of[key[1]] for key in x}
     ranks = []
     for side in (False, True):
-        w = fit([group for key, group in groups.items() if half[key] == side], args.l2)
+        chosen = [group for key, group in groups.items() if half[key] == side]
         held_out = [m for m in molecules if half.get((m.split, m.molecule), False) != side]
-        ranks.append(tf.replay(learned(held_out, x, w), pooled))
+        if args.gbm:
+            model = fit_gbm(chosen)
+            scored = {key: model.predict(features) for key, features in x.items()}
+            ranks.append(tf.replay(learned(held_out, scored, None), pooled))
+        else:
+            ranks.append(tf.replay(learned(held_out, x, fit(chosen, args.l2)), pooled))
     print(tf.summary("base (main's pool score)", tf.replay(molecules, settings)))
     print(tf.summary("cross-fitted learned pool score", pd.concat(ranks)))
+    if args.gbm:
+        model = fit_gbm(list(groups.values()))
+        model.booster_.save_model(str(args.gbm))
+        scored = {key: model.predict(features) for key, features in x.items()}
+        print(tf.summary("in-sample learned pool score", tf.replay(learned(molecules, scored, None), pooled)))
+        return 0
     w = fit(list(groups.values()), args.l2)
     print("weights on every molecule: " + ", ".join(f"{name} {value:+.4f}" for name, value in zip(POOL_FEATURES, w)))
     print(tf.summary("in-sample learned pool score", tf.replay(learned(molecules, x, w), pooled)))
