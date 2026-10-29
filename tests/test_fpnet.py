@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import pickle
 import sys
 from pathlib import Path
 
@@ -236,6 +237,20 @@ def test_single_views_average_the_merged_query_with_each_spectrum(apigenin, monk
     merged = main._fpnet_computed(both, one)["m_0"]
     alone = [main._fpnet_computed(both.iloc[[row]], one)["m_0"] for row in range(2)]
     assert main._fpnet_viewed(both, one)["m_0"] == pytest.approx((merged + np.mean(alone, axis=0)) / 2, abs=1e-4)
+
+
+def test_cached_logits_cover_every_scored_molecule(apigenin, structures, tmp_path, monkeypatch):
+    """_cache_logits leaves FPNet's logits of each split's molecules in FPNET_CACHE, as their runs will read them"""
+    _, peaks = apigenin
+    panel = set(pd.read_parquet(MODELS / "split.parquet").query("fold == 'np'")["inchikey14"])
+    keys = structures.loc[~structures["inchikey14"].isin(panel), "inchikey14"].iloc[:2].to_list()
+    train = pd.DataFrame({"inchikey14": keys})
+    query = pd.concat([peaks.drop(columns="molecule_id")] * 2, ignore_index=True)
+    monkeypatch.setattr(main, "_QUERY_PEAKS", query)
+    monkeypatch.setattr(main, "FPNET_CACHE", tmp_path)
+    main._cache_logits(train, np.array([0, 1]), np.array([0]), np.array([], int), [np.array([1])], [])
+    stored = pickle.loads(next(tmp_path.glob("*.pickle")).read_bytes())
+    assert len(stored) == 2
 
 
 def test_the_ensemble_reads_the_mean_of_its_models_logits(apigenin):
