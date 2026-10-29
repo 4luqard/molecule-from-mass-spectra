@@ -125,6 +125,19 @@ def test_support_reranks_the_best_documented_structures(delta, monkeypatch):
     assert _documented(spectra, PUBCHEM_DIR, supporters=supporters)["m_0"][0] == alone[1]
 
 
+def test_dumped_pubchem_candidates_hold_the_guesses_and_their_documentation(delta, monkeypatch):
+    """With CANDIDATES collecting, _documented records the best-documented structures with their documentation, its
+    parts and their rank, its guesses first"""
+    monkeypatch.setattr(main, "CANDIDATES", [])
+    monkeypatch.setattr(main, "_CANDIDATE_SPLIT", "fold1")
+    guesses = _documented(_spectra(_crowded_mass(delta)), PUBCHEM_DIR)["m_0"]
+    rows = pd.DataFrame(main.CANDIDATES)
+    assert set(rows["source"]) == {"pubchem"} and set(rows["split"]) == {"fold1"}
+    assert {"key", "documentation", "cited", "natural", "seen", "rank"} <= set(rows.columns)
+    assert rows["key"].is_unique
+    assert list(rows.sort_values("rank")["key"][:len(guesses)]) == [key for _, key in guesses]
+
+
 def test_a_mass_without_structures_gets_no_guess(delta):
     """No PubChem structure weighs 5,000 Da, and an unknown adduct gives no mass to search"""
     spectra = pd.concat([_spectra(5_000.0), _spectra(300.0).assign(molecule_id="m_1", adduct="[Cat]2+")])

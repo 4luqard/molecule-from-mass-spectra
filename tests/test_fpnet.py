@@ -51,8 +51,9 @@ def test_fusion_without_weight_keeps_the_pubchem_order(monkeypatch):
     assert main._fused(DOCUMENTED, FINGERPRINTED) == DOCUMENTED
 
 
-def test_fusion_lifts_a_guess_both_rank_high():
-    """A guess third in both lists outranks those first in only one"""
+def test_fusion_lifts_a_guess_both_rank_high(monkeypatch):
+    """At FPNET_WEIGHT 1, a guess third in both lists outranks those first in only one"""
+    monkeypatch.setattr(main, "FPNET_WEIGHT", 1.0)
     both = ("CCCCO", "BOTH0000000000")
     fused = main._fused(DOCUMENTED[:2] + [both] + DOCUMENTED[2:], FINGERPRINTED[:2] + [both] + FINGERPRINTED[2:])
     assert fused[0] == both
@@ -67,18 +68,129 @@ def test_fusion_alternates_equal_weights(monkeypatch):
     assert fused[:4] == [DOCUMENTED[0], FINGERPRINTED[0], DOCUMENTED[1], FINGERPRINTED[1]]
 
 
+MODELS = EXTERNAL / main.FPNET_MODELS[1]  # the fold-safe checkpoints, as Kaggle mounts them
+FOLDS = EXTERNAL / main.FPNET_FOLDS[1] / main.FPNET_FOLDS[2]  # every train structure's identity fold
+
+
 @pytest.fixture(scope="module")
-def fingerprinted():
-    """main's FPNet guesses of apigenin's [M+H]+ spectrum, from the checkpoint and pool as Kaggle mounts them"""
-    needed = [EXTERNAL / "casmi26-fold-safe-fpnet" / "fpnet_fold0.pt", EXTERNAL / "casmi26-v2-pool" / "pool_fp.npy",
-              EXTERNAL / "casmi26-pubchem-popularity-prior" / "pool_lsid.npy"]
-    if not all(path.is_file() for path in needed):
-        pytest.skip(f"FPNet's checkpoint and pool are not in {EXTERNAL}")
+def apigenin():
+    """Apigenin's [M+H]+ spectrum as molecule m_0: the spectra and peaks main's FPNet ranking reads"""
+    if not all((MODELS / name).is_file() for name in main.FPNET_CHECKPOINTS):
+        pytest.skip(f"FPNet's checkpoints are not in {MODELS}")
     spectra = pd.DataFrame({"molecule_id": ["m_0"], "adduct": ["[M+H]+"], "precursor_mz": [APIGENIN[1] + PROTON]})
     peaks = spectra.assign(ionization_mode="positive", collision_energy_ev=[[30.0]],
                            ms2_mzs=[np.array([mz for mz, _ in APIGENIN_SPECTRUM])],
                            ms2_normalized_intensities=[np.array([level for _, level in APIGENIN_SPECTRUM])])
-    return main._fingerprinted(spectra, peaks)["m_0"]
+    return spectra, peaks
+
+
+@pytest.fixture(scope="module")
+def fingerprinted(apigenin):
+    """main's FPNet guesses of apigenin's [M+H]+ spectrum, from the checkpoints and pool as Kaggle mounts them"""
+    needed = [EXTERNAL / "casmi26-v2-pool" / "pool_fp.npy", EXTERNAL / "casmi26-pubchem-popularity-prior" / "pool_lsid.npy"]
+    if not all(path.is_file() for path in needed):
+        pytest.skip(f"FPNet's pool is not in {EXTERNAL}")
+    return main._fingerprinted(*apigenin)["m_0"]
+
+
+def test_standardized_scores_keep_fpnets_order_without_documentation(apigenin, monkeypatch):
+    """Standardizing f.z over the window's best FPNET_STANDARDIZED is monotone: alone it reorders nothing"""
+    needed = [EXTERNAL / "casmi26-v2-pool" / "pool_fp.npy", EXTERNAL / "casmi26-pubchem-popularity-prior" / "pool_lsid.npy"]
+    if not all(path.is_file() for path in needed):
+        pytest.skip(f"FPNet's pool is not in {EXTERNAL}")
+    monkeypatch.setattr(main, "FPNET_POP", 0.0)
+    monkeypatch.setattr(main, "FPNET_STANDARDIZED", 0)
+    raw = main._fingerprinted(*apigenin)["m_0"]
+    monkeypatch.setattr(main, "FPNET_STANDARDIZED", 60)
+    assert main._fingerprinted(*apigenin)["m_0"] == raw
+
+
+def test_standardized_scores_let_documentation_lead(apigenin, monkeypatch):
+    """With f.z standardized and a heavy FPNET_POP, the window's best-documented structure leads"""
+    needed = [EXTERNAL / "casmi26-v2-pool" / "pool_fp.npy", EXTERNAL / "casmi26-pubchem-popularity-prior" / "pool_lsid.npy"]
+    if not all(path.is_file() for path in needed):
+        pytest.skip(f"FPNet's pool is not in {EXTERNAL}")
+    monkeypatch.setattr(main, "FPNET_STANDARDIZED", 60)
+    monkeypatch.setattr(main, "FPNET_POP", 100.0)
+    masses, keys, _, documentation, _ = main._pool()
+    window = np.abs(masses - APIGENIN[1]) <= APIGENIN[1] * main.PUBCHEM_PPM * 1e-6
+    assert main._fingerprinted(*apigenin)["m_0"][0][1] == str(keys[window][np.argmax(documentation[window])])
+
+
+def test_dumped_pool_candidates_hold_the_guesses_and_their_scores(apigenin, monkeypatch):
+    """With CANDIDATES collecting, _fingerprinted records the window's structures with their f.z, documentation and
+    natural-product flag, its first guess the one of best score"""
+    needed = [EXTERNAL / "casmi26-v2-pool" / "pool_fp.npy", EXTERNAL / "casmi26-pubchem-popularity-prior" / "pool_np.npy"]
+    if not all(path.is_file() for path in needed):
+        pytest.skip(f"FPNet's pool is not in {EXTERNAL}")
+    monkeypatch.setattr(main, "CANDIDATES", [])
+    monkeypatch.setattr(main, "_CANDIDATE_SPLIT", "np")
+    guesses = main._fingerprinted(*apigenin)["m_0"]
+    rows = pd.DataFrame(main.CANDIDATES)
+    assert set(rows["source"]) == {"pool"} and set(rows["split"]) == {"np"} and set(rows["molecule_id"]) == {"m_0"}
+    assert {"key", "fz", "documentation", "natural"} <= set(rows.columns)
+    assert rows["key"].is_unique and {key for _, key in guesses} <= set(rows["key"])
+    best = rows["fz"] + main.FPNET_POP * rows["documentation"]
+    assert rows["key"].iat[int(np.argmax(best))] == guesses[0][1]
+
+
+def test_a_pool_structure_the_library_holds_loses_the_penalty_unless_matched(apigenin, fingerprinted, monkeypatch):
+    """With FPNET_SEEN_PENALTY, FPNet's first guess yields its lead when the library holds it and it is not one of the
+    molecule's matched library matches, and keeps it when it is"""
+    first = fingerprinted[0][1]
+    monkeypatch.setattr(main, "FPNET_SEEN_PENALTY", 1e6)
+    assert main._fingerprinted(*apigenin, library_keys={first}, matched={})["m_0"][0][1] != first
+    assert main._fingerprinted(*apigenin, library_keys={first}, matched={"m_0": {first}})["m_0"][0][1] == first
+
+
+def test_the_ensemble_reads_the_mean_of_its_models_logits(apigenin):
+    """Unless told otherwise, a molecule's logits are the mean of every model's"""
+    _, peaks = apigenin
+    alone = [main._fpnet_logits(peaks, {"m_0": (model,)})["m_0"] for model in range(len(main.FPNET_CHECKPOINTS))]
+    assert main._fpnet_logits(peaks)["m_0"] == pytest.approx(np.mean(alone, axis=0), abs=1e-4)
+    assert not np.allclose(alone[0], alone[1])
+
+
+def test_cached_logits_are_the_logits_and_are_read_back(apigenin, tmp_path, monkeypatch):
+    """With FPNET_CACHE, a molecule's logits for its models are computed once, kept by its train rows, and read
+    back as they were computed, the models not running again"""
+    _, peaks = apigenin
+    peaks = peaks.set_axis([7])  # validation's peaks are indexed by train row
+    fresh = main._fpnet_logits(peaks, {"m_0": (1,)})["m_0"]
+    monkeypatch.setattr(main, "FPNET_CACHE", tmp_path)
+    assert main._fpnet_logits(peaks, {"m_0": (1,)})["m_0"] == pytest.approx(fresh, abs=0)
+    assert len(list(tmp_path.glob("*.pickle"))) == 1
+    monkeypatch.setattr(main, "_fpnet", lambda: pytest.fail("the models ran again"))
+    assert main._fpnet_logits(peaks, {"m_0": (1,)})["m_0"] == pytest.approx(fresh, abs=0)
+
+
+@pytest.fixture(scope="module")
+def structures():
+    """Every train structure's InChIKey14 and identity fold"""
+    if not FOLDS.is_file() or not (MODELS / "split.parquet").is_file():
+        pytest.skip(f"the identity folds are not in {FOLDS}")
+    return pd.read_parquet(FOLDS, columns=["inchikey14", "fold_identity"])
+
+
+def test_a_train_molecule_is_ranked_by_the_model_that_never_saw_it(structures):
+    """In validation, FPNet ranks a molecule with the model trained without its answer's identity fold"""
+    panel = set(pd.read_parquet(MODELS / "split.parquet").query("fold == 'np'")["inchikey14"])
+    rows = structures[~structures["inchikey14"].isin(panel)].groupby("fold_identity").head(2)
+    spectra = pd.DataFrame({"molecule_id": [f"m_{row}" for row in rows.index], "inchikey14": rows["inchikey14"]})
+    assert main._fpnet_folds(spectra) == {f"m_{row}": (int(fold),) for row, fold in rows["fold_identity"].items()}
+
+
+def test_a_panel_molecule_is_ranked_by_every_model(structures):
+    """No model saw the panel's natural products, so the ensemble ranks them, as it ranks test molecules"""
+    key = pd.read_parquet(MODELS / "split.parquet").query("fold == 'np'")["inchikey14"].iat[0]
+    spectra = pd.DataFrame({"molecule_id": ["m_0"], "inchikey14": [key]})
+    assert main._fpnet_folds(spectra) == {"m_0": tuple(range(len(main.FPNET_CHECKPOINTS)))}
+
+
+def test_a_molecule_without_a_fold_is_refused(structures):
+    """A molecule whose answer has no identity fold could have been seen by every model"""
+    with pytest.raises(KeyError):
+        main._fpnet_folds(pd.DataFrame({"molecule_id": ["m_0"], "inchikey14": ["NOTATRAINKEY00"]}))
 
 
 def test_fingerprinted_guesses_are_pool_structures_of_the_mass(fingerprinted):
