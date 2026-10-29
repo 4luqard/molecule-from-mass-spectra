@@ -153,8 +153,9 @@ DOCUMENTED = [(f"N{'C' * i}N", f"DOCUMENTED{i:04d}") for i in range(5)]
 ])
 def test_placement_rules(monkeypatch, placement, best, first, after):
     """PUBCHEM_PLACEMENT puts the PubChem guesses right after the library matches whose cosine reaches PUBCHEM_BELOW
-    ("confident"), or first when none does and else in free places only ("gate")"""
+    ("confident"), or first when none does and else in free places only ("gate"); at a PUBCHEM_BELOW of 0.7"""
     monkeypatch.setattr(main, "PUBCHEM_PLACEMENT", placement)
+    monkeypatch.setattr(main, "PUBCHEM_BELOW", 0.7)
     scored = [(smiles, key, cosine - 0.9 + best) for smiles, key, cosine in LIBRARY]
     placed = _documented_placed([smiles for smiles, _, _ in scored], scored, DOCUMENTED, {key for _, key, _ in scored})
     assert len(placed) == TOP_K
