@@ -218,6 +218,8 @@ FPNET_FOLDS = ("dmitriigluzdov", "casmi26-identity-disjoint-validation-folds", "
 FPNET_POOL = ("ahmedberatozer", "casmi26-v2-pool")  # 710,701 COCONUT and train structures sorted by mass, with the
 # fingerprints FPNet predicts (pool_fp.npy), row for row as PUBCHEM_DATASET's pool_* arrays
 FPNET_SPECTRA = 8  # spectra of a molecule's polarity merged into one query, as FPNet was evaluated
+FPNET_SINGLE_VIEWS = False  # also read each of a polarity's spectra alone: its logits half the merged query's, half
+# the mean of the single spectra's, as public pipelines average FPNet's views of a molecule
 PUBCHEM_FPNET = True  # also rank each molecule's PubChem tier structures by FPNet, from the fingerprints
 # PUBCHEM_DATASET stores for them, as a third list _fused weighs by PUBCHEM_FPNET_WEIGHT (_pubchem_fingerprinted):
 # answers outside the pool, which only PubChem holds, found +0.046 to +0.047 on np and novel (round 10's outside
@@ -2055,10 +2057,11 @@ def _fpnet_logits(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None
     and models, in a file named by the code and constants that compute them,
     so a validation run whose FPNet queries cannot have changed reads them.
     """
+    compute = _fpnet_viewed if FPNET_SINGLE_VIEWS else _fpnet_computed
     if FPNET_CACHE is None:
-        return _fpnet_computed(peaks, models)
+        return compute(peaks, models)
     digest = hashlib.sha256()
-    for function in (_fpnet_peaks, _fpnet_merged, _fpnet_network, _fpnet_computed):
+    for function in (_fpnet_peaks, _fpnet_merged, _fpnet_network, compute):
         digest.update(inspect.getsource(function).encode())
     digest.update(repr((FPNET_MODELS, FPNET_CHECKPOINTS, FPNET_SPECTRA, FPNET_PEAKS, FPNET_ADDUCTS)).encode())
     path = FPNET_CACHE / f"{digest.hexdigest()}.pickle"
@@ -2068,7 +2071,7 @@ def _fpnet_logits(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None
             for molecule_id, rows in peaks.groupby("molecule_id", sort=False).groups.items()}
     missing = [molecule_id for molecule_id, key in keys.items() if key not in stored]
     if missing:
-        computed = _fpnet_computed(peaks[peaks["molecule_id"].isin(missing)], models)
+        computed = compute(peaks[peaks["molecule_id"].isin(missing)], models)
         stored.update((keys[molecule_id], computed[molecule_id]) for molecule_id in missing if molecule_id in computed)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(pickle.dumps(stored))
@@ -2132,6 +2135,78 @@ def _fpnet_computed(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | No
     logits = {}
     for molecule_id, rows in zip(owners, outputs):
         logits.setdefault(molecule_id, []).append(np.mean(rows, axis=0))
+    return {molecule_id: np.mean(rows, axis=0) for molecule_id, rows in logits.items()}
+
+
+def _fpnet_viewed(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None = None) -> dict[str, np.ndarray]:
+    """_fpnet_computed's logits with FPNET_SINGLE_VIEWS: each polarity's merged query and, when it has several
+    spectra, each spectrum read alone, its logits half the merged query's and half the mean of the single ones'.
+
+    Each polarity's first FPNET_SPECTRA spectra make one query as FPNet was
+    evaluated: _fpnet_merged, then _fpnet_peaks at the first's precursor
+    m/z and adduct, with their mean known collision energy and the
+    acquisitions they merge.
+
+    Args:
+        peaks: The molecules' spectra, with "molecule_id" and FPNET_COLUMNS.
+        models: The FPNET_CHECKPOINTS models reading each molecule, as _fpnet_folds gives them; every model reads
+            a molecule it does not name, and every molecule when None.
+    """
+    import torch
+    networks = _fpnet()
+    adducts = {adduct: index for index, adduct in enumerate(FPNET_ADDUCTS)}
+    queries, owners = [], []  # each query, and its molecule, polarity group and whether it reads one spectrum alone
+    positive = (peaks["ionization_mode"].astype(str) == "positive").to_numpy()
+    groups = peaks.groupby([peaks["molecule_id"].to_numpy(), positive], sort=False)
+    for number, ((molecule_id, mode), group) in enumerate(groups):
+        group = group.iloc[:FPNET_SPECTRA]
+        pairs = list(zip(group["ms2_mzs"], group["ms2_normalized_intensities"]))
+        energies = [energy if energy is not None else [] for energy in group["collision_energy_ev"]]
+        views = [(pairs, energies, group, False)]
+        if FPNET_SINGLE_VIEWS and len(pairs) > 1:
+            views += [([pair], [energy], group.iloc[[row]], True) for row, (pair, energy) in
+                      enumerate(zip(pairs, energies))]
+        for view_pairs, view_energies, view, single in views:
+            mz, intensities = view_pairs[0] if len(view_pairs) == 1 else _fpnet_merged(view_pairs)
+            known = [mean for mean in (float(np.mean(energy)) for energy in view_energies if len(energy))
+                     if np.isfinite(mean)]
+            precursor = float(view["precursor_mz"].iat[0])
+            queries.append((*_fpnet_peaks(mz, intensities, precursor), precursor,
+                            adducts.get(str(view["adduct"].iat[0]), adducts["<unk>"]),
+                            float(np.mean(known)) if known else 0.0, 1.0 if known else 0.0,
+                            min(sum(max(1, len(energy)) for energy in view_energies), 8) / 4.0,
+                            1.0 if mode else -1.0))
+            owners.append((molecule_id, number, single))
+    every = tuple(range(len(networks)))
+    read_by = [(models or {}).get(molecule_id, every) for molecule_id, _, _ in owners]
+    outputs = [[] for _ in queries]  # each query's logits from each model reading it
+    with torch.no_grad():
+        for index, network in enumerate(networks):
+            chosen = [query for query, chosen_models in enumerate(read_by) if index in chosen_models]
+            for start in range(0, len(chosen), 64):
+                batch = [queries[query] for query in chosen[start:start + 64]]
+                width = max(1, max(len(query[0]) for query in batch))
+                mz, intensities = np.zeros((len(batch), width), np.float32), np.zeros((len(batch), width), np.float32)
+                pad = np.ones((len(batch), width), bool)
+                for row, query in enumerate(batch):
+                    mz[row, :len(query[0])], intensities[row, :len(query[1])] = query[0], query[1]
+                    pad[row, :max(1, len(query[0]))] = False  # an empty query keeps one token, as FPNet was trained
+                columns = list(zip(*(query[2:] for query in batch)))
+                inputs = [torch.as_tensor(mz), torch.as_tensor(intensities), torch.as_tensor(pad),
+                          torch.as_tensor(np.array(columns[0], np.float32)),
+                          torch.as_tensor(np.array(columns[1], np.int64)),
+                          *(torch.as_tensor(np.array(column, np.float32)) for column in columns[2:])]
+                device = next(network.parameters()).device
+                predicted = network(*(tensor.to(device) for tensor in inputs)).float().cpu().numpy()
+                for query, row in zip(chosen[start:start + 64], predicted):
+                    outputs[query].append(row)
+    views = {}  # each polarity group's merged and single views' logits, each the mean of its models'
+    for (molecule_id, number, single), rows in zip(owners, outputs):
+        views.setdefault((molecule_id, number), ([], []))[single].append(np.mean(rows, axis=0))
+    logits = {}
+    for (molecule_id, _), (merged, singles) in views.items():
+        logits.setdefault(molecule_id, []).append(
+            (np.mean(merged, axis=0) + np.mean(singles, axis=0)) / 2 if singles else np.mean(merged, axis=0))
     return {molecule_id: np.mean(rows, axis=0) for molecule_id, rows in logits.items()}
 
 

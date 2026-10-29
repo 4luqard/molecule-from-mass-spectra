@@ -221,6 +221,21 @@ def test_the_tier_channel_reads_nothing_once_out_of_time(apigenin, monkeypatch):
     assert main._pubchem_fingerprinted(spectra, logits) == {"m_0": []}
 
 
+def test_single_views_average_the_merged_query_with_each_spectrum(apigenin, monkeypatch):
+    """With FPNET_SINGLE_VIEWS, two spectra give half the merged query's logits and half the mean of each alone's;
+    one spectrum gives its logits as before"""
+    _, peaks = apigenin
+    one = {"m_0": (0,)}
+    plain = main._fpnet_computed(peaks, one)["m_0"]
+    monkeypatch.setattr(main, "FPNET_SINGLE_VIEWS", True)
+    assert main._fpnet_viewed(peaks, one)["m_0"] == pytest.approx(plain, abs=1e-5)
+    second = peaks.assign(collision_energy_ev=[[60.0]], ms2_normalized_intensities=[np.array([0.2, 1.0, 0.1])])
+    both = pd.concat([peaks, second], ignore_index=True)
+    merged = main._fpnet_computed(both, one)["m_0"]
+    alone = [main._fpnet_computed(both.iloc[[row]], one)["m_0"] for row in range(2)]
+    assert main._fpnet_viewed(both, one)["m_0"] == pytest.approx((merged + np.mean(alone, axis=0)) / 2, abs=1e-4)
+
+
 def test_the_ensemble_reads_the_mean_of_its_models_logits(apigenin):
     """Unless told otherwise, a molecule's logits are the mean of every model's"""
     _, peaks = apigenin
