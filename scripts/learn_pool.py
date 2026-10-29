@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Learns the pool list's score from a validation run's candidate dump, and replays main's whole guess assembly with it.
+
+main ranks a molecule's pool structures by f.z + FPNET_POP * documentation before fusing them with its PubChem list
+and placing both after confident library matches. Here a linear score of POOL_FEATURES replaces that pool score: its
+weights maximise the likelihood of the answer among the pool candidates (softmax), molecules weighted as
+compare_mixture weighs their splits. Only the pool list is learned because only there are validation and test alike:
+a validation answer is always a pool structure, so features telling pool from PubChem-only structures, or natural
+products (rare among CV answers, the test's whole kind) from the rest, would learn the validation's make-up rather
+than the spectra. The report is cross-fitted: the molecules split in two by a seeded draw, each half replayed with the
+weights learned on the other.
+
+Usage: python3 scripts/learn_pool.py RUN_DIR [--l2 L2] [NAME=VALUE ...]  (tune_fusion Settings for the assembly)
+"""
+import argparse
+import pickle
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import minimize
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tune_fusion as tf  # noqa: E402
+from compare_mixture import SCOPES, WEIGHTS  # noqa: E402
+
+POOL_FEATURES = ["fz_z", "fz_rank", "documentation", "seen", "cosine", "held", "library_rank", "confident"]
+SEED = 13
+TOP = 60  # best f.z standardizing a molecule's f.z, as main's FPNET_STANDARDIZED would
+
+
+def pool_features(molecule: tf.Molecule) -> np.ndarray:
+    """The molecule's pool candidates' POOL_FEATURES, row for row with molecule.pool"""
+    pool, library = molecule.pool, molecule.library
+    fz = pool["fz"]
+    best = np.sort(fz)[-TOP:]
+    rank = np.empty(len(fz))
+    rank[np.argsort(-fz, kind="stable")] = np.arange(1, len(fz) + 1)
+    cosine, held, library_rank = np.zeros(len(fz)), np.zeros(len(fz)), np.full(len(fz), np.log(26))
+    if library is not None:
+        where = {key: index for index, key in enumerate(library["key"])}
+        for row, key in enumerate(pool["key"]):
+            index = where.get(key)
+            if index is not None:
+                cosine[row], held[row] = library["cosine"][index], library["held"][index]
+                library_rank[row] = np.log(library["rank"][index])
+    return np.column_stack([(fz - best.mean()) / max(best.std(), 1e-6), np.log(rank), pool["documentation"],
+                            pool["seen"], cosine, held, library_rank, held * (cosine >= 0.7)])
+
+
+def fit(groups: list, l2: float) -> np.ndarray:
+    """Weights maximising the weighted log-likelihood of the answers among the pool candidates, less l2 |w|^2"""
+    scale = sum(weight for _, _, weight in groups)
+
+    def loss(w):
+        total, gradient = l2 * w @ w, 2 * l2 * w
+        for x, answer, weight in groups:
+            scores = x @ w
+            scores -= scores.max()
+            p = np.exp(scores)
+            p /= p.sum()
+            hit = p[answer].sum()
+            total -= weight / scale * np.log(max(hit, 1e-300))
+            gradient -= weight / scale * ((p[answer] / max(hit, 1e-300)) @ x[answer] - p @ x)
+        return total, gradient
+
+    return minimize(loss, np.zeros(len(POOL_FEATURES)), jac=True, method="L-BFGS-B").x
+
+
+def learned(molecules: list[tf.Molecule], x: dict, w: np.ndarray) -> list[tf.Molecule]:
+    """The molecules with their pool f.z replaced by the learned score, FPNET_POP and the rest to be set to zero"""
+    out = []
+    for molecule in molecules:
+        if molecule.pool is None:
+            out.append(molecule)
+            continue
+        pool = dict(molecule.pool, fz=x[(molecule.split, molecule.molecule)] @ w)
+        out.append(tf.Molecule(molecule.split, molecule.molecule, molecule.answers, molecule.pubchem, pool,
+                               molecule.library))
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("run", type=Path)
+    parser.add_argument("--l2", type=float, default=1e-3)
+    parser.add_argument("settings", nargs="*", help="NAME=VALUE overrides of tune_fusion.Settings")
+    args = parser.parse_args(argv)
+    cache = Path("/tmp/claude-1000/-workspace/f7758ee7-3ff7-450b-811a-6b59ca6e37db/scratchpad/work") \
+        / f"{args.run.name}.molecules.pickle"
+    if cache.is_file():
+        molecules, records = pickle.loads(cache.read_bytes())
+    else:
+        candidates, records = tf.load(args.run)
+        molecules = tf.prepare(candidates, records)
+    overrides = dict(setting.split("=", 1) for setting in args.settings)
+    base = tf.Settings()
+    settings = replace(base, **{name: type(getattr(base, name))(value) for name, value in overrides.items()})
+    pooled = replace(settings, FPNET_POP=0.0, FPNET_STANDARDIZED=0, FPNET_SEEN_PENALTY=0.0, FPNET_NATURAL=0.0)
+    counts = records.groupby("split").size()
+    scope_of = {split: scope for scope, splits in SCOPES.items() for split in splits}
+    scope_size = {scope: sum(counts.get(split, 0) for split in splits) for scope, splits in SCOPES.items()}
+    x, groups = {}, {}
+    for molecule in molecules:
+        if molecule.pool is None:
+            continue
+        features = pool_features(molecule)
+        x[(molecule.split, molecule.molecule)] = features
+        answer = np.flatnonzero(np.isin(molecule.pool["key"], list(molecule.answers)))
+        if len(answer):
+            scope = scope_of[molecule.split]
+            groups[(molecule.split, molecule.molecule)] = (features, answer, WEIGHTS[scope] / scope_size[scope])
+    half = {key: side for key, side in zip(x, np.random.default_rng(SEED).random(len(x)) < 0.5)}
+    ranks = []
+    for side in (False, True):
+        w = fit([group for key, group in groups.items() if half[key] == side], args.l2)
+        held_out = [m for m in molecules if half.get((m.split, m.molecule), False) != side]
+        ranks.append(tf.replay(learned(held_out, x, w), pooled))
+    print(tf.summary("base (main's pool score)", tf.replay(molecules, settings)))
+    print(tf.summary("cross-fitted learned pool score", pd.concat(ranks)))
+    w = fit(list(groups.values()), args.l2)
+    print("weights on every molecule: " + ", ".join(f"{name} {value:+.4f}" for name, value in zip(POOL_FEATURES, w)))
+    print(tf.summary("in-sample learned pool score", tf.replay(learned(molecules, x, w), pooled)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

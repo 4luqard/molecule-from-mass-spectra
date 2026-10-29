@@ -3,11 +3,12 @@
 
 A run validated with CANDIDATE_DUMP=True saves candidates.parquet beside its records: each scored molecule's library
 matches (cosine, rank), best-documented PubChem structures (documentation and its parts) and pool structures (FPNet's
-f.z, documentation, natural-product flag). `replay` rebuilds each molecule's guesses as main does - the PubChem list,
-the pool list ranked by FPNet, their reciprocal-rank fusion and the placement after confident library matches - from
-those features under any SETTINGS, and scores them by the answer's InChIKey14. The replay is checked against the run's
-own reciprocal ranks (`agreement`), and a setting is judged by scripts/compare_mixture.py's predicted leaderboard
-change; a setting chosen here is then validated on Kaggle like any other candidate.
+f.z, documentation, natural-product flag, whether the library holds it unmatched). `replay` rebuilds each molecule's
+guesses as main does - the PubChem list, the pool list ranked by FPNet, their reciprocal-rank fusion and the placement
+after confident library matches - from those features under any Settings, and scores them by the answer's
+InChIKey14s (its stored and its scorer key, as the identity folds list them). The replay is checked against the run's
+own reciprocal ranks (`agreement`), and a setting is judged by compare_mixture's weights; a setting chosen here is then
+validated on Kaggle like any other candidate.
 
 Usage: python3 scripts/tune_fusion.py RUN_DIR [NAME=VALUE ...]
 """
@@ -22,6 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from compare_mixture import SCOPES, WEIGHTS  # noqa: E402
 
 TOP_K = 25
+REPO_ROOT = Path(__file__).resolve().parents[1]
+STRUCTURES = REPO_ROOT / "data" / "external" / "casmi26-identity-disjoint-validation-folds" / "structures.parquet"
 
 
 @dataclass(frozen=True)
@@ -30,13 +33,24 @@ class Settings:
     PUBCHEM_NP_BONUS: float = 5.0
     PUBCHEM_SEEN_PENALTY: float = 3.0
     PUBCHEM_BELOW: float = 0.7
-    FPNET_WEIGHT: float = 1.0
+    FPNET_WEIGHT: float = 2.0
     FPNET_OFFSET: float = 3.0
     FPNET_POP: float = 0.15
     FPNET_STANDARDIZED: int = 0
     FPNET_SEEN_PENALTY: float = 0.0
     FPNET_NATURAL: float = 0.0  # pool documentation a natural product gains (not in main yet)
     DOCUMENTED_WEIGHT: float = 1.0  # weight of the PubChem list's reciprocal rank in the fusion (1 in main)
+
+
+@dataclass
+class Molecule:
+    """One scored molecule's candidates by source, as arrays, and its answer's keys"""
+    split: str
+    molecule: int
+    answers: set
+    pubchem: dict | None
+    pool: dict | None
+    library: dict | None
 
 
 def load(run_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -47,60 +61,81 @@ def load(run_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
     return candidates, records
 
 
+def aliases() -> dict[str, set]:
+    """Each train InChIKey14's identity: its stored key and its scorer (tautomer-canonical) key"""
+    structures = pd.read_parquet(STRUCTURES, columns=["inchikey14", "scorer_key"])
+    found = {}
+    for stored, scorer in zip(structures["inchikey14"], structures["scorer_key"]):
+        found.setdefault(stored, {stored}).add(scorer)
+        found.setdefault(scorer, {scorer}).add(stored)
+    return found
+
+
+def prepare(candidates: pd.DataFrame, records: pd.DataFrame) -> list[Molecule]:
+    """Every record's Molecule, candidates in arrays (None for a source the dump lacks for it)"""
+    keys = aliases()
+    columns = {"pubchem": ["key", "cited", "natural", "seen"], "pool": ["key", "fz", "documentation", "natural", "seen"],
+               "library": ["key", "cosine", "held", "rank"]}
+    grouped = {}
+    for source, frame in candidates.groupby("source"):
+        if source == "library":
+            frame = frame.sort_values(["split", "molecule_id", "rank"])
+        grouped[source] = {molecule: rows for molecule, rows in frame.groupby(["split", "molecule_id"], sort=False)}
+    molecules = []
+    for split, molecule, answer in records[["split", "molecule", "inchikey14"]].itertuples(index=False):
+        arrays = {}
+        for source, names in columns.items():
+            rows = grouped.get(source, {}).get((split, molecule))
+            arrays[source] = None if rows is None else {
+                name: rows[name].to_numpy() if name == "key" else rows[name].to_numpy(float) for name in names}
+        molecules.append(Molecule(split, molecule, keys.get(answer, {answer}), arrays["pubchem"], arrays["pool"],
+                                  arrays["library"]))
+    return molecules
+
+
 def _top(keys: np.ndarray, scores: np.ndarray, count: int = TOP_K) -> list[str]:
     """The `count` best-scoring distinct keys, ties in their order"""
-    chosen = []
-    for index in np.argsort(-scores, kind="stable"):
-        if keys[index] not in chosen:
-            chosen.append(keys[index])
-            if len(chosen) == count:
-                break
-    return chosen
+    ordered = keys[np.argsort(-scores, kind="stable")]
+    _, first = np.unique(ordered, return_index=True)
+    return list(ordered[np.sort(first)][:count])
 
 
-def guesses(groups: dict[str, pd.DataFrame], settings: Settings) -> list[str]:
-    """One molecule's guessed InChIKey14s, best first, from its candidates by source, as main builds them"""
-    pubchem, pool, library = (groups.get(source) for source in ("pubchem", "pool", "library"))
-    documented = []
-    if pubchem is not None and len(pubchem):
-        documentation = (pubchem["cited"].to_numpy() + settings.PUBCHEM_NP_BONUS * pubchem["natural"].to_numpy()
-                         - settings.PUBCHEM_SEEN_PENALTY * pubchem["seen"].to_numpy())
-        documented = _top(pubchem["key"].to_numpy(), documentation)
-    fingerprinted = []
-    if pool is not None and len(pool):
-        scores = pool["fz"].to_numpy(np.float64)
+def guesses(molecule: Molecule, settings: Settings) -> list[str]:
+    """The molecule's guessed InChIKey14s, best first, as main builds them"""
+    documented, fingerprinted = [], []
+    if molecule.pubchem is not None:
+        p = molecule.pubchem
+        documented = _top(p["key"], p["cited"] + settings.PUBCHEM_NP_BONUS * p["natural"]
+                          - settings.PUBCHEM_SEEN_PENALTY * p["seen"])
+    if molecule.pool is not None:
+        p = molecule.pool
+        scores = p["fz"].copy()
         if settings.FPNET_STANDARDIZED and len(scores) > 1:
             best = np.sort(scores)[-settings.FPNET_STANDARDIZED:]
             scores = (scores - best.mean()) / max(best.std(), 1e-6)
-        scores = scores + settings.FPNET_POP * (pool["documentation"].to_numpy()
-                                                + settings.FPNET_NATURAL * pool["natural"].to_numpy())
-        scores = scores - settings.FPNET_SEEN_PENALTY * pool["seen"].to_numpy()
-        fingerprinted = _top(pool["key"].to_numpy(), scores)
+        scores += settings.FPNET_POP * (p["documentation"] + settings.FPNET_NATURAL * p["natural"])
+        scores -= settings.FPNET_SEEN_PENALTY * p["seen"]
+        fingerprinted = _top(p["key"], scores)
     fused = {}
     for weight, ranked in ((settings.DOCUMENTED_WEIGHT, documented), (settings.FPNET_WEIGHT, fingerprinted)):
         for rank, key in enumerate(ranked, 1):
             fused[key] = fused.get(key, 0.0) + weight / (settings.FPNET_OFFSET + rank)
     fused = sorted(fused, key=lambda key: -fused[key])[:TOP_K]
     lead, rest = [], []
-    if library is not None:
-        for key, cosine, held in library.sort_values("rank")[["key", "cosine", "held"]].itertuples(index=False):
-            (lead if held and cosine >= settings.PUBCHEM_BELOW else rest).append(key)
-    placed = []
-    for key in lead + fused + rest:
-        if key not in placed:
-            placed.append(key)
-    return placed[:TOP_K]
+    if molecule.library is not None:
+        library = molecule.library
+        confident = (library["held"] > 0) & (library["cosine"] >= settings.PUBCHEM_BELOW)
+        lead, rest = list(library["key"][confident]), list(library["key"][~confident])
+    return list(dict.fromkeys(lead + fused + rest))[:TOP_K]
 
 
-def replay(candidates: pd.DataFrame, records: pd.DataFrame, settings: Settings) -> pd.Series:
-    """Each record's reciprocal rank under `settings`, by the record's (split, molecule)"""
+def replay(molecules: list[Molecule], settings: Settings) -> pd.Series:
+    """Each molecule's reciprocal rank under `settings`, by (split, molecule)"""
     ranks = {}
-    answers = records.set_index(["split", "molecule"])["inchikey14"]
-    for (split, molecule), molecule_candidates in candidates.groupby(["split", "molecule_id"], sort=False):
-        guessed = guesses(dict(tuple(molecule_candidates.groupby("source"))), settings)
-        answer = answers.get((split, molecule))
-        ranks[(split, molecule)] = 1.0 / (guessed.index(answer) + 1) if answer in guessed else 0.0
-    return pd.Series(ranks).reindex(answers.index, fill_value=0.0)
+    for molecule in molecules:
+        hits = [rank for rank, key in enumerate(guesses(molecule, settings), 1) if key in molecule.answers]
+        ranks[(molecule.split, molecule.molecule)] = 1.0 / hits[0] if hits else 0.0
+    return pd.Series(ranks)
 
 
 def mixture(ranks: pd.Series) -> float:
@@ -115,17 +150,21 @@ def agreement(ranks: pd.Series, records: pd.DataFrame) -> float:
     return float(np.isclose(ranks.reindex(own.index).to_numpy(), own.to_numpy()).mean())
 
 
+def summary(label: str, ranks: pd.Series, records: pd.DataFrame | None = None) -> str:
+    """One line: the mixture, each split's MRR@25 and, given the run's records, the agreement with them"""
+    by_split = ranks.groupby(level=0).mean()
+    line = f"{label}: mixture {mixture(ranks):.4f}  " + "  ".join(f"{s} {v:.4f}" for s, v in by_split.items())
+    return line + (f"  agreement {agreement(ranks, records):.3f}" if records is not None else "")
+
+
 def main(argv: list[str]) -> int:
     run_dir, overrides = Path(argv[0]), dict(argument.split("=", 1) for argument in argv[1:])
     candidates, records = load(run_dir)
+    molecules = prepare(candidates, records)
     base = Settings()
     tuned = replace(base, **{name: type(getattr(base, name))(value) for name, value in overrides.items()})
-    for label, settings in (("base", base), ("tuned", tuned)):
-        ranks = replay(candidates, records, settings)
-        by_split = ranks.groupby(level=0).mean()
-        print(f"{label}: mixture {mixture(ranks):.4f}  " + "  ".join(f"{split} {score:.4f}" for split, score
-                                                                       in by_split.items())
-              + f"  agreement with the run {agreement(ranks, records):.3f}")
+    print(summary("base", replay(molecules, base), records))
+    print(summary("tuned", replay(molecules, tuned), records))
     return 0
 
 

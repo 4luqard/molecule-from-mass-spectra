@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Predicts the public leaderboard change of a candidate run against a baseline from its validation splits' changes.
 
-The four leaderboard scores so far (0.154, 0.162, 0.193, 0.254) fit
-    LB = 0.133 * np + 0.066 * novel + 0.276 * unseen
-to within 0.008, where np and novel are those splits' MRR@25 and unseen is the MRR@25 of the CV and holdout molecules
+The five leaderboard scores so far (0.154, 0.162, 0.193, 0.254, 0.276) fit
+    LB = 0.1375 * np + 0.0747 * novel + 0.2244 * unseen
+to within 0.008 (the first four alone gave 0.133, 0.066, 0.276, overpredicting the fifth by 0.021), where np and novel are those splits' MRR@25 and unseen is the MRR@25 of the CV and holdout molecules
 FPNet never saw (fold 0 of its checkpoint then, all of them since validation ranks each with the fold-safe model that
-never saw it). The test thus behaves like ~13% np (molecules a library holds), ~7% novel (well-documented natural
-products) and ~28% like unseen train molecules, the rest found by none of the runs. A candidate is PROMOTABLE when
+never saw it). The test thus behaves like ~14% np (molecules a library holds), ~7% novel (well-documented natural
+products) and ~22% like unseen train molecules, the rest found by none of the runs. A candidate is PROMOTABLE when
 the predicted change's paired-bootstrap interval (molecules resampled within each split) lies above zero, and
 REFUSED when np, the library-findable share, loses more than NP_GUARD however the rest gains.
 
@@ -24,7 +24,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_runs  # noqa: E402  (beside this script, as scripts/ is not a package)
 
-WEIGHTS = {"np": 0.133, "novel": 0.066, "cv": 0.276}  # the leaderboard fit's weight of each scope's MRR@25
+WEIGHTS = {"np": 0.1375, "novel": 0.0747, "cv": 0.2244}  # the leaderboard fit's weight of each scope's MRR@25
 SCOPES = {"np": ("np",), "novel": ("novel",), "cv": ("fold1", "fold2", "fold3", "holdout")}  # each scope's splits
 NP_GUARD = 0.1  # mean np loss from which a candidate is refused: a library match lost is a sure point lost
 

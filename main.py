@@ -174,7 +174,8 @@ PUBCHEM_PPM = 10.0  # ppm of a molecule's mass the PubChem structures guessed ar
 PUBCHEM_LOADED = ("mass", "lsid", "lpmid", "np")  # PubChem arrays read into memory (1.4 GB), the rest memory-mapped
 PUBCHEM_NP_BONUS = 5.0  # documentation a structure in COCONUT, LOTUS or NPAtlas gains, test molecules being natural
 # products: 233 of the 234 enveda-np-examples answers the pool holds are in COCONUT, 9% of other train molecules
-PUBCHEM_BELOW = 0.7  # library cosine under which a library match yields its place to the PubChem guesses
+PUBCHEM_BELOW = 1.01  # library cosine under which a library match yields its place to the PubChem guesses: above
+# any cosine, as FPNET_LEARNED weighs a library match's cosine among the pool's own evidence (round 9)
 PUBCHEM_SEEN_PENALTY = 3.0  # documentation a structure the library holds loses unless its cosine reaches
 # PUBCHEM_SEEN_BELOW: a molecule unlike its library spectra is likely not it, and test molecules without public spectra
 # are in no library
@@ -186,13 +187,17 @@ PUBCHEM_SUPPORTERS = 5  # best library matches by cosine whose structures suppor
 PUBCHEM_POOL = 100  # best-documented structures per molecule that support reranks
 FPNET = True  # fuse each molecule's PubChem guesses with the candidate pool's structures of its mass ranked by FPNet
 # (_fingerprinted, _fused)
-FPNET_WEIGHT = 2.0  # weight of a guess's FPNet reciprocal rank against its documentation's in _fused: 2 lifts
-# the CV's out-of-fold MRR 0.331 -> 0.504 for novel's -0.055, +0.043 on the leaderboard by its fit (round 8a)
+FPNET_WEIGHT = 4.0  # weight of a guess's FPNet reciprocal rank against its documentation's in _fused: 2 lifted
+# the CV's out-of-fold MRR 0.331 -> 0.504 for novel's -0.055 (round 8a, LB 0.254 -> 0.276); with FPNET_LEARNED, 4 keeps
+# the PubChem-only structures validation cannot credit from rank ~13 on (round 9)
 FPNET_OFFSET = 3  # added to both ranks in _fused, as public notebooks fuse FPNet with their other rankings
 FPNET_POP = 0.15  # weight of a pool structure's documentation added to its FPNet score f.z, its authors' best for
 # natural products among 0.05-1.0 (casmi26-fold-safe-fpnet's results_prior_fold0.json)
 FPNET_SEEN_PENALTY = 0.0  # score a pool structure loses when the library holds it but it is not one of the
 # molecule's _matched library matches, as PUBCHEM_SEEN_PENALTY demotes such PubChem structures: its spectra would match
+FPNET_LEARNED: tuple | None = (1.8047, 0.0033, 0.5066, -2.4426, -1.5228, -2.9152, -1.0108, 0.6576)  # weights of
+# _pool_features scoring the pool list in place of f.z, documentation and penalty, learned from a validation run's
+# CANDIDATE_DUMP by scripts/learn_pool.py (runs/20261029T054125Z-dump, every molecule); None scores as those say
 FPNET_STANDARDIZED = 0  # best f.z of a molecule's window whose mean and deviation standardize its f.z before
 # FPNET_POP's documentation is added, as the public pool re-rank does over its top 60; 0 adds it to f.z as it is
 FPNET_MODELS = ("dmitriigluzdov", "casmi26-fold-safe-fpnet")  # the dataset of FPNET_CHECKPOINTS
@@ -1094,7 +1099,8 @@ def _legacy_guesses(
                       [:PUBCHEM_SUPPORTERS] for molecule_id, (_, scored) in made.items()}
         documented = _documented(spectra, library_keys=library_keys, matched=matched, supporters=supporters)
         if FPNET and peaks is not None:
-            fingerprinted = _fingerprinted(spectra, peaks, models, library_keys, matched)
+            fingerprinted = _fingerprinted(spectra, peaks, models, library_keys, matched,
+                                           {molecule_id: scored for molecule_id, (_, scored) in made.items()})
             documented = {molecule_id: _fused(found, fingerprinted.get(molecule_id, []))
                           for molecule_id, found in documented.items()}
         guesses = {molecule_id: _documented_placed(smiles, made[molecule_id][1], documented.get(molecule_id, []),
@@ -2065,8 +2071,8 @@ def _pool() -> tuple[np.ndarray, ...]:
 
 
 def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None = None,
-                   library_keys: set | None = None, matched: dict[str, set] | None = None
-                   ) -> dict[str, list[tuple[str, str]]]:
+                   library_keys: set | None = None, matched: dict[str, set] | None = None,
+                   scored: dict[str, list[tuple[str, str, float]]] | None = None) -> dict[str, list[tuple[str, str]]]:
     """Each molecule's TOP_K candidate-pool structures within PUBCHEM_PPM of its mass, ranked by FPNet.
 
     A structure scores its fingerprint dotted with the FPNet logits of the
@@ -2074,7 +2080,8 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
     standardized over the window's best FPNET_STANDARDIZED if set, plus
     FPNET_POP times its documentation, less FPNET_SEEN_PENALTY when the
     library holds it but it is not one of the molecule's `matched` library
-    matches; ties keep the order of mass.
+    matches; ties keep the order of mass. With FPNET_LEARNED, the structures
+    _pool_rows keeps score their _pool_features weighted by it instead.
 
     Args:
         spectra: The molecules' spectra, with "molecule_id", "adduct" and "precursor_mz".
@@ -2082,6 +2089,7 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
         models: The models reading each molecule, as _fpnet_logits takes them.
         library_keys: The library's InChIKey14s; none if None.
         matched: Each molecule's library matches that escape FPNET_SEEN_PENALTY, as _matched gives them.
+        scored: Each molecule's library matches as _scored_distinct gives them, which FPNET_LEARNED's features read.
 
     Returns:
         Each molecule's guesses as SMILES and InChIKey14, best first; none without a mass or a spectrum.
@@ -2111,8 +2119,16 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
             scores = scores - np.float32(FPNET_SEEN_PENALTY) * seen
         if CANDIDATES is not None:
             _dump_pooled(molecule_id, keys[start:stop], fz, scores, documentation[start:stop], seen, start, stop)
+        if FPNET_LEARNED is not None:
+            rows = _pool_rows(keys[start:stop], fz, scores, documentation[start:stop])
+            features = _pool_features(keys[start:stop][rows], fz[rows], documentation[start:stop][rows], seen[rows],
+                                      (scored or {}).get(molecule_id, []), library_keys or set())
+            scores = np.full(stop - start, -np.inf)
+            scores[rows] = features @ np.asarray(FPNET_LEARNED, np.float64)
         guessed = {}
         for best in np.argsort(-scores, kind="stable"):
+            if not np.isfinite(scores[best]):
+                break
             key = str(keys[start + best])
             if key not in guessed:
                 guessed[key] = str(smiles[start + best])
@@ -2122,6 +2138,34 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
     console.log(f"Ranked pool structures by FPNet for {sum(map(bool, guesses.values())):,} of {len(guesses):,} "
                 f"molecules")
     return guesses
+
+
+def _pool_rows(keys: np.ndarray, fz: np.ndarray, scores: np.ndarray, documentation: np.ndarray) -> np.ndarray:
+    """A pool window's rows the CANDIDATES dump keeps and FPNET_LEARNED scores: each InChIKey14's best-scored row,
+    of the CANDIDATE_DEPTH best by f.z and the 50 best documented, in the order of their keys."""
+    order = np.argsort(-scores, kind="stable")
+    rows = order[np.unique(keys[order].astype(str), return_index=True)[1]]  # each key's best-scored row
+    return rows[np.isin(rows, np.union1d(rows[np.argsort(-fz[rows], kind="stable")[:CANDIDATE_DEPTH]],
+                                          rows[np.argsort(-documentation[rows], kind="stable")[:50]]))]
+
+
+def _pool_features(keys: np.ndarray, fz: np.ndarray, documentation: np.ndarray, seen: np.ndarray,
+                   scored: list[tuple[str, str, float]], library_keys: set) -> np.ndarray:
+    """The features FPNET_LEARNED weighs, a row per pool structure, as scripts/learn_pool.py learns them: f.z
+    standardized over the best 60, the log of its rank by f.z, its documentation, whether the library holds it
+    unmatched, and, if it is one of the molecule's `scored` library matches, that match's cosine, whether the
+    library holds it, the log of its rank (else 0, 0 and ln 26) and whether it is held at a cosine of 0.7 or more."""
+    best = np.sort(fz)[-60:]
+    rank = np.empty(len(fz))
+    rank[np.argsort(-fz, kind="stable")] = np.arange(1, len(fz) + 1)
+    where = {key: (rank_, cosine) for rank_, (_, key, cosine) in enumerate(scored, 1)}
+    cosine, held, library_rank = np.zeros(len(fz)), np.zeros(len(fz)), np.full(len(fz), np.log(26))
+    for row, key in enumerate(keys):
+        found = where.get(str(key))
+        if found is not None:
+            cosine[row], held[row], library_rank[row] = found[1], str(key) in library_keys, np.log(found[0])
+    return np.column_stack([(fz - best.mean()) / max(float(best.std()), 1e-6), np.log(rank), documentation, seen,
+                            cosine, held, library_rank, held * (cosine >= 0.7)])
 
 
 _POOL_NATURAL = None  # PUBCHEM_DATASET's pool_np flags, read once per process for the CANDIDATES dump
@@ -2135,11 +2179,7 @@ def _dump_pooled(molecule_id: str, keys: np.ndarray, fz: np.ndarray, scores: np.
     global _POOL_NATURAL
     if _POOL_NATURAL is None:
         _POOL_NATURAL = np.load(_pubchem_dir() / "pool_np.npy") > 0
-    order = np.argsort(-scores, kind="stable")
-    first = np.unique(keys[order].astype(str), return_index=True)[1]
-    rows = order[first]  # each key's best-scored row
-    rows = rows[np.isin(rows, np.union1d(rows[np.argsort(-fz[rows], kind="stable")[:CANDIDATE_DEPTH]],
-                                          rows[np.argsort(-documentation[rows], kind="stable")[:50]]))]
+    rows = _pool_rows(keys, fz, scores, documentation)
     CANDIDATES.extend({"split": _CANDIDATE_SPLIT, "molecule_id": molecule_id, "source": "pool", "key": str(keys[row]),
                        "fz": float(fz[row]), "documentation": float(documentation[row]),
                        "natural": bool(_POOL_NATURAL[start + row]), "seen": bool(seen[row])} for row in rows)

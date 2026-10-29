@@ -157,7 +157,7 @@ def _cell(source: str) -> dict:
 
 
 def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL, reuse: bool = False,
-          gpu: bool = False) -> None:
+          gpu: bool = False, caches_from: str | None = None) -> None:
     """Writes the notebook validating `runs` and its Kaggle metadata to kernel_dir.
 
     Its first cell restores each run's modules into code/<label>/, the
@@ -230,7 +230,8 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
     metadata = {"id": kernel, "title": kernel.split("/")[-1], "code_file": "validation.ipynb", "language": "python",
                 "kernel_type": "notebook", "is_private": True, "enable_gpu": gpu, "enable_tpu": False,
                 "enable_internet": False, "dataset_sources": [RDKIT_WHEELS, PUBCHEM, *FPNET],
-                "competition_sources": [COMPETITION], "kernel_sources": [kernel] if reuse else [], "model_sources": []}
+                "competition_sources": [COMPETITION], "model_sources": [],
+                "kernel_sources": [caches_from] if caches_from else [kernel] if reuse else []}
     (kernel_dir / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
@@ -318,14 +319,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kernel", default=KERNEL, help="private Kaggle notebook to run them in")
     parser.add_argument("--stage-only", action="store_true", help="write the notebook without pushing it")
     parser.add_argument("--gpu", action="store_true", help="run on a GPU, where main._fpnet runs FPNet")
+    parser.add_argument("--caches-from", help="another validation kernel whose last output's warm caches to read")
     args = parser.parse_args(argv)
     kernel_dir = KERNEL_DIR if args.kernel == KERNEL else KERNEL_DIR.with_name(f"validation-{args.kernel.split('/')[-1]}")
     if len({run.label for run in args.runs}) != len(args.runs):
         parser.error("every run needs its own label")
     notes = {run.label: provenance(run) for run in args.runs}
     reuse = subprocess.run(["kaggle", "kernels", "status", args.kernel], capture_output=True).returncode == 0
-    stage(args.runs, kernel_dir, train_sources(), args.kernel, reuse, args.gpu)
-    log(f"Staged {', '.join(notes)} in {kernel_dir}" + (", reading the warm caches of its last run" if reuse else ""))
+    stage(args.runs, kernel_dir, train_sources(), args.kernel, reuse, args.gpu, args.caches_from)
+    log(f"Staged {', '.join(notes)} in {kernel_dir}" + (f", reading the warm caches of {args.caches_from}"
+                                                        if args.caches_from else
+                                                        ", reading the warm caches of its last run" if reuse else ""))
     if args.stage_only:
         return 0
     stamp = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"

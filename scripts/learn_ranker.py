@@ -20,7 +20,7 @@ from scipy.optimize import minimize
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from compare_mixture import SCOPES, WEIGHTS  # noqa: E402
-from tune_fusion import TOP_K, load  # noqa: E402
+from tune_fusion import TOP_K, aliases, load  # noqa: E402
 
 FEATURES = ["fz_z", "fz_missing", "fz_rank", "cited", "pool_documentation", "natural", "pubchem_seen", "pool_seen",
             "pubchem_rank", "pubchem_missing", "cosine", "held", "library_rank", "library_missing", "confident"]
@@ -64,21 +64,21 @@ def features(candidates: pd.DataFrame) -> pd.DataFrame:
 def _groups(table: pd.DataFrame, records: pd.DataFrame):
     """Per molecule: its (split, molecule), feature matrix, keys, the answer's index (-1 if absent) and weight"""
     answers = records.set_index(["split", "molecule"])["inchikey14"]
+    identities = aliases()
     counts = records.groupby("split").size()
     scope_of = {split: scope for scope, splits in SCOPES.items() for split in splits}
     scope_size = {scope: sum(counts.get(split, 0) for split in splits) for scope, splits in SCOPES.items()}
     for (split, molecule), rows in table.groupby(["split", "molecule_id"], sort=False):
         keys = rows["key"].to_numpy()
         answer = answers.get((split, molecule))
-        found = np.flatnonzero(keys == answer)
+        found = np.flatnonzero(np.isin(keys, list(identities.get(answer, {answer}))))
         scope = scope_of[split]
-        yield ((split, molecule), rows[FEATURES].to_numpy(float), keys, int(found[0]) if len(found) else -1,
-               WEIGHTS[scope] / scope_size[scope])
+        yield ((split, molecule), rows[FEATURES].to_numpy(float), keys, found, WEIGHTS[scope] / scope_size[scope])
 
 
 def fit(groups: list, l2: float) -> np.ndarray:
     """The weights maximising the weighted log-likelihood of the answers less l2 times their squared norm"""
-    usable = [(x, answer, weight) for _, x, _, answer, weight in groups if answer >= 0]
+    usable = [(x, answer, weight) for _, x, _, answer, weight in groups if len(answer)]
     scale = sum(weight for _, _, weight in usable)
 
     def loss(w):
@@ -88,14 +88,16 @@ def fit(groups: list, l2: float) -> np.ndarray:
             scores -= scores.max()
             p = np.exp(scores)
             p /= p.sum()
-            total -= weight / scale * np.log(max(p[answer], 1e-300))
-            gradient -= weight / scale * (x[answer] - p @ x)
+            hit = p[answer].sum()
+            total -= weight / scale * np.log(max(hit, 1e-300))
+            gradient -= weight / scale * ((p[answer] / max(hit, 1e-300)) @ x[answer] - p @ x)
         return total, gradient
 
     return minimize(loss, np.zeros(len(FEATURES)), jac=True, method="L-BFGS-B").x
 
 
-def reciprocal_rank(x: np.ndarray, keys: np.ndarray, answer: int, w: np.ndarray, below: float | None) -> float:
+def reciprocal_rank(x: np.ndarray, keys: np.ndarray, answer: np.ndarray, w: np.ndarray, below: float | None
+                    ) -> float:
     """The answer's reciprocal rank among the molecule's TOP_K guesses by score, confident library matches first"""
     order = np.argsort(-(x @ w), kind="stable")
     if below is not None:
@@ -104,8 +106,9 @@ def reciprocal_rank(x: np.ndarray, keys: np.ndarray, answer: int, w: np.ndarray,
         confident = np.flatnonzero((held > 0) & (cosine >= below))
         lead = confident[np.argsort(library_rank[confident], kind="stable")]
         order = np.concatenate([lead, order[~np.isin(order, lead)]])
-    ranked = list(keys[order][:TOP_K])
-    return 1.0 / (ranked.index(keys[answer]) + 1) if answer >= 0 and keys[answer] in ranked else 0.0
+    ranked = list(dict.fromkeys(keys[order]))[:TOP_K]
+    hits = [rank for rank, key in enumerate(ranked, 1) if key in set(keys[answer])]
+    return 1.0 / hits[0] if hits else 0.0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -114,9 +117,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--below", type=float, default=0.7, help="main.PUBCHEM_BELOW for the confident lead")
     parser.add_argument("--free", action="store_true", help="no confident lead: the score orders everything")
     parser.add_argument("--l2", type=float, default=1e-3)
+    parser.add_argument("--drop", default="", help="comma-separated FEATURES left out")
     args = parser.parse_args(argv)
+    dropped = [name for name in args.drop.split(",") if name]
+    if dropped:
+        keep = [index for index, name in enumerate(FEATURES) if name not in dropped]
     candidates, records = load(args.run)
     groups = list(_groups(features(candidates), records))
+    if dropped:
+        FEATURES[:] = [FEATURES[index] for index in keep]
+        groups = [(molecule, x[:, keep], keys, answer, weight) for molecule, x, keys, answer, weight in groups]
     half = np.random.default_rng(SEED).random(len(groups)) < 0.5
     below = None if args.free else args.below
     ranks = {}
