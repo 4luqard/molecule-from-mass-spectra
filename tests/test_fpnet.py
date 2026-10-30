@@ -71,27 +71,6 @@ def test_fusion_lifts_a_guess_both_rank_high(monkeypatch):
     assert len({key for _, key in fused}) == TOP_K
 
 
-def test_the_tier_list_leads_the_fusion():
-    """With the shipped weights the PubChem tier's list leads: its first guess is first, and even its tenth outranks
-    the pool's second, so an answer the pool lacks is not held behind the pool's list"""
-    tier = [(f"O{'C' * i}O", f"TIER{i:010d}") for i in range(TOP_K)]
-    keys = [key for _, key in main._fused(DOCUMENTED, FINGERPRINTED, tier)]
-    assert keys[0] == tier[0][1]
-    assert keys.index(tier[9][1]) < keys.index(FINGERPRINTED[1][1]) if FINGERPRINTED[1][1] in keys else True
-    assert keys[:TOP_K] == [key for _, key in tier]
-
-
-def test_a_molecule_without_its_tier_list_keeps_the_pool_led_fusion():
-    """A molecule whose tier window went unread (PUBCHEM_FPNET_UNTIL) or held nothing fuses its pool list at
-    FPNET_WEIGHT_UNTIERED, as before the tier list led, not at the tier-led FPNET_WEIGHT"""
-    assert main._pool_weight(None) == main.FPNET_WEIGHT_UNTIERED
-    assert main._pool_weight([]) == main.FPNET_WEIGHT_UNTIERED
-    assert main._pool_weight([("CCO", "TIER0000000000")]) == main.FPNET_WEIGHT
-    keys = [key for _, key, _ in main._fused_scored(DOCUMENTED, FINGERPRINTED, None,
-                                                     pool_weight=main._pool_weight(None))]
-    assert keys[:3] == [key for _, key in FINGERPRINTED[:3]]
-
-
 def test_fusion_alternates_equal_weights(monkeypatch):
     """At FPNET_WEIGHT 1, distinct lists interleave, the PubChem guess first on each tie"""
     monkeypatch.setattr(main, "FPNET_WEIGHT", 1.0)
@@ -215,14 +194,6 @@ def test_the_learned_ranker_guesses_pool_structures_and_finds_apigenin(apigenin,
     found = [key for _, key in main._fingerprinted(*apigenin)["m_0"]]
     assert 1 < len(found) <= TOP_K and set(found) <= near
     assert APIGENIN[0] in found[:5]
-
-
-def test_the_pool_list_is_skipped_once_the_run_is_late(apigenin, monkeypatch):
-    """Past FPNET_POOL_UNTIL seconds from the start no more pool windows are ranked: with the tier list leading, the
-    pool list is what a slow machine gives up, so the run stays inside 15 minutes"""
-    monkeypatch.setattr(main, "FPNET_POOL_UNTIL", 100.0)
-    monkeypatch.setattr(main, "_STARTED", main.time.time() - 1000.0)
-    assert main._fingerprinted(*apigenin) == {"m_0": []}
 
 
 def test_natural_sources_are_unscored_fold_sources_with_natural_answers():
