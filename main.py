@@ -206,10 +206,11 @@ FPNET_SEEN_PENALTY = 0.0  # score a pool structure loses when the library holds 
 FPNET_LEARNED: tuple | None = (1.8047, 0.0033, 0.5066, -2.4426, -1.5228, -2.9152, -1.0108, 0.6576)  # weights of
 # _pool_features scoring the pool list in place of f.z, documentation and penalty, learned from a validation run's
 # CANDIDATE_DUMP by scripts/learn_pool.py (runs/20261029T054125Z-dump, every molecule); None scores as those say
-FPNET_RANKER: str | None = "turhantas/casmi26-pool-ranker/pool_ranker.txt"  # "owner/dataset/file" of a LightGBM
-# ranker of all _pool_features, learned by scripts/learn_pool.py --gbm, scoring the pool list in place of
-# FPNET_LEARNED; None leaves that to FPNET_LEARNED. On 1,200 fresh natural products it ranked +0.0143 over the linear
-# score (184 up, 137 down, p 0.0036; round 18's exact Kaggle runs)
+FPNET_RANKER: str | None = None  # "owner/dataset/file" of a LightGBM ranker of all _pool_features, learned by
+# scripts/learn_pool.py --gbm, scoring the pool list in place of FPNET_LEARNED; None leaves that to FPNET_LEARNED.
+# Off: turhantas/casmi26-pool-ranker/pool_ranker.txt ranked 1,200 fresh natural products +0.0143 over the linear
+# score, but all of it on answers with a library record (+0.0395; without one -0.0083), which few test answers have;
+# with PUBCHEM_FPNET_POP 0.5 it scored 0.298 on the public leaderboard against the linear score's 0.315
 FPNET_STANDARDIZED = 0  # best f.z of a molecule's window whose mean and deviation standardize its f.z before
 # FPNET_POP's documentation is added, as the public pool re-rank does over its top 60; 0 adds it to f.z as it is
 FPNET_MODELS = ("dmitriigluzdov", "casmi26-fold-safe-fpnet")  # the dataset of FPNET_CHECKPOINTS
@@ -230,9 +231,9 @@ PUBCHEM_FPNET = True  # also rank each molecule's PubChem tier structures by FPN
 # answers outside the pool, which only PubChem holds, found +0.046 to +0.047 on np and novel (round 10's outside
 # replay), the usual validation not worse (round 13)
 PUBCHEM_FPNET_WEIGHT = 1.0  # weight of that list's reciprocal rank in _fused
-PUBCHEM_FPNET_POP = 0.5  # weight of a PubChem structure's documentation added to its f.z standardized over the
-# window's best 60 (the public PubChem channel's 0.15 shipped first): 0.5 lifted 600 fresh natural products +0.0052
-# (46 up 10 down, p 0.0001; round 17), as its replay on another 600 had (+0.0060)
+PUBCHEM_FPNET_POP = 0.15  # weight of a PubChem structure's documentation added to its f.z standardized over the
+# window's best 60, as the public PubChem channel scores them (0.5 lifted 600 fresh natural products +0.0052, but
+# shipped with the GBM pool ranker it scored 0.298 on the public leaderboard against 0.315 with 0.15)
 PUBCHEM_FPNET_THREADS = 8  # windows _pubchem_fingerprinted reads at once: the reads wait on Kaggle's network mount
 PUBCHEM_FPNET_UNTIL: float | None = 600.0  # seconds from the start after which it reads no more windows, keeping a slow
 # machine's submission under 15 minutes (a slow one ran ~550 s without the channel, and the dedupe, fragments and the
