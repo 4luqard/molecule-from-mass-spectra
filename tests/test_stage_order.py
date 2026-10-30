@@ -52,3 +52,9 @@ def test_the_pool_list_is_ranked_before_the_documented_list_and_the_tier_after(m
                                    partial(main._row_vectors, [_peaks([GENISTEIN_SPECTRUM])]), peaks=peaks)
     assert order == ["pool", "documented", "tier"]
     assert len(guesses["m_0"]) == main.TOP_K
+
+
+def test_the_fragment_guard_leaves_the_documented_read_time_within_15_minutes():
+    """Past FPNET_FRAGMENT_UNTIL, the slowest documented read seen (315 s, version 42) and the fusion, dedupe and the
+    notebook's own overhead (~105 s on the slowest machines) still end within 15 minutes"""
+    assert main.FPNET_FRAGMENT_UNTIL + 315 + 105 <= 15 * 60
