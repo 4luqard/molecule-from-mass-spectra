@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""main's cross-mass analog support of pool structures: the library of cut spectra, the search and the support."""
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from scipy import sparse
+
+parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, parent_dir)
+
+import main
+
+EXTERNAL = Path(parent_dir) / "data" / "external"  # the datasets as Kaggle mounts them
+LIBRARY = EXTERNAL / main.ANALOG_LIBRARY[1]
+PROTON = 1.007276452321
+APIGENIN = ("KZNIFHPLKGYRTM", 270.0528)
+APIGENIN_SPECTRUM = [(153.0182, 1.0), (119.0491, 0.45), (271.0601, 0.3)]
+
+
+def test_topped_rows_keep_their_largest_bins_at_unit_length():
+    """Each row keeps its `keep` largest entries, renormalized; a shorter row keeps all of its own"""
+    matrix = sparse.csr_matrix(np.array([[0.1, 0.5, 0.0, 0.3, 0.2], [0.0, 0.0, 2.0, 0.0, 0.0]], np.float32))
+    topped = main._topped(matrix, 2).toarray()
+    assert np.flatnonzero(topped[0]).tolist() == [1, 3]
+    assert topped[0, 1] / topped[0, 3] == pytest.approx(0.5 / 0.3)
+    assert np.linalg.norm(topped, axis=1) == pytest.approx([1.0, 1.0])
+    assert np.flatnonzero(topped[1]).tolist() == [2]
+
+
+@pytest.fixture(scope="module")
+def library():
+    if not (LIBRARY / "analog_indptr.npy").is_file():
+        pytest.skip(f"The analog library is not in {LIBRARY}")
+    return main._analog_library()
+
+
+def test_the_library_holds_every_train_spectrum_cut_to_its_peaks(library):
+    """A row per train spectrum, none with more than ANALOG_PEAKS bins, each at unit length"""
+    matrix, positive, masses, keys, pool_rows = library
+    rows = len(pd.read_parquet(Path(parent_dir) / "data" / "raw" / "train.parquet", columns=["adduct"]))
+    assert matrix.shape[0] == len(positive) == len(masses) == len(keys) == len(pool_rows) == rows
+    assert np.diff(matrix.indptr).max() <= main.ANALOG_PEAKS
+    norms = np.sqrt(np.asarray(matrix[:1000].multiply(matrix[:1000]).sum(axis=1)).ravel())
+    assert norms[norms > 0] == pytest.approx(1.0, rel=1e-5)
+
+
+@pytest.fixture(scope="module")
+def apigenin_analogs(library):
+    """Apigenin's [M+H]+ spectrum's analogs among all of train"""
+    spectra = pd.DataFrame({"molecule_id": ["m_0"], "adduct": ["[M+H]+"], "precursor_mz": [APIGENIN[1] + PROTON],
+                            "ionization_mode": ["positive"]})
+    peaks = pa_peaks([mz for mz, _ in APIGENIN_SPECTRUM], [level for _, level in APIGENIN_SPECTRUM])
+    queries = main._vectors(peaks)
+    return main._spectral_analogs(spectra, queries, np.arange(library[0].shape[0]))
+
+
+def pa_peaks(mzs, levels):
+    import pyarrow as pa
+    return pa.table({"ms2_mzs": [mzs], "ms2_normalized_intensities": [levels]})
+
+
+def test_analogs_differ_in_mass_and_share_the_polarity(library, apigenin_analogs):
+    """Every analog is a pool structure whose spectrum's molecule is 1-200 Da off apigenin's, at most
+    ANALOG_STRUCTURES of them, best first, each at least ANALOG_COSINE"""
+    _, _, _, _, pool_rows = library
+    rows, cosines = apigenin_analogs["m_0"]
+    assert 0 < len(rows) <= main.ANALOG_STRUCTURES
+    assert (np.diff(cosines) <= 0).all() and cosines.min() >= main.ANALOG_COSINE
+    meta = pd.read_parquet(EXTERNAL / "casmi26-v2-pool" / "pool_meta.parquet", columns=["mass"])
+    shift = np.abs(meta["mass"].to_numpy()[rows] - APIGENIN[1])
+    assert (shift >= main.ANALOG_SHIFT[0] - 0.01).all() and (shift <= main.ANALOG_SHIFT[1] + 0.01).all()
+
+
+def test_a_held_out_library_gives_no_analogs(library):
+    """Analogs come only from the library rows allowed"""
+    spectra = pd.DataFrame({"molecule_id": ["m_0"], "adduct": ["[M+H]+"], "precursor_mz": [APIGENIN[1] + PROTON],
+                            "ionization_mode": ["positive"]})
+    queries = main._vectors(pa_peaks([mz for mz, _ in APIGENIN_SPECTRUM], [level for _, level in APIGENIN_SPECTRUM]))
+    assert len(main._spectral_analogs(spectra, queries, np.zeros(0, np.int64))["m_0"][0]) == 0
+
+
+def test_an_analog_supports_itself_by_its_cosine_cubed(library, apigenin_analogs):
+    """A structure that is an analog has support of at least that analog's cosine cubed (Tanimoto 1)"""
+    rows, cosines = apigenin_analogs["m_0"]
+    fingerprints = np.load(EXTERNAL / "casmi26-v2-pool" / "pool_fp.npy", mmap_mode="r")
+    support = main._analog_support(rows[:3], rows, cosines, fingerprints)
+    assert support == pytest.approx(cosines[:3] ** 3)
+
+
+def test_support_lifts_the_structure_most_like_the_analogs(library, monkeypatch):
+    """With a heavy FPNET_SUPPORT, apigenin's spectrum's first pool guess is the window structure best supported"""
+    models = EXTERNAL / "casmi26-fold-safe-fpnet"
+    if not all((models / name).is_file() for name in main.FPNET_CHECKPOINTS):
+        pytest.skip(f"FPNet's checkpoints are not in {models}")
+    spectra = pd.DataFrame({"molecule_id": ["m_0"], "adduct": ["[M+H]+"], "precursor_mz": [APIGENIN[1] + PROTON]})
+    peaks = spectra.assign(ionization_mode="positive", collision_energy_ev=[[30.0]],
+                           ms2_mzs=[np.array([mz for mz, _ in APIGENIN_SPECTRUM])],
+                           ms2_normalized_intensities=[np.array([level for _, level in APIGENIN_SPECTRUM])])
+    queries = main._vectors(pa_peaks([mz for mz, _ in APIGENIN_SPECTRUM], [level for _, level in APIGENIN_SPECTRUM]))
+    analogs = main._spectral_analogs(peaks, queries, np.arange(library[0].shape[0]))
+    monkeypatch.setattr(main, "FPNET_SUPPORT", 0.0)
+    plain = main._fingerprinted(spectra, peaks, analogs=analogs)["m_0"]
+    monkeypatch.setattr(main, "FPNET_SUPPORT", 1000.0)
+    lifted = main._fingerprinted(spectra, peaks, analogs=analogs)["m_0"]
+    masses, keys, _, _, fingerprints = main._pool()
+    window = np.flatnonzero(np.abs(masses - APIGENIN[1]) <= APIGENIN[1] * main.PUBCHEM_PPM * 1e-6)
+    row_of = {}
+    for row in window:
+        row_of.setdefault(str(keys[row]), row)
+    support = main._analog_support(np.array([row_of[key] for _, key in plain + lifted[:1]]), *analogs["m_0"],
+                                   fingerprints)
+    assert support[-1] >= support[:-1].max() > 0  # the lifted first guess is supported best, plain ones included
+    assert lifted != plain

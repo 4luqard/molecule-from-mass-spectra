@@ -211,6 +211,17 @@ FPNET_RANKER: str | None = None  # "owner/dataset/file" of a LightGBM ranker of 
 # Off: turhantas/casmi26-pool-ranker/pool_ranker.txt ranked 1,200 fresh natural products +0.0143 over the linear
 # score, but all of it on answers with a library record (+0.0395; without one -0.0083), which few test answers have;
 # with PUBCHEM_FPNET_POP 0.5 it scored 0.298 on the public leaderboard against the linear score's 0.315
+FPNET_SUPPORT = 0.0  # weight of a pool structure's cross-mass analog support (_analog_support), standardized over the
+# structures FPNET_LEARNED scores, added to their learned score; 0 searches no analogs
+ANALOG_LIBRARY = ("turhantas", "casmi26-analog-library")  # every train spectrum's _vectors cut to its ANALOG_PEAKS
+# largest bins, with its polarity, molecule mass, InChIKey14 code and pool row (scripts/build_analog_library.py)
+ANALOG_PEAKS = 20  # largest bins of a library spectrum the analog search compares (its build's cut)
+ANALOG_QUERY_PEAKS = 40  # largest bins of a molecule's merged query of a polarity that it compares
+ANALOG_SHIFT = (1.0, 200.0)  # Da between an analog's molecule mass and the query's, so neither the answer's own
+# records nor its isomers, which share its mass, support anything
+ANALOG_COSINE = 0.3  # least cosine of an analog
+ANALOG_STRUCTURES = 20  # best analog structures by cosine a molecule keeps, before those outside the pool are dropped
+ANALOG_ROWS = 200_000  # library rows the search compares at once
 FPNET_STANDARDIZED = 0  # best f.z of a molecule's window whose mean and deviation standardize its f.z before
 # FPNET_POP's documentation is added, as the public pool re-rank does over its top 60; 0 adds it to f.z as it is
 FPNET_MODELS = ("dmitriigluzdov", "casmi26-fold-safe-fpnet")  # the dataset of FPNET_CHECKPOINTS
@@ -1182,8 +1193,12 @@ def _legacy_guesses(
         documented = _documented(spectra, library_keys=library_keys, matched=matched, supporters=supporters)
         if FPNET and peaks is not None:
             logits = _fpnet_logits(peaks, models)
+            analogs = _spectral_analogs(peaks, queries, library.index.to_numpy()) if FPNET_SUPPORT else None
+            if analogs is not None:
+                _stage(f"Found {sum(len(rows) > 0 for rows, _ in analogs.values()):,} molecules' spectral analogs")
             fingerprinted = _fingerprinted(spectra, peaks, models, library_keys, matched,
-                                           {molecule_id: scored for molecule_id, (_, scored) in made.items()}, logits)
+                                           {molecule_id: scored for molecule_id, (_, scored) in made.items()}, logits,
+                                           analogs)
             pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched) if PUBCHEM_FPNET else {}
             measured = {molecule_id: [(mz, intensity, adduct, mode) for mz, intensity, adduct, mode in zip(
                 group["ms2_mzs"], group["ms2_normalized_intensities"], group["adduct"].astype(str),
@@ -2243,7 +2258,8 @@ def _pool() -> tuple[np.ndarray, ...]:
 def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None = None,
                    library_keys: set | None = None, matched: dict[str, set] | None = None,
                    scored: dict[str, list[tuple[str, str, float]]] | None = None,
-                   logits: dict[str, np.ndarray] | None = None) -> dict[str, list[tuple[str, str]]]:
+                   logits: dict[str, np.ndarray] | None = None,
+                   analogs: dict[str, tuple[np.ndarray, np.ndarray]] | None = None) -> dict[str, list[tuple[str, str]]]:
     """Each molecule's TOP_K candidate-pool structures within PUBCHEM_PPM of its mass, ranked by FPNet.
 
     A structure scores its fingerprint dotted with the FPNet logits of the
@@ -2263,6 +2279,7 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
         matched: Each molecule's library matches that escape FPNET_SEEN_PENALTY, as _matched gives them.
         scored: Each molecule's library matches as _scored_distinct gives them, which FPNET_LEARNED's features read.
         logits: The molecules' _fpnet_logits, if already read.
+        analogs: Each molecule's _spectral_analogs, whose _analog_support FPNET_SUPPORT weighs; none if None.
 
     Returns:
         Each molecule's guesses as SMILES and InChIKey14, best first; none without a mass or a spectrum.
@@ -2299,6 +2316,10 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
             scores = np.full(stop - start, -np.inf)
             scores[rows] = _pool_ranker().predict(features) if FPNET_RANKER is not None \
                 else features[:, :len(FPNET_LEARNED)] @ np.asarray(FPNET_LEARNED, np.float64)
+            if FPNET_SUPPORT and analogs is not None and molecule_id in analogs:
+                support = _analog_support(start + rows, *analogs[molecule_id], fingerprints)
+                if support.std() > 0:
+                    scores[rows] = scores[rows] + FPNET_SUPPORT * (support - support.mean()) / support.std()
         guessed = {}
         for best in np.argsort(-scores, kind="stable"):
             if not np.isfinite(scores[best]):
@@ -2359,6 +2380,122 @@ def _pool_ranker():
         owner, dataset, name = FPNET_RANKER.split("/")
         _RANKER = lightgbm.Booster(model_file=str(_dataset_dir(owner, dataset) / name))
     return _RANKER
+
+
+@numba.njit(cache=True)
+def _top_bins(indptr, indices, data, keep, out_indptr, out_indices, out_data):
+    """Each CSR row's `keep` largest entries, renormalized to unit length, into the out arrays"""
+    for row in range(len(indptr) - 1):
+        start, stop = indptr[row], indptr[row + 1]
+        values = data[start:stop]
+        order = np.argsort(-values)[:keep]
+        norm = 0.0
+        for i in order:
+            norm += values[i] * values[i]
+        norm = np.sqrt(norm) if norm > 0 else 1.0
+        out = out_indptr[row]
+        for j, i in enumerate(order):
+            out_indices[out + j] = indices[start + i]
+            out_data[out + j] = values[i] / norm
+
+
+def _topped(matrix: sparse.csr_matrix, keep: int) -> sparse.csr_matrix:
+    """The matrix's rows cut to their `keep` largest entries, each renormalized to unit length"""
+    counts = np.minimum(np.diff(matrix.indptr), keep)
+    out_indptr = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+    out_indices = np.empty(out_indptr[-1], np.int32)
+    out_data = np.empty(out_indptr[-1], np.float32)
+    _top_bins(matrix.indptr.astype(np.int64), matrix.indices.astype(np.int32), matrix.data.astype(np.float32), keep,
+              out_indptr, out_indices, out_data)
+    return sparse.csr_matrix((out_data, out_indices, out_indptr), shape=matrix.shape)
+
+
+_ANALOG_LIBRARY = None  # ANALOG_LIBRARY's matrix and row facts, read once per process
+
+
+def _analog_library() -> tuple:
+    """ANALOG_LIBRARY's cut spectra as a CSR matrix, row for row with train, and each row's polarity (True if
+    positive), molecule mass, InChIKey14 code and pool row (-1 for a structure outside the pool), read once"""
+    global _ANALOG_LIBRARY
+    if _ANALOG_LIBRARY is None:
+        directory = _dataset_dir(*ANALOG_LIBRARY)
+        indptr = np.load(directory / "analog_indptr.npy")
+        matrix = sparse.csr_matrix((np.load(directory / "analog_data.npy"), np.load(directory / "analog_indices.npy"),
+                                    indptr), shape=(len(indptr) - 1, N_BINS))
+        _ANALOG_LIBRARY = (matrix, *(np.load(directory / f"analog_{name}.npy")
+                                     for name in ("positive", "mass", "key", "pool_row")))
+    return _ANALOG_LIBRARY
+
+
+def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed: np.ndarray
+                      ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Each molecule's analogs: the pool rows of the ANALOG_STRUCTURES library structures whose spectra are most
+    cosine-similar to its merged query of a polarity, at least ANALOG_COSINE, of that polarity and a molecule mass
+    ANALOG_SHIFT off its own, with their cosines, best first (fewer where some are outside the pool).
+
+    A merged query is the sum of a polarity's spectra's _vectors, cut to its ANALOG_QUERY_PEAKS largest bins.
+
+    Args:
+        spectra: The molecules' spectra, with "molecule_id", "adduct", "precursor_mz" and "ionization_mode".
+        queries: _vectors of `spectra`, row for row.
+        allowed: The train rows analogs may come from: the library's.
+    """
+    matrix, positive, masses, keys, pool_rows = _analog_library()
+    molecule_masses = _masses(spectra)
+    mode = (spectra["ionization_mode"].astype(str) == "positive").to_numpy()
+    merged, owners = [], []
+    for (molecule_id, polarity), rows in pd.Series(np.arange(len(spectra))).groupby(
+            [spectra["molecule_id"].to_numpy(), mode], sort=False):
+        summed = sparse.csr_matrix(queries[rows.to_numpy()].sum(axis=0))
+        norm = float(np.sqrt(summed.multiply(summed).sum()))
+        if norm > 0:
+            merged.append(summed / norm)
+            owners.append((molecule_id, polarity, float(molecule_masses.get(molecule_id, np.nan))))
+    empty = (np.zeros(0, np.int64), np.zeros(0, np.float32))
+    found = dict.fromkeys(spectra["molecule_id"].unique(), empty)
+    allowed = np.sort(np.asarray(allowed, np.int64))
+    allowed = allowed[np.isfinite(masses[allowed])]
+    if not merged or not len(allowed):
+        return found
+    query = _topped(sparse.vstack(merged).tocsr().astype(np.float32), ANALOG_QUERY_PEAKS).T.tocsr()
+    query_mode = np.array([polarity for _, polarity, _ in owners])
+    query_mass = np.array([mass for _, _, mass in owners])
+    hits = []
+    for start in range(0, len(allowed), ANALOG_ROWS):
+        rows = allowed[start:start + ANALOG_ROWS]
+        product = (matrix[rows] @ query).tocoo()
+        kept = product.data >= ANALOG_COSINE
+        row, column, cosine = rows[product.row[kept]], product.col[kept], product.data[kept]
+        shift = np.abs(masses[row] - query_mass[column])
+        kept = (positive[row] == query_mode[column]) & (shift >= ANALOG_SHIFT[0]) & (shift <= ANALOG_SHIFT[1])
+        hits.append((column[kept], row[kept], cosine[kept]))
+    column, row, cosine = (np.concatenate(parts) for parts in zip(*hits))
+    frame = pd.DataFrame({"molecule": np.array([owners[i][0] for i in column], dtype=object), "key": keys[row],
+                          "pool_row": pool_rows[row], "cosine": cosine})
+    best = frame.sort_values("cosine", ascending=False).drop_duplicates(["molecule", "key"]) \
+        .groupby("molecule", sort=False).head(ANALOG_STRUCTURES)
+    best = best[best["pool_row"] >= 0]
+    for molecule_id, group in best.groupby("molecule", sort=False):
+        found[molecule_id] = (group["pool_row"].to_numpy(np.int64), group["cosine"].to_numpy(np.float32))
+    return found
+
+
+def _analog_support(rows: np.ndarray, analog_rows: np.ndarray, cosines: np.ndarray, fingerprints: np.ndarray
+                    ) -> np.ndarray:
+    """Each pool row's analog support: its greatest Tanimoto similarity (pool fingerprints) to one of a molecule's
+    analog structures times that analog's cosine cubed, as the public Engine 2's analog propagation scores it; 0
+    without analogs."""
+    if not len(analog_rows) or not len(rows):
+        return np.zeros(len(rows))
+    order = np.argsort(analog_rows)
+    analog_bits = np.unpackbits(np.asarray(fingerprints[analog_rows[order]]), axis=1).astype(np.float32)
+    weights = np.asarray(cosines)[order] ** 3
+    ranked = np.argsort(rows)
+    bits = np.empty((len(rows), analog_bits.shape[1]), np.float32)
+    bits[ranked] = np.unpackbits(np.asarray(fingerprints[np.asarray(rows)[ranked]]), axis=1)
+    shared = bits @ analog_bits.T
+    tanimoto = shared / np.maximum(bits.sum(1)[:, None] + analog_bits.sum(1)[None, :] - shared, 1)
+    return (tanimoto * weights[None, :]).max(axis=1)
 
 
 _BYTE_BITS = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1).astype(np.float32)  # each byte's bits
