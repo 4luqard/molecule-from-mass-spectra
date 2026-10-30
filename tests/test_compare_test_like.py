@@ -11,7 +11,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.compare_test_like import BUCKETS, REFERENCE, bucket_of, load_runs, nearest_relatives, weighed_change
+from scripts.compare_test_like import (BUCKETS, REFERENCE, bucket_of, load_runs, nearest_relatives, own_key,
+                                       weighed_change)
 
 POOL = ROOT / "data" / "external" / "casmi26-v2-pool" / "pool_meta.parquet"
 SET13 = (ROOT / "runs" / "20261030T074053Z-nat13dump1", ROOT / "runs" / "20261030T075916Z-nat13dump2")
@@ -47,6 +48,22 @@ def test_runs_joined_by_commas_read_as_one():
     joined = load_runs(",".join(map(str, SET13)))
     assert len(joined) == sum(len(load_runs(str(run))) for run in SET13)
     assert not joined.duplicated(["split", "molecule"]).any()
+
+
+def test_an_answer_is_read_through_its_own_key_else_the_first_held_one():
+    """The pool structure an answer is measured from does not hang on a set's order, which varies between processes"""
+    identity = {"VYMDGNCVAMGZFE", "PKYKNPLSFOKASK"}
+    assert own_key("VYMDGNCVAMGZFE", identity, identity) == "VYMDGNCVAMGZFE"
+    assert own_key("BPYKTIZUTYGOLE", {"BPYKTIZUTYGOLE", "UTCJVDFLMODHQX", "QJCAHUHGEGJAFK"},
+                   {"UTCJVDFLMODHQX", "QJCAHUHGEGJAFK"}) == "QJCAHUHGEGJAFK"
+    assert own_key("BPYKTIZUTYGOLE", {"BPYKTIZUTYGOLE"}, set()) is None
+
+
+def test_an_answer_held_under_two_keys_is_measured_from_its_own():
+    """VYMDGNCVAMGZFE's own structure has its nearest train relative at 0.60, its tautomer key's at 0.82"""
+    if not POOL.is_file():
+        pytest.skip(f"{POOL} is not here")
+    assert nearest_relatives(["VYMDGNCVAMGZFE"])[0] == pytest.approx(0.6, abs=1e-4)
 
 
 def test_a_train_structure_is_not_its_own_relative():
