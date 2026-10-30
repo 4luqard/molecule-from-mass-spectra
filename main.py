@@ -203,19 +203,25 @@ FPNET_POP = 0.15  # weight of a pool structure's documentation added to its FPNe
 # natural products among 0.05-1.0 (casmi26-fold-safe-fpnet's results_prior_fold0.json)
 FPNET_SEEN_PENALTY = 0.0  # score a pool structure loses when the library holds it but it is not one of the
 # molecule's _matched library matches, as PUBCHEM_SEEN_PENALTY demotes such PubChem structures: its spectra would match
-FPNET_LEARNED: tuple | None = (1.1344, -0.1665, 0.3389, -1.3360, -0.7434, -2.1493, -0.2734, 0.9170)  # weights of
-# _pool_features scoring the pool list in place of f.z, documentation and penalty, learned with FPNET_SUPPORT's
-# 0.5839 by learn_pool.fit on the fresh natural products of runs/20261029T121148Z-nat3dump and -133716Z-nat4dump,
-# molecules weighted 0.85 / 0.15 between answers without and with a library record, as the test is made; None scores
-# as those say. On an eighth fresh set (600) against the main dump's weights (1.8047, 0.0033, 0.5066, -2.4426,
-# -1.5228, -2.9152, -1.0108, 0.6576): test-weighted +0.0278, no record +0.0386 (p 0.0006), record -0.0332
+FPNET_LEARNED: tuple | None = (0.9477, -0.1503, 0.3488, -1.2634, -0.7293, -1.9688, -0.2287, 0.9103)  # weights of
+# _pool_features scoring the pool list in place of f.z, documentation and penalty, learned with FPNET_SUPPORT's and
+# FPNET_FRAGMENT's by learn_pool.fit on the fresh natural products of runs/20261029T121148Z-nat3dump and
+# -133716Z-nat4dump, molecules weighted 0.85 / 0.15 between answers without and with a library record, as the test
+# is made; None scores as those say. With the support alone (1.1344, -0.1665, 0.3389, -1.3360, -0.7434, -2.1493,
+# -0.2734, 0.9170; support 0.5839) they beat the main dump's weights by +0.0278 / +0.0348 test-weighted on fresh sets 8
+# / 10; the fragment score added +0.0291 on an eleventh (no record +0.0292, p 0.0007)
 FPNET_RANKER: str | None = None  # "owner/dataset/file" of a LightGBM ranker of all _pool_features, learned by
 # scripts/learn_pool.py --gbm, scoring the pool list in place of FPNET_LEARNED; None leaves that to FPNET_LEARNED.
 # Off: turhantas/casmi26-pool-ranker/pool_ranker.txt ranked 1,200 fresh natural products +0.0143 over the linear
 # score, but all of it on answers with a library record (+0.0395; without one -0.0083), which few test answers have;
 # with PUBCHEM_FPNET_POP 0.5 it scored 0.298 on the public leaderboard against the linear score's 0.315
-FPNET_SUPPORT = 0.5839  # weight of a pool structure's cross-mass analog support (_analog_support), standardized over
+FPNET_SUPPORT = 0.5227  # weight of a pool structure's cross-mass analog support (_analog_support), standardized over
 # the structures FPNET_LEARNED scores, added to their learned score, learned with FPNET_LEARNED; 0 searches no analogs
+FPNET_FRAGMENT = 0.7299  # weight of a pool structure's fragment score (_fragment_scores of its molecule's first
+# FRAGMENT_SPECTRA spectra), standardized over the structures FPNET_LEARNED scores (one RDKit cannot read scoring the
+# window's least), added to their learned score, learned with FPNET_LEARNED; 0 scores none
+FPNET_FRAGMENT_UNTIL: float | None = 600.0  # seconds from the start after which molecules' pool lists leave the
+# fragment score out, so that a slow machine stays under 15 minutes; _validate scores every molecule's
 ANALOG_LIBRARY = ("turhantas", "casmi26-analog-library")  # every train spectrum's _vectors cut to its ANALOG_PEAKS
 # largest bins, with its polarity, molecule mass, InChIKey14 code and pool row (scripts/build_analog_library.py)
 ANALOG_PEAKS = 20  # largest bins of a library spectrum the analog search compares (its build's cut)
@@ -1197,14 +1203,15 @@ def _legacy_guesses(
         if FPNET and peaks is not None:
             logits = _fpnet_logits(peaks, models)
             analogs = _spectral_analogs(peaks, queries, library.index.to_numpy()) if FPNET_SUPPORT else None
-            fingerprinted = _fingerprinted(spectra, peaks, models, library_keys, matched,
-                                           {molecule_id: scored for molecule_id, (_, scored) in made.items()}, logits,
-                                           analogs)
-            pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched) if PUBCHEM_FPNET else {}
             measured = {molecule_id: [(mz, intensity, adduct, mode) for mz, intensity, adduct, mode in zip(
                 group["ms2_mzs"], group["ms2_normalized_intensities"], group["adduct"].astype(str),
                 group["ionization_mode"].astype(str))][:FRAGMENT_SPECTRA]
-                for molecule_id, group in peaks.groupby("molecule_id", sort=False)} if FRAGMENT_RERANK else {}
+                for molecule_id, group in peaks.groupby("molecule_id", sort=False)} \
+                if FRAGMENT_RERANK or FPNET_FRAGMENT else {}
+            fingerprinted = _fingerprinted(spectra, peaks, models, library_keys, matched,
+                                           {molecule_id: scored for molecule_id, (_, scored) in made.items()}, logits,
+                                           analogs, measured)
+            pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched) if PUBCHEM_FPNET else {}
             documented = {molecule_id: _fragment_reranked(
                 _fused_scored(found, fingerprinted.get(molecule_id, []), pubchem.get(molecule_id), FRAGMENT_WINDOW),
                 measured.get(molecule_id, [])) for molecule_id, found in documented.items()}
@@ -2260,7 +2267,8 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
                    library_keys: set | None = None, matched: dict[str, set] | None = None,
                    scored: dict[str, list[tuple[str, str, float]]] | None = None,
                    logits: dict[str, np.ndarray] | None = None,
-                   analogs: dict[str, tuple[np.ndarray, np.ndarray]] | None = None) -> dict[str, list[tuple[str, str]]]:
+                   analogs: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
+                   measured: dict[str, list] | None = None) -> dict[str, list[tuple[str, str]]]:
     """Each molecule's TOP_K candidate-pool structures within PUBCHEM_PPM of its mass, ranked by FPNet.
 
     A structure scores its fingerprint dotted with the FPNet logits of the
@@ -2281,6 +2289,7 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
         scored: Each molecule's library matches as _scored_distinct gives them, which FPNET_LEARNED's features read.
         logits: The molecules' _fpnet_logits, if already read.
         analogs: Each molecule's _spectral_analogs, whose _analog_support FPNET_SUPPORT weighs; none if None.
+        measured: Each molecule's spectra as _fragment_scores reads them, which FPNET_FRAGMENT weighs; none if None.
 
     Returns:
         Each molecule's guesses as SMILES and InChIKey14, best first; none without a mass or a spectrum.
@@ -2321,6 +2330,14 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
                 support = _analog_support(bits[rows], *analogs[molecule_id][1:])
                 if support.std() > 0:
                     scores[rows] = scores[rows] + FPNET_SUPPORT * (support - support.mean()) / support.std()
+            if FPNET_FRAGMENT and measured and measured.get(molecule_id) and (
+                    FPNET_FRAGMENT_UNTIL is None or time.time() - _STARTED <= FPNET_FRAGMENT_UNTIL):
+                found = _fragment_scores(measured[molecule_id], [str(smiles[start + row]) for row in rows])
+                fragment = np.array([np.nan if score is None else score for score in found], dtype=float)
+                fragment = np.where(np.isfinite(fragment), fragment,
+                                    np.nanmin(fragment) if np.isfinite(fragment).any() else 0.0)
+                if fragment.std() > 0:
+                    scores[rows] = scores[rows] + FPNET_FRAGMENT * (fragment - fragment.mean()) / fragment.std()
         guessed = {}
         for best in np.argsort(-scores, kind="stable"):
             if not np.isfinite(scores[best]):
@@ -3543,11 +3560,13 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     """
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
-    global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, METRIC_DISTINCT, PUBCHEM_FPNET_UNTIL, _QUERY_PEAKS
+    global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, FPNET_FRAGMENT_UNTIL, METRIC_DISTINCT, PUBCHEM_FPNET_UNTIL, \
+        _QUERY_PEAKS
     ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     FPNET_CACHE = data_dir.parent / "cache" / "fpnet"
     METRIC_DISTINCT = False  # monotone by construction, and minutes of tautomer canonicalization here
     PUBCHEM_FPNET_UNTIL = None  # every split's molecules get the tier's list, however long validation runs
+    FPNET_FRAGMENT_UNTIL = None  # and their pool lists' fragment scores
     if CANDIDATE_DUMP and VALIDATION_PROCESSES > 1:
         raise ValueError("CANDIDATE_DUMP collects in this process: set VALIDATION_PROCESSES to 1")
     CANDIDATES = [] if CANDIDATE_DUMP else None
