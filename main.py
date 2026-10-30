@@ -1199,8 +1199,10 @@ def _legacy_guesses(
         matched = {molecule_id: _matched(scored, library_keys) for molecule_id, (_, scored) in made.items()}
         supporters = {molecule_id: [(smiles, score) for smiles, key, score in scored if key in library_keys]
                       [:PUBCHEM_SUPPORTERS] for molecule_id, (_, scored) in made.items()}
-        documented = _documented(spectra, library_keys=library_keys, matched=matched, supporters=supporters)
-        if FPNET and peaks is not None:
+        fingerprinting = FPNET and peaks is not None
+        if fingerprinting:  # the pool list before the documented list: its fragment scores stop at FPNET_FRAGMENT_UNTIL,
+            # and reading the documented list, unguarded, took 45-315 s on Kaggle's machines; the tier, cut at
+            # PUBCHEM_FPNET_UNTIL, still comes last, so a slow machine gives up the tier before the fragments
             logits = _fpnet_logits(peaks, models)
             analogs = _spectral_analogs(peaks, queries, library.index.to_numpy()) if FPNET_SUPPORT else None
             measured = {molecule_id: [(mz, intensity, adduct, mode) for mz, intensity, adduct, mode in zip(
@@ -1211,6 +1213,8 @@ def _legacy_guesses(
             fingerprinted = _fingerprinted(spectra, peaks, models, library_keys, matched,
                                            {molecule_id: scored for molecule_id, (_, scored) in made.items()}, logits,
                                            analogs, measured)
+        documented = _documented(spectra, library_keys=library_keys, matched=matched, supporters=supporters)
+        if fingerprinting:
             pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched) if PUBCHEM_FPNET else {}
             documented = {molecule_id: _fragment_reranked(
                 _fused_scored(found, fingerprinted.get(molecule_id, []), pubchem.get(molecule_id), FRAGMENT_WINDOW),
