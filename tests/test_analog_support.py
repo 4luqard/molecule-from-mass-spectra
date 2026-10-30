@@ -67,8 +67,10 @@ def test_analogs_differ_in_mass_and_share_the_polarity(library, apigenin_analogs
     """Every analog is a pool structure whose spectrum's molecule is 1-200 Da off apigenin's, at most
     ANALOG_STRUCTURES of them, best first, each at least ANALOG_COSINE"""
     _, _, _, _, pool_rows = library
-    rows, cosines = apigenin_analogs["m_0"]
+    rows, cosines, packed = apigenin_analogs["m_0"]
     assert 0 < len(rows) <= main.ANALOG_STRUCTURES
+    fingerprints = np.load(EXTERNAL / "casmi26-v2-pool" / "pool_fp.npy", mmap_mode="r")
+    assert np.array_equal(packed, np.asarray(fingerprints[rows]))  # each analog's packed fingerprint, row for row
     assert (np.diff(cosines) <= 0).all() and cosines.min() >= main.ANALOG_COSINE
     meta = pd.read_parquet(EXTERNAL / "casmi26-v2-pool" / "pool_meta.parquet", columns=["mass"])
     shift = np.abs(meta["mass"].to_numpy()[rows] - APIGENIN[1])
@@ -85,10 +87,10 @@ def test_a_held_out_library_gives_no_analogs(library):
 
 def test_an_analog_supports_itself_by_its_cosine_cubed(library, apigenin_analogs):
     """A structure that is an analog has support of at least that analog's cosine cubed (Tanimoto 1)"""
-    rows, cosines = apigenin_analogs["m_0"]
-    fingerprints = np.load(EXTERNAL / "casmi26-v2-pool" / "pool_fp.npy", mmap_mode="r")
-    support = main._analog_support(rows[:3], rows, cosines, fingerprints)
-    assert support == pytest.approx(cosines[:3] ** 3)
+    rows, cosines, packed = apigenin_analogs["m_0"]
+    bits = np.unpackbits(packed[:3], axis=1).astype(np.float32)
+    support = main._analog_support(bits, cosines, packed)
+    assert support == pytest.approx(cosines[:3].astype(np.float64) ** 3)
 
 
 def test_support_lifts_the_structure_most_like_the_analogs(library, monkeypatch):
@@ -111,7 +113,8 @@ def test_support_lifts_the_structure_most_like_the_analogs(library, monkeypatch)
     row_of = {}
     for row in window:
         row_of.setdefault(str(keys[row]), row)
-    support = main._analog_support(np.array([row_of[key] for _, key in plain + lifted[:1]]), *analogs["m_0"],
-                                   fingerprints)
+    rows = np.array([row_of[key] for _, key in plain + lifted[:1]])
+    bits = np.unpackbits(np.asarray(fingerprints[rows]), axis=1).astype(np.float32)
+    support = main._analog_support(bits, *analogs["m_0"][1:])
     assert support[-1] >= support[:-1].max() > 0  # the lifted first guess is supported best, plain ones included
     assert lifted != plain
