@@ -10,7 +10,7 @@ Two corrections to the plain comparison (docs/verification.md, 2026-10-30 07:40)
   BUCKETS match REFERENCE, the COCONUT-only shares. A change that only pays where the library holds a relative of the
   answer (as cross-mass analog support does) is not credited beyond the test's like.
 
-Usage: python3 scripts/compare_test_like.py BASELINE_RUN CANDIDATE_RUN  (from the repository root)
+Usage: python3 scripts/compare_test_like.py BASELINE_RUN[,RUN...] CANDIDATE_RUN[,RUN...]  (from the repository root)
 """
 import argparse
 import sys
@@ -118,13 +118,17 @@ def weighed_change(change: np.ndarray, recorded: np.ndarray, buckets: np.ndarray
     return statistic(everything), float(low), float(high)
 
 
+def load_runs(runs: str) -> pd.DataFrame:
+    """The records of a run, or of several runs joined by commas (each 75 molecules or so, as Kaggle allows), as one"""
+    return pd.concat([compare_runs.load_run(Path(run))[0] for run in runs.split(",")], ignore_index=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("baseline", type=Path)
-    parser.add_argument("candidate", type=Path)
+    parser.add_argument("baseline", help="a run directory, or several joined by commas")
+    parser.add_argument("candidate", help="the candidate's runs of the same molecules, likewise")
     args = parser.parse_args(argv)
-    baseline, _ = compare_runs.load_run(args.baseline)
-    candidate, _ = compare_runs.load_run(args.candidate)
+    baseline, candidate = load_runs(args.baseline), load_runs(args.candidate)
     pairs = compare_runs.paired(baseline, candidate)
     natural = pairs["split"].str.startswith("natural").to_numpy()
     pairs = pairs[natural].reset_index(drop=True)
