@@ -67,6 +67,14 @@ def _train_structures(meta: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.nd
     return keys, masses, fingerprints
 
 
+def own_key(answer: str, identity: set, held) -> str | None:
+    """The key whose pool structure stands for an answer: its own if the pool holds it, else the first of its identity
+    keys the pool holds, in sorted order (a set's order varies between processes); None if it holds none"""
+    if answer in held:
+        return answer
+    return next((key for key in sorted(identity) if key in held), None)
+
+
 def nearest_relatives(answers: list[str]) -> np.ndarray:
     """Each answer's Morgan Tanimoto to its nearest train structure SHIFT Da off, other than its own identity keys;
     NaN for an answer the pool lacks"""
@@ -78,7 +86,7 @@ def nearest_relatives(answers: list[str]) -> np.ndarray:
     out = np.full(len(answers), np.nan)
     for index, answer in enumerate(answers):
         identity = alias.get(answer, {answer})
-        own = next((key for key in identity if key in first.index), None)
+        own = own_key(answer, identity, first.index)
         if own is None:
             continue
         packed = _morgan(str(first.at[own, "smiles"]))
