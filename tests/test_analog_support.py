@@ -77,6 +77,16 @@ def test_analogs_differ_in_mass_and_share_the_polarity(library, apigenin_analogs
     assert (shift >= main.ANALOG_SHIFT[0] - 0.01).all() and (shift <= main.ANALOG_SHIFT[1] + 0.01).all()
 
 
+def test_the_search_reports_how_many_molecules_found_analogs(library, capsys):
+    """_spectral_analogs reports its count itself, from the triples it returns"""
+    spectra = pd.DataFrame({"molecule_id": ["m_0"], "adduct": ["[M+H]+"], "precursor_mz": [APIGENIN[1] + PROTON],
+                            "ionization_mode": ["positive"]})
+    queries = main._vectors(pa_peaks([mz for mz, _ in APIGENIN_SPECTRUM], [level for _, level in APIGENIN_SPECTRUM]))
+    found = main._spectral_analogs(spectra, queries, np.arange(library[0].shape[0]))
+    assert all(len(value) == 3 for value in found.values())
+    assert "Found 1 molecules' spectral analogs" in capsys.readouterr().out.replace("\n", " ")
+
+
 def test_a_held_out_library_gives_no_analogs(library):
     """Analogs come only from the library rows allowed"""
     spectra = pd.DataFrame({"molecule_id": ["m_0"], "adduct": ["[M+H]+"], "precursor_mz": [APIGENIN[1] + PROTON],
