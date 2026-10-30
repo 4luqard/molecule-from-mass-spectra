@@ -128,3 +128,42 @@ def test_support_lifts_the_structure_most_like_the_analogs(library, monkeypatch)
     support = main._analog_support(bits, *analogs["m_0"][1:])
     assert support[-1] >= support[:-1].max() > 0  # the lifted first guess is supported best, plain ones included
     assert lifted != plain
+
+
+def _apigenin_inputs():
+    spectra = pd.DataFrame({"molecule_id": ["m_0"], "adduct": ["[M+H]+"], "precursor_mz": [APIGENIN[1] + PROTON]})
+    peaks = spectra.assign(ionization_mode="positive", collision_energy_ev=[[30.0]],
+                           ms2_mzs=[np.array([mz for mz, _ in APIGENIN_SPECTRUM])],
+                           ms2_normalized_intensities=[np.array([level for _, level in APIGENIN_SPECTRUM])])
+    measured = {"m_0": [(peaks["ms2_mzs"].iat[0], peaks["ms2_normalized_intensities"].iat[0], "[M+H]+", "positive")]}
+    return spectra, peaks, measured
+
+
+def test_fragments_lift_the_structure_whose_fragments_explain_the_spectrum(monkeypatch):
+    """With a heavy FPNET_FRAGMENT, apigenin's spectrum's first pool guess is a scored structure explaining it best"""
+    models = EXTERNAL / "casmi26-fold-safe-fpnet"
+    if not all((models / name).is_file() for name in main.FPNET_CHECKPOINTS):
+        pytest.skip(f"FPNet's checkpoints are not in {models}")
+    spectra, peaks, measured = _apigenin_inputs()
+    monkeypatch.setattr(main, "FPNET_SUPPORT", 0.0)
+    monkeypatch.setattr(main, "FPNET_FRAGMENT", 0.0)
+    plain = main._fingerprinted(spectra, peaks, measured=measured)["m_0"]
+    monkeypatch.setattr(main, "FPNET_FRAGMENT", 1000.0)
+    lifted = main._fingerprinted(spectra, peaks, measured=measured)["m_0"]
+    scores = main._fragment_scores(measured["m_0"], [smiles for smiles, _ in plain + lifted[:1]])
+    assert scores[-1] >= max(score for score in scores[:-1] if score is not None) > 0
+    assert lifted != plain
+
+
+def test_fragments_are_left_out_once_the_run_is_late(monkeypatch):
+    """Past FPNET_FRAGMENT_UNTIL seconds from the start, the pool list ranks as without fragments"""
+    models = EXTERNAL / "casmi26-fold-safe-fpnet"
+    if not all((models / name).is_file() for name in main.FPNET_CHECKPOINTS):
+        pytest.skip(f"FPNet's checkpoints are not in {models}")
+    spectra, peaks, measured = _apigenin_inputs()
+    monkeypatch.setattr(main, "FPNET_SUPPORT", 0.0)
+    monkeypatch.setattr(main, "FPNET_FRAGMENT", 0.0)
+    plain = main._fingerprinted(spectra, peaks, measured=measured)["m_0"]
+    monkeypatch.setattr(main, "FPNET_FRAGMENT", 1000.0)
+    monkeypatch.setattr(main, "FPNET_FRAGMENT_UNTIL", -1.0)
+    assert main._fingerprinted(spectra, peaks, measured=measured)["m_0"] == plain
