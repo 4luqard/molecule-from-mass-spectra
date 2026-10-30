@@ -1197,8 +1197,6 @@ def _legacy_guesses(
         if FPNET and peaks is not None:
             logits = _fpnet_logits(peaks, models)
             analogs = _spectral_analogs(peaks, queries, library.index.to_numpy()) if FPNET_SUPPORT else None
-            if analogs is not None:
-                _stage(f"Found {sum(len(rows) > 0 for rows, _ in analogs.values()):,} molecules' spectral analogs")
             fingerprinted = _fingerprinted(spectra, peaks, models, library_keys, matched,
                                            {molecule_id: scored for molecule_id, (_, scored) in made.items()}, logits,
                                            analogs)
@@ -2486,6 +2484,7 @@ def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed
     for molecule_id, group in best.groupby("molecule", sort=False):
         rows = group["pool_row"].to_numpy(np.int64)
         found[molecule_id] = (rows, group["cosine"].to_numpy(np.float32), packed[np.searchsorted(held, rows)])
+    _stage(f"Found {sum(len(rows) > 0 for rows, _, _ in found.values()):,} molecules' spectral analogs")
     return found
 
 
