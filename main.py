@@ -220,8 +220,9 @@ FPNET_SUPPORT = 0.5227  # weight of a pool structure's cross-mass analog support
 FPNET_FRAGMENT = 0.7299  # weight of a pool structure's fragment score (_fragment_scores of its molecule's first
 # FRAGMENT_SPECTRA spectra), standardized over the structures FPNET_LEARNED scores (one RDKit cannot read scoring the
 # window's least), added to their learned score, learned with FPNET_LEARNED; 0 scores none
-FPNET_FRAGMENT_UNTIL: float | None = 600.0  # seconds from the start after which molecules' pool lists leave the
-# fragment score out, so that a slow machine stays under 15 minutes; _validate scores every molecule's
+FPNET_FRAGMENT_UNTIL: float | None = 480.0  # seconds from the start after which molecules' pool lists leave the
+# fragment score out, so that a slow machine stays under 15 minutes: the documented list's read (up to 315 s), the
+# fusion and the dedupe follow the pool list; _validate scores every molecule's
 ANALOG_LIBRARY = ("turhantas", "casmi26-analog-library")  # every train spectrum's _vectors cut to its ANALOG_PEAKS
 # largest bins, with its polarity, molecule mass, InChIKey14 code and pool row (scripts/build_analog_library.py)
 ANALOG_PEAKS = 20  # largest bins of a library spectrum the analog search compares (its build's cut)
