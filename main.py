@@ -203,16 +203,19 @@ FPNET_POP = 0.15  # weight of a pool structure's documentation added to its FPNe
 # natural products among 0.05-1.0 (casmi26-fold-safe-fpnet's results_prior_fold0.json)
 FPNET_SEEN_PENALTY = 0.0  # score a pool structure loses when the library holds it but it is not one of the
 # molecule's _matched library matches, as PUBCHEM_SEEN_PENALTY demotes such PubChem structures: its spectra would match
-FPNET_LEARNED: tuple | None = (1.8047, 0.0033, 0.5066, -2.4426, -1.5228, -2.9152, -1.0108, 0.6576)  # weights of
-# _pool_features scoring the pool list in place of f.z, documentation and penalty, learned from a validation run's
-# CANDIDATE_DUMP by scripts/learn_pool.py (runs/20261029T054125Z-dump, every molecule); None scores as those say
+FPNET_LEARNED: tuple | None = (1.1344, -0.1665, 0.3389, -1.3360, -0.7434, -2.1493, -0.2734, 0.9170)  # weights of
+# _pool_features scoring the pool list in place of f.z, documentation and penalty, learned with FPNET_SUPPORT's
+# 0.5839 by learn_pool.fit on the fresh natural products of runs/20261029T121148Z-nat3dump and -133716Z-nat4dump,
+# molecules weighted 0.85 / 0.15 between answers without and with a library record, as the test is made; None scores
+# as those say. On an eighth fresh set (600) against the main dump's weights (1.8047, 0.0033, 0.5066, -2.4426,
+# -1.5228, -2.9152, -1.0108, 0.6576): test-weighted +0.0278, no record +0.0386 (p 0.0006), record -0.0332
 FPNET_RANKER: str | None = None  # "owner/dataset/file" of a LightGBM ranker of all _pool_features, learned by
 # scripts/learn_pool.py --gbm, scoring the pool list in place of FPNET_LEARNED; None leaves that to FPNET_LEARNED.
 # Off: turhantas/casmi26-pool-ranker/pool_ranker.txt ranked 1,200 fresh natural products +0.0143 over the linear
 # score, but all of it on answers with a library record (+0.0395; without one -0.0083), which few test answers have;
 # with PUBCHEM_FPNET_POP 0.5 it scored 0.298 on the public leaderboard against the linear score's 0.315
-FPNET_SUPPORT = 0.0  # weight of a pool structure's cross-mass analog support (_analog_support), standardized over the
-# structures FPNET_LEARNED scores, added to their learned score; 0 searches no analogs
+FPNET_SUPPORT = 0.5839  # weight of a pool structure's cross-mass analog support (_analog_support), standardized over
+# the structures FPNET_LEARNED scores, added to their learned score, learned with FPNET_LEARNED; 0 searches no analogs
 ANALOG_LIBRARY = ("turhantas", "casmi26-analog-library")  # every train spectrum's _vectors cut to its ANALOG_PEAKS
 # largest bins, with its polarity, molecule mass, InChIKey14 code and pool row (scripts/build_analog_library.py)
 ANALOG_PEAKS = 20  # largest bins of a library spectrum the analog search compares (its build's cut)
