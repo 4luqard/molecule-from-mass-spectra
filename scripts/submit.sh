@@ -28,6 +28,7 @@ readonly FPNET_POOL="ahmedberatozer/casmi26-v2-pool"  # the structures and finge
 readonly POOL_RANKER="turhantas/casmi26-pool-ranker"  # main._pool_ranker's LightGBM ranker of them (private)
 readonly ANALOG_LIBRARY="turhantas/casmi26-analog-library"  # main._analog_library's cut train spectra (private)
 readonly POLL_SECONDS=15
+readonly STATUS_FAILURES=10  # consecutive failed status checks (no answer from Kaggle) after which the wait gives up
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly REPO_ROOT
 readonly DATA_DIR="${DATA_DIR:-${REPO_ROOT}/data/raw}"
@@ -184,13 +185,22 @@ push_kernel() {
 
 #######################################
 # Waits for the run of KERNEL's latest version to end, logging its status.
+# A status check Kaggle does not answer (a DNS failure stopped a submission
+# on 2026-10-30) is retried, up to STATUS_FAILURES in a row.
 # Returns:
-#   0 if the run completed, 1 if it failed or was cancelled.
+#   0 if the run completed, 1 if it failed or was cancelled, or if Kaggle
+#   gave no status STATUS_FAILURES times in a row.
 #######################################
 wait_for_run() {
-  local status
+  local status failures=0
   while sleep "${POLL_SECONDS}"; do
-    status="$(kaggle kernels status "${KERNEL}")"
+    if ! status="$(kaggle kernels status "${KERNEL}" 2>&1)" || [[ "${status}" != *KernelWorkerStatus* ]]; then
+      failures=$((failures + 1))
+      log "No status from Kaggle (${failures} of ${STATUS_FAILURES}): ${status}"
+      (( failures < STATUS_FAILURES )) && continue
+      return 1
+    fi
+    failures=0
     log "${status}"
     case "${status}" in
       *KernelWorkerStatus.QUEUED* | *KernelWorkerStatus.RUNNING*) ;;
