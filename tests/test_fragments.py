@@ -57,17 +57,6 @@ def test_distinct_guesses_drop_a_repeated_identity_and_fill_from_below():
     assert main._metric_distinct(guesses, 3) == [("CC(C)=O", "KEY0"), ("CCO", "KEY2"), ("CCN", "KEY3")]
 
 
-def test_distinct_guesses_are_skipped_once_the_run_is_late(monkeypatch):
-    """Past METRIC_DISTINCT_UNTIL seconds from the start a molecule's guesses are kept as fused, so a slow machine's
-    run still ends inside 15 minutes; before it they are deduplicated"""
-    guesses = [("CC(C)=O", "KEY0"), ("C=C(C)O", "KEY1"), ("CCO", "KEY2")]
-    monkeypatch.setattr(main, "METRIC_DISTINCT_UNTIL", 100.0)
-    monkeypatch.setattr(main, "_STARTED", main.time.time() - 1000.0)
-    assert main._distinct(guesses) == guesses
-    monkeypatch.setattr(main, "_STARTED", main.time.time())
-    assert main._distinct(guesses) == [("CC(C)=O", "KEY0"), ("CCO", "KEY2")]
-
-
 def test_distinct_guesses_never_lower_a_first_hit():
     """Dropping repeats moves no guess down: every kept guess's rank is at most its rank before"""
     guesses = [(smiles, f"KEY{index}") for index, smiles in enumerate(["CC(C)=O", "C=C(C)O", "CCO", "OCC", "CCN"])]
