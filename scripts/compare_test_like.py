@@ -32,7 +32,6 @@ REFERENCE = (0.465, 0.330, 0.205)  # COCONUT-only natural products' shares per b
 RECORD_SHARE = 0.15
 SHIFT = (1.0, 200.0)  # Da between a structure and the train relatives searched
 DRAWS = 4000
-_POPCOUNT = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1).sum(axis=1).astype(np.uint16)
 
 
 def bucket_of(value: float) -> int:
@@ -87,9 +86,9 @@ def nearest_relatives(answers: list[str]) -> np.ndarray:
             continue
         mass = float(first.at[own, "mass"])
         start, stop = np.searchsorted(masses, mass - SHIFT[1]), np.searchsorted(masses, mass + SHIFT[1], side="right")
-        window = fingerprints[start:stop]
-        shared = _POPCOUNT[window & packed].sum(axis=1)
-        either = _POPCOUNT[window | packed].sum(axis=1)
+        window, query = fingerprints[start:stop].view(np.uint64), packed.view(np.uint64)  # 32 words a structure
+        shared = np.bitwise_count(window & query).sum(axis=1, dtype=np.int64)
+        either = np.bitwise_count(window | query).sum(axis=1, dtype=np.int64)
         keep = (np.abs(masses[start:stop] - mass) >= SHIFT[0]) & ~np.isin(keys[start:stop], list(identity))
         out[index] = float((shared[keep] / np.maximum(either[keep], 1)).max()) if keep.any() else 0.0
     return out
