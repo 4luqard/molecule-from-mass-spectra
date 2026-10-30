@@ -11,9 +11,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.compare_test_like import BUCKETS, REFERENCE, bucket_of, nearest_relatives, weighed_change
+from scripts.compare_test_like import BUCKETS, REFERENCE, bucket_of, load_runs, nearest_relatives, weighed_change
 
 POOL = ROOT / "data" / "external" / "casmi26-v2-pool" / "pool_meta.parquet"
+SET13 = (ROOT / "runs" / "20261030T074053Z-nat13dump1", ROOT / "runs" / "20261030T075916Z-nat13dump2")
 
 
 def test_buckets_cover_every_similarity_once():
@@ -37,6 +38,15 @@ def test_molecules_weigh_as_their_bucket_is_rarer_here_than_in_the_reference():
     buckets = np.array([0, 2, 2, 2])  # bucket 0 holds a quarter here
     point, _, _ = weighed_change(change, recorded, buckets, draws=10, reference=(0.5, 0.0, 0.5))
     assert point == pytest.approx(0.5)  # bucket 0 weighs as half the molecules, its mean 1, bucket 2's 0
+
+
+def test_runs_joined_by_commas_read_as_one():
+    """Several runs of one side, joined by commas, hold every molecule of each once"""
+    if not all(run.is_dir() for run in SET13):
+        pytest.skip("set 13's runs are not here")
+    joined = load_runs(",".join(map(str, SET13)))
+    assert len(joined) == sum(len(load_runs(str(run))) for run in SET13)
+    assert not joined.duplicated(["split", "molecule"]).any()
 
 
 def test_a_train_structure_is_not_its_own_relative():
