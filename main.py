@@ -2320,7 +2320,7 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
             scores[rows] = _pool_ranker().predict(features) if FPNET_RANKER is not None \
                 else features[:, :len(FPNET_LEARNED)] @ np.asarray(FPNET_LEARNED, np.float64)
             if FPNET_SUPPORT and analogs is not None and molecule_id in analogs:
-                support = _analog_support(start + rows, *analogs[molecule_id], fingerprints)
+                support = _analog_support(bits[rows], *analogs[molecule_id][1:])
                 if support.std() > 0:
                     scores[rows] = scores[rows] + FPNET_SUPPORT * (support - support.mean()) / support.std()
         guessed = {}
@@ -2431,10 +2431,12 @@ def _analog_library() -> tuple:
 
 
 def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed: np.ndarray
-                      ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+                      ) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Each molecule's analogs: the pool rows of the ANALOG_STRUCTURES library structures whose spectra are most
     cosine-similar to its merged query of a polarity, at least ANALOG_COSINE, of that polarity and a molecule mass
-    ANALOG_SHIFT off its own, with their cosines, best first (fewer where some are outside the pool).
+    ANALOG_SHIFT off its own, with their cosines and packed pool fingerprints, best first (fewer where some are
+    outside the pool). The fingerprints are read in one sorted pass: one by one, on a slow machine's dataset mount,
+    they took 287 s for 400 molecules.
 
     A merged query is the sum of a polarity's spectra's _vectors, cut to its ANALOG_QUERY_PEAKS largest bins.
 
@@ -2454,7 +2456,8 @@ def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed
         if norm > 0:
             merged.append(summed / norm)
             owners.append((molecule_id, polarity, float(molecule_masses.get(molecule_id, np.nan))))
-    empty = (np.zeros(0, np.int64), np.zeros(0, np.float32))
+    fingerprints = _pool()[4]
+    empty = (np.zeros(0, np.int64), np.zeros(0, np.float32), np.zeros((0, fingerprints.shape[1]), np.uint8))
     found = dict.fromkeys(spectra["molecule_id"].unique(), empty)
     allowed = np.sort(np.asarray(allowed, np.int64))
     allowed = allowed[np.isfinite(masses[allowed])]
@@ -2478,27 +2481,30 @@ def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed
     best = frame.sort_values("cosine", ascending=False).drop_duplicates(["molecule", "key"]) \
         .groupby("molecule", sort=False).head(ANALOG_STRUCTURES)
     best = best[best["pool_row"] >= 0]
+    held = np.unique(best["pool_row"].to_numpy(np.int64))
+    packed = np.asarray(fingerprints[held])
     for molecule_id, group in best.groupby("molecule", sort=False):
-        found[molecule_id] = (group["pool_row"].to_numpy(np.int64), group["cosine"].to_numpy(np.float32))
+        rows = group["pool_row"].to_numpy(np.int64)
+        found[molecule_id] = (rows, group["cosine"].to_numpy(np.float32), packed[np.searchsorted(held, rows)])
     return found
 
 
-def _analog_support(rows: np.ndarray, analog_rows: np.ndarray, cosines: np.ndarray, fingerprints: np.ndarray
-                    ) -> np.ndarray:
-    """Each pool row's analog support: its greatest Tanimoto similarity (pool fingerprints) to one of a molecule's
-    analog structures times that analog's cosine cubed, as the public Engine 2's analog propagation scores it; 0
-    without analogs."""
-    if not len(analog_rows) or not len(rows):
-        return np.zeros(len(rows))
-    order = np.argsort(analog_rows)
-    analog_bits = np.unpackbits(np.asarray(fingerprints[analog_rows[order]]), axis=1).astype(np.float32)
-    weights = np.asarray(cosines)[order] ** 3
-    ranked = np.argsort(rows)
-    bits = np.empty((len(rows), analog_bits.shape[1]), np.float32)
-    bits[ranked] = np.unpackbits(np.asarray(fingerprints[np.asarray(rows)[ranked]]), axis=1)
+def _analog_support(bits: np.ndarray, cosines: np.ndarray, analogs: np.ndarray) -> np.ndarray:
+    """Each structure's analog support: its greatest Tanimoto similarity to one of a molecule's analog structures
+    times that analog's cosine cubed, as the public Engine 2's analog propagation scores it; 0 without analogs.
+
+    Args:
+        bits: The structures' unpacked pool fingerprints (as many leading bits as FPNet predicts; the packing's
+            padding bits are never set).
+        cosines: The analogs' cosines.
+        analogs: The analogs' packed pool fingerprints, row for row with `cosines`.
+    """
+    if not len(cosines) or not len(bits):
+        return np.zeros(len(bits))
+    analog_bits = np.unpackbits(analogs, axis=1)[:, :bits.shape[1]].astype(np.float32)
     shared = bits @ analog_bits.T
     tanimoto = shared / np.maximum(bits.sum(1)[:, None] + analog_bits.sum(1)[None, :] - shared, 1)
-    return (tanimoto * weights[None, :]).max(axis=1)
+    return (tanimoto * np.asarray(cosines, np.float64)[None, :] ** 3).max(axis=1)
 
 
 _BYTE_BITS = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1).astype(np.float32)  # each byte's bits
