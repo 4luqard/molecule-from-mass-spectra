@@ -250,3 +250,16 @@ def test_a_prefetched_pool_equals_a_memory_mapped_one(monkeypatch):
     assert main._pool() is loaded
     monkeypatch.setattr(main, "POOL_PREFETCH", False)
     assert main._prefetched_pool() is None
+
+
+def test_a_late_search_compares_no_more_library_rows(library, monkeypatch):
+    """Past ANALOG_SEARCH_UNTIL seconds from the start the search compares no more library rows: no analogs at all once
+    it is late from the first chunk, and every molecule still has its (empty) entry"""
+    spectra = pd.DataFrame({"molecule_id": ["m_0"], "adduct": ["[M+H]+"], "precursor_mz": [APIGENIN[1] + PROTON],
+                            "ionization_mode": ["positive"]})
+    queries = main._vectors(pa_peaks([mz for mz, _ in APIGENIN_SPECTRUM], [level for _, level in APIGENIN_SPECTRUM]))
+    monkeypatch.setattr(main, "ANALOG_SEARCH_UNTIL", None)
+    assert len(main._spectral_analogs(spectra, queries, np.arange(library[0].shape[0]))["m_0"][0]) > 0
+    monkeypatch.setattr(main, "ANALOG_SEARCH_UNTIL", -1.0)
+    late = main._spectral_analogs(spectra, queries, np.arange(library[0].shape[0]))
+    assert list(late) == ["m_0"] and len(late["m_0"][0]) == 0

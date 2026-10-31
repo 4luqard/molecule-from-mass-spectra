@@ -251,6 +251,9 @@ ANALOG_PAIR_COSINE = 0.05  # least plain cosine of a pair the modified similarit
 ANALOG_MODIFIED_UNTIL: float | None = 240.0  # seconds from the start by which the plain search must be done for the
 # modified similarity to rescore its pairs (+60 s on a fast machine); later, a slow machine keeps the plain cosine and
 # the pool list PLAIN_WEIGHTS, as L6 ran (861 s on the slowest machine seen), so that it stays under 15 minutes
+ANALOG_SEARCH_UNTIL: float | None = 600.0  # seconds from the start after which the search compares no more library
+# rows (analogs from those compared; none if it is late from the first): the last unguarded stage, so that a machine
+# slower than any seen still ends under 15 minutes (the slowest seen was done with it by 601 s)
 PLAIN_WEIGHTS = ((0.9477, -0.1503, 0.3488, -1.2634, -0.7293, -1.9688, -0.2287, 0.9103), 0.5227, 0.7299)  # L6's
 # FPNET_LEARNED, FPNET_SUPPORT and FPNET_FRAGMENT, learned with the plain cosine's analog support
 FPNET_STANDARDIZED = 0  # best f.z of a molecule's window whose mean and deviation standardize its f.z before
@@ -2547,6 +2550,9 @@ def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed
     least = ANALOG_PAIR_COSINE if ANALOG_SIMILARITY == "modified" else ANALOG_COSINE
     hits = []
     for start in range(0, len(allowed), ANALOG_ROWS):
+        if ANALOG_SEARCH_UNTIL is not None and time.time() - _STARTED > ANALOG_SEARCH_UNTIL:
+            _stage(f"Out of time for the analog search: {len(allowed) - start:,} library rows left uncompared")
+            break
         rows = allowed[start:start + ANALOG_ROWS]
         product = (matrix[rows] @ query).tocoo()
         kept = product.data >= least
@@ -2554,10 +2560,12 @@ def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed
         shift = np.abs(masses[row] - query_mass[column])
         kept = (positive[row] == query_mode[column]) & (shift >= ANALOG_SHIFT[0]) & (shift <= ANALOG_SHIFT[1])
         hits.append((column[kept], row[kept], cosine[kept]))
-    column, row, cosine = (np.concatenate(parts) for parts in zip(*hits))
     global _ANALOGS_PLAIN
     _ANALOGS_PLAIN = ANALOG_SIMILARITY == "modified" and ANALOG_MODIFIED_UNTIL is not None \
         and time.time() - _STARTED > ANALOG_MODIFIED_UNTIL
+    if not hits:
+        return dict.fromkeys(spectra["molecule_id"].unique(), _no_analogs())
+    column, row, cosine = (np.concatenate(parts) for parts in zip(*hits))
     if _ANALOGS_PLAIN:
         _stage("Out of time for the modified similarity: analogs by their plain cosine, the pool list by L6's weights")
     else:
