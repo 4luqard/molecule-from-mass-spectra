@@ -167,3 +167,65 @@ def test_fragments_are_left_out_once_the_run_is_late(monkeypatch):
     monkeypatch.setattr(main, "FPNET_FRAGMENT", 1000.0)
     monkeypatch.setattr(main, "FPNET_FRAGMENT_UNTIL", -1.0)
     assert main._fingerprinted(spectra, peaks, measured=measured)["m_0"] == plain
+
+
+def _unit(bins, levels):
+    """One spectrum as main's _vectors makes it, from its bins and intensities: square roots at unit length"""
+    data = np.sqrt(np.asarray(levels, np.float32))
+    return sparse.csr_matrix((data / np.linalg.norm(data), np.asarray(bins), [0, len(bins)]), shape=(1, main.N_BINS))
+
+
+def test_the_modified_similarity_credits_fragments_shifted_by_the_mass_difference(monkeypatch):
+    """An analog 14.016 Da lighter whose heaviest fragment carries the difference: the modified similarity pairs it
+    with the query's shifted fragment, the plain cosine cannot, and a shift the wrong way pairs nothing more"""
+    analog = _unit([10000, 20000, 30000], [1.0, 0.5, 0.5])
+    query = _unit([10000, 20000, 31402], [1.0, 0.5, 0.5])  # its third fragment 14.016 Da heavier
+    matrix, queries = sparse.vstack([analog]).tocsr(), sparse.vstack([query]).tocsr()
+    rows, columns = np.array([0]), np.array([0])
+    plain = np.asarray((matrix @ queries.T).toarray()).ravel()
+    monkeypatch.setattr(main, "ANALOG_SIMILARITY", "cosine")
+    assert main._analog_similarities(matrix, queries, rows, columns, plain, np.array([14.016])) == pytest.approx(plain)
+    monkeypatch.setattr(main, "ANALOG_SIMILARITY", "modified")
+    modified = main._analog_similarities(matrix, queries, rows, columns, plain, np.array([14.016]))
+    assert plain[0] == pytest.approx(0.75, rel=1e-4)  # the shared fragments' 1.5 of 2.0 intensity
+    assert modified[0] == pytest.approx(1.0, rel=1e-5) and modified[0] > plain[0]
+    wrong = main._analog_similarities(matrix, queries, rows, columns, plain, np.array([-14.016]))
+    assert wrong[0] == pytest.approx(plain[0], rel=1e-5)
+
+
+def test_modified_analogs_are_kept_by_their_modified_similarity(library, monkeypatch):
+    """Under the modified similarity, apigenin's analogs come best first, each at least ANALOG_COSINE, at most
+    ANALOG_STRUCTURES, 1-200 Da off, and none is lost that the plain cosine finds at 0.9 or more"""
+    spectra = pd.DataFrame({"molecule_id": ["m_0"], "adduct": ["[M+H]+"], "precursor_mz": [APIGENIN[1] + PROTON],
+                            "ionization_mode": ["positive"]})
+    queries = main._vectors(pa_peaks([mz for mz, _ in APIGENIN_SPECTRUM], [level for _, level in APIGENIN_SPECTRUM]))
+    monkeypatch.setattr(main, "ANALOG_SIMILARITY", "cosine")
+    plain_rows, plain_cosines, _ = main._spectral_analogs(spectra, queries, np.arange(library[0].shape[0]))["m_0"]
+    monkeypatch.setattr(main, "ANALOG_SIMILARITY", "modified")
+    rows, similarities, packed = main._spectral_analogs(spectra, queries, np.arange(library[0].shape[0]))["m_0"]
+    assert 0 < len(rows) <= main.ANALOG_STRUCTURES and len(packed) == len(rows)
+    assert (np.diff(similarities) <= 0).all() and similarities.min() >= main.ANALOG_COSINE
+    meta = pd.read_parquet(EXTERNAL / "casmi26-v2-pool" / "pool_meta.parquet", columns=["mass"])
+    shift = np.abs(meta["mass"].to_numpy()[rows] - APIGENIN[1])
+    assert (shift >= main.ANALOG_SHIFT[0] - 0.01).all() and (shift <= main.ANALOG_SHIFT[1] + 0.01).all()
+    assert set(plain_rows[plain_cosines >= 0.9]) <= set(rows) or len(rows) == main.ANALOG_STRUCTURES
+
+
+def test_a_late_search_keeps_the_plain_cosine_and_l6s_weights(library, monkeypatch):
+    """Past ANALOG_MODIFIED_UNTIL, a modified search gives the plain cosine's analogs and the pool list L6's weights,
+    which were learned with them; in time, its own analogs and FPNET_LEARNED's"""
+    spectra = pd.DataFrame({"molecule_id": ["m_0"], "adduct": ["[M+H]+"], "precursor_mz": [APIGENIN[1] + PROTON],
+                            "ionization_mode": ["positive"]})
+    queries = main._vectors(pa_peaks([mz for mz, _ in APIGENIN_SPECTRUM], [level for _, level in APIGENIN_SPECTRUM]))
+    allowed = np.arange(library[0].shape[0])
+    monkeypatch.setattr(main, "ANALOG_SIMILARITY", "cosine")
+    plain = main._spectral_analogs(spectra, queries, allowed)["m_0"]
+    monkeypatch.setattr(main, "ANALOG_SIMILARITY", "modified")
+    monkeypatch.setattr(main, "ANALOG_MODIFIED_UNTIL", -1.0)
+    late = main._spectral_analogs(spectra, queries, allowed)["m_0"]
+    assert all(np.array_equal(a, b) for a, b in zip(late, plain))
+    assert main._pool_weights() == main.PLAIN_WEIGHTS
+    monkeypatch.setattr(main, "ANALOG_MODIFIED_UNTIL", None)
+    modified = main._spectral_analogs(spectra, queries, allowed)["m_0"]
+    assert main._pool_weights() == (main.FPNET_LEARNED, main.FPNET_SUPPORT, main.FPNET_FRAGMENT)
+    assert not all(len(a) == len(b) and np.array_equal(a, b) for a, b in zip(modified, plain))
