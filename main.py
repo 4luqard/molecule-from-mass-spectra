@@ -203,21 +203,23 @@ FPNET_POP = 0.15  # weight of a pool structure's documentation added to its FPNe
 # natural products among 0.05-1.0 (casmi26-fold-safe-fpnet's results_prior_fold0.json)
 FPNET_SEEN_PENALTY = 0.0  # score a pool structure loses when the library holds it but it is not one of the
 # molecule's _matched library matches, as PUBCHEM_SEEN_PENALTY demotes such PubChem structures: its spectra would match
-FPNET_LEARNED: tuple | None = (0.9477, -0.1503, 0.3488, -1.2634, -0.7293, -1.9688, -0.2287, 0.9103)  # weights of
+FPNET_LEARNED: tuple | None = (0.7788, -0.1607, 0.365, -1.2838, -0.8473, -1.8494, -0.2279, 0.8516)  # weights of
 # _pool_features scoring the pool list in place of f.z, documentation and penalty, learned with FPNET_SUPPORT's and
 # FPNET_FRAGMENT's by learn_pool.fit on the fresh natural products of runs/20261029T121148Z-nat3dump and
 # -133716Z-nat4dump, molecules weighted 0.85 / 0.15 between answers without and with a library record, as the test
 # is made; None scores as those say. With the support alone (1.1344, -0.1665, 0.3389, -1.3360, -0.7434, -2.1493,
 # -0.2734, 0.9170; support 0.5839) they beat the main dump's weights by +0.0278 / +0.0348 test-weighted on fresh sets 8
-# / 10; the fragment score added +0.0291 on an eleventh (no record +0.0292, p 0.0007)
+# / 10; the fragment score added +0.0291 on an eleventh (no record +0.0292, p 0.0007); refit with the modified
+# similarity's support (ANALOG_SIMILARITY; L6's were 0.9477, -0.1503, 0.3488, -1.2634, -0.7293, -1.9688, -0.2287,
+# 0.9103, support 0.5227, fragment 0.7299) they beat L6 by +0.0098 test-like on fresh sets 8 and 10-14 (AS)
 FPNET_RANKER: str | None = None  # "owner/dataset/file" of a LightGBM ranker of all _pool_features, learned by
 # scripts/learn_pool.py --gbm, scoring the pool list in place of FPNET_LEARNED; None leaves that to FPNET_LEARNED.
 # Off: turhantas/casmi26-pool-ranker/pool_ranker.txt ranked 1,200 fresh natural products +0.0143 over the linear
 # score, but all of it on answers with a library record (+0.0395; without one -0.0083), which few test answers have;
 # with PUBCHEM_FPNET_POP 0.5 it scored 0.298 on the public leaderboard against the linear score's 0.315
-FPNET_SUPPORT = 0.5227  # weight of a pool structure's cross-mass analog support (_analog_support), standardized over
+FPNET_SUPPORT = 0.7154  # weight of a pool structure's cross-mass analog support (_analog_support), standardized over
 # the structures FPNET_LEARNED scores, added to their learned score, learned with FPNET_LEARNED; 0 searches no analogs
-FPNET_FRAGMENT = 0.7299  # weight of a pool structure's fragment score (_fragment_scores of its molecule's first
+FPNET_FRAGMENT = 0.7377  # weight of a pool structure's fragment score (_fragment_scores of its molecule's first
 # FRAGMENT_SPECTRA spectra), standardized over the structures FPNET_LEARNED scores (one RDKit cannot read scoring the
 # window's least), added to their learned score, learned with FPNET_LEARNED; 0 scores none
 FPNET_FRAGMENT_UNTIL: float | None = 480.0  # seconds from the start after which molecules' pool lists leave the
@@ -232,6 +234,15 @@ ANALOG_SHIFT = (1.0, 200.0)  # Da between an analog's molecule mass and the quer
 ANALOG_COSINE = 0.3  # least cosine of an analog
 ANALOG_STRUCTURES = 20  # best analog structures by cosine a molecule keeps, before those outside the pool are dropped
 ANALOG_ROWS = 200_000  # library rows the search compares at once
+ANALOG_SIMILARITY = "modified"  # how an analog's spectrum is compared with the query: "cosine", plainly; "modified",
+# by spectral_features.modified_cosines, fragments paired at the same m/z or shifted by the molecules' mass
+# difference, as an analog's fragments that carry the substituent are (verification.md, AS)
+ANALOG_PAIR_COSINE = 0.05  # least plain cosine of a pair the modified similarity rescores
+ANALOG_MODIFIED_UNTIL: float | None = 240.0  # seconds from the start by which the plain search must be done for the
+# modified similarity to rescore its pairs (+60 s on a fast machine); later, a slow machine keeps the plain cosine and
+# the pool list PLAIN_WEIGHTS, as L6 ran (861 s on the slowest machine seen), so that it stays under 15 minutes
+PLAIN_WEIGHTS = ((0.9477, -0.1503, 0.3488, -1.2634, -0.7293, -1.9688, -0.2287, 0.9103), 0.5227, 0.7299)  # L6's
+# FPNET_LEARNED, FPNET_SUPPORT and FPNET_FRAGMENT, learned with the plain cosine's analog support
 FPNET_STANDARDIZED = 0  # best f.z of a molecule's window whose mean and deviation standardize its f.z before
 # FPNET_POP's documentation is added, as the public pool re-rank does over its top 60; 0 adds it to f.z as it is
 FPNET_MODELS = ("dmitriigluzdov", "casmi26-fold-safe-fpnet")  # the dataset of FPNET_CHECKPOINTS
@@ -2329,20 +2340,21 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
             features = _pool_features(keys[start:stop][rows], fz[rows], documentation[start:stop][rows], seen[rows],
                                       (scored or {}).get(molecule_id, []), library_keys or set())
             scores = np.full(stop - start, -np.inf)
+            learned, support_weight, fragment_weight = _pool_weights()
             scores[rows] = _pool_ranker().predict(features) if FPNET_RANKER is not None \
-                else features[:, :len(FPNET_LEARNED)] @ np.asarray(FPNET_LEARNED, np.float64)
-            if FPNET_SUPPORT and analogs is not None and molecule_id in analogs:
+                else features[:, :len(learned)] @ np.asarray(learned, np.float64)
+            if support_weight and analogs is not None and molecule_id in analogs:
                 support = _analog_support(bits[rows], *analogs[molecule_id][1:])
                 if support.std() > 0:
-                    scores[rows] = scores[rows] + FPNET_SUPPORT * (support - support.mean()) / support.std()
-            if FPNET_FRAGMENT and measured and measured.get(molecule_id) and (
+                    scores[rows] = scores[rows] + support_weight * (support - support.mean()) / support.std()
+            if fragment_weight and measured and measured.get(molecule_id) and (
                     FPNET_FRAGMENT_UNTIL is None or time.time() - _STARTED <= FPNET_FRAGMENT_UNTIL):
                 found = _fragment_scores(measured[molecule_id], [str(smiles[start + row]) for row in rows])
                 fragment = np.array([np.nan if score is None else score for score in found], dtype=float)
                 fragment = np.where(np.isfinite(fragment), fragment,
                                     np.nanmin(fragment) if np.isfinite(fragment).any() else 0.0)
                 if fragment.std() > 0:
-                    scores[rows] = scores[rows] + FPNET_FRAGMENT * (fragment - fragment.mean()) / fragment.std()
+                    scores[rows] = scores[rows] + fragment_weight * (fragment - fragment.mean()) / fragment.std()
         guessed = {}
         for best in np.argsort(-scores, kind="stable"):
             if not np.isfinite(scores[best]):
@@ -2445,6 +2457,7 @@ def _analog_library() -> tuple:
         indptr = np.load(directory / "analog_indptr.npy")
         matrix = sparse.csr_matrix((np.load(directory / "analog_data.npy"), np.load(directory / "analog_indices.npy"),
                                     indptr), shape=(len(indptr) - 1, N_BINS))
+        matrix.sort_indices()  # each row's bins in order, as modified_cosines reads them
         _ANALOG_LIBRARY = (matrix, *(np.load(directory / f"analog_{name}.npy")
                                      for name in ("positive", "mass", "key", "pool_row")))
     return _ANALOG_LIBRARY
@@ -2453,10 +2466,10 @@ def _analog_library() -> tuple:
 def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed: np.ndarray
                       ) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Each molecule's analogs: the pool rows of the ANALOG_STRUCTURES library structures whose spectra are most
-    cosine-similar to its merged query of a polarity, at least ANALOG_COSINE, of that polarity and a molecule mass
-    ANALOG_SHIFT off its own, with their cosines and packed pool fingerprints, best first (fewer where some are
-    outside the pool). The fingerprints are read in one sorted pass: one by one, on a slow machine's dataset mount,
-    they took 287 s for 400 molecules.
+    similar (_analog_similarities) to its merged query of a polarity, at least ANALOG_COSINE, of that polarity and a
+    molecule mass ANALOG_SHIFT off its own, with their similarities and packed pool fingerprints, best first (fewer
+    where some are outside the pool). The fingerprints are read in one sorted pass: one by one, on a slow machine's
+    dataset mount, they took 287 s for 400 molecules.
 
     A merged query is the sum of a polarity's spectra's _vectors, cut to its ANALOG_QUERY_PEAKS largest bins.
 
@@ -2483,19 +2496,31 @@ def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed
     allowed = allowed[np.isfinite(masses[allowed])]
     if not merged or not len(allowed):
         return found
-    query = _topped(sparse.vstack(merged).tocsr().astype(np.float32), ANALOG_QUERY_PEAKS).T.tocsr()
+    topped = _topped(sparse.vstack(merged).tocsr().astype(np.float32), ANALOG_QUERY_PEAKS)
+    topped.sort_indices()
+    query = topped.T.tocsr()
     query_mode = np.array([polarity for _, polarity, _ in owners])
     query_mass = np.array([mass for _, _, mass in owners])
+    least = ANALOG_PAIR_COSINE if ANALOG_SIMILARITY == "modified" else ANALOG_COSINE
     hits = []
     for start in range(0, len(allowed), ANALOG_ROWS):
         rows = allowed[start:start + ANALOG_ROWS]
         product = (matrix[rows] @ query).tocoo()
-        kept = product.data >= ANALOG_COSINE
+        kept = product.data >= least
         row, column, cosine = rows[product.row[kept]], product.col[kept], product.data[kept]
         shift = np.abs(masses[row] - query_mass[column])
         kept = (positive[row] == query_mode[column]) & (shift >= ANALOG_SHIFT[0]) & (shift <= ANALOG_SHIFT[1])
         hits.append((column[kept], row[kept], cosine[kept]))
     column, row, cosine = (np.concatenate(parts) for parts in zip(*hits))
+    global _ANALOGS_PLAIN
+    _ANALOGS_PLAIN = ANALOG_SIMILARITY == "modified" and ANALOG_MODIFIED_UNTIL is not None \
+        and time.time() - _STARTED > ANALOG_MODIFIED_UNTIL
+    if _ANALOGS_PLAIN:
+        _stage("Out of time for the modified similarity: analogs by their plain cosine, the pool list by L6's weights")
+    else:
+        cosine = _analog_similarities(matrix, topped, row, column, cosine, query_mass[column] - masses[row])
+    kept = cosine >= ANALOG_COSINE
+    column, row, cosine = column[kept], row[kept], cosine[kept]
     frame = pd.DataFrame({"molecule": np.array([owners[i][0] for i in column], dtype=object), "key": keys[row],
                           "pool_row": pool_rows[row], "cosine": cosine})
     best = frame.sort_values("cosine", ascending=False).drop_duplicates(["molecule", "key"]) \
@@ -2508,6 +2533,34 @@ def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed
         found[molecule_id] = (rows, group["cosine"].to_numpy(np.float32), packed[np.searchsorted(held, rows)])
     _stage(f"Found {sum(len(rows) > 0 for rows, _, _ in found.values()):,} molecules' spectral analogs")
     return found
+
+
+_ANALOGS_PLAIN = False  # whether the last _spectral_analogs fell back to the plain cosine (ANALOG_MODIFIED_UNTIL)
+
+
+def _pool_weights() -> tuple:
+    """FPNET_LEARNED, FPNET_SUPPORT and FPNET_FRAGMENT, or PLAIN_WEIGHTS where the last analog search kept the plain
+    cosine for want of time: the weights learned with the support the pool list is given"""
+    return PLAIN_WEIGHTS if _ANALOGS_PLAIN else (FPNET_LEARNED, FPNET_SUPPORT, FPNET_FRAGMENT)
+
+
+def _analog_similarities(matrix: sparse.csr_matrix, queries: sparse.csr_matrix, rows: np.ndarray,
+                         columns: np.ndarray, plain: np.ndarray, shifts: np.ndarray) -> np.ndarray:
+    """ANALOG_SIMILARITY of each pair of a library spectrum and a merged query: its plain cosine as given, or its
+    modified cosine, the library spectrum's fragments shifted by the query's molecule mass less its own.
+
+    Args:
+        matrix: The library's cut spectra, rows of sorted bins at unit length.
+        queries: The merged queries, likewise.
+        rows: Each pair's row of `matrix`.
+        columns: Each pair's row of `queries`.
+        plain: Each pair's plain cosine.
+        shifts: Each pair's query molecule mass less its library molecule's, in Da.
+    """
+    if ANALOG_SIMILARITY == "cosine" or not len(rows):
+        return np.asarray(plain, np.float32)
+    return modified_cosines(matrix, queries, np.asarray(rows, np.int64), np.asarray(columns, np.int64),
+                            np.asarray(shifts, np.float64), BIN_WIDTH)
 
 
 def _analog_support(bits: np.ndarray, cosines: np.ndarray, analogs: np.ndarray) -> np.ndarray:
