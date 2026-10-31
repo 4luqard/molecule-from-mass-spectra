@@ -183,3 +183,30 @@ def test_pubchem_guesses_lead_random_ones(monkeypatch):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_a_prefetched_read_of_the_parts_equals_a_direct_one(monkeypatch):
+    """_prefetched_pubchem reads the parts in a thread; the next _pubchem_parts waits for it and serves the same arrays
+    a direct read gives, read once"""
+    monkeypatch.setattr(main, "_PUBCHEM", None)
+    direct = main._pubchem_parts(PUBCHEM_DIR)
+    monkeypatch.setattr(main, "_PUBCHEM", None)
+    assert main._pubchem_dir() == PUBCHEM_DIR
+    thread = main._prefetched_pubchem()
+    assert thread is not None
+    prefetched = main._pubchem_parts(PUBCHEM_DIR)
+    thread.join()
+    assert len(prefetched) == len(direct) > 0
+    for ours, theirs in zip(prefetched, direct):
+        assert ours.keys() == theirs.keys()
+        assert all(np.array_equal(ours[name], theirs[name]) for name in ours)
+    assert main._pubchem_parts(PUBCHEM_DIR) is prefetched
+
+
+def test_no_prefetch_without_pubchem(monkeypatch):
+    """Off when PUBCHEM_PREFETCH or PUBCHEM is"""
+    monkeypatch.setattr(main, "PUBCHEM_PREFETCH", False)
+    assert main._prefetched_pubchem() is None
+    monkeypatch.setattr(main, "PUBCHEM_PREFETCH", True)
+    monkeypatch.setattr(main, "PUBCHEM", False)
+    assert main._prefetched_pubchem() is None

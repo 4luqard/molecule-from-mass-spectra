@@ -57,6 +57,7 @@ import pickle
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
@@ -180,6 +181,9 @@ PUBCHEM_PARTS = (  # file prefixes of each part's masses, offsets and SMILES, th
 )
 PUBCHEM_PPM = 10.0  # ppm of a molecule's mass the PubChem structures guessed are within
 PUBCHEM_LOADED = ("mass", "lsid", "lpmid", "np")  # PubChem arrays read into memory (1.4 GB), the rest memory-mapped
+PUBCHEM_PREFETCH = True  # read them in a thread from the run's start, so that their one sequential read (43-399 s
+# on Kaggle's machines) overlaps FPNet, the analog search and the pool list: a second stream of another file keeps
+# its speed on Kaggle's mounts, where chunks of one file read at once do not (verification.md, Speed)
 PUBCHEM_NP_BONUS = 5.0  # documentation a structure in COCONUT, LOTUS or NPAtlas gains, test molecules being natural
 # products: 233 of the 234 enveda-np-examples answers the pool holds are in COCONUT, 9% of other train molecules
 PUBCHEM_BELOW = 1.01  # library cosine under which a library match yields its place to the PubChem guesses: above
@@ -1736,6 +1740,7 @@ def _pubchem_dir() -> Path:
 
 
 _PUBCHEM = None  # (the directory read, its _pubchem_parts), read once per process; _validate reads them before forking
+_PUBCHEM_LOCK = threading.Lock()  # held while they are read, so a caller waits for _prefetched_pubchem's read
 
 
 def _pubchem_parts(directory: Path) -> list[dict[str, np.ndarray]]:
@@ -1753,19 +1758,31 @@ def _pubchem_parts(directory: Path) -> list[dict[str, np.ndarray]]:
         FileNotFoundError: If a part is missing on Kaggle, where every one must be mounted.
     """
     global _PUBCHEM
-    if _PUBCHEM is None or _PUBCHEM[0] != directory:
-        parts = []
-        for structures, annotations in PUBCHEM_PARTS:
-            files = {name: directory / f"{structures}{name}.npy" for name in ("mass", "off", "smiles")}
-            files |= {name: directory / f"{annotations}{name}.npy" for name in ("ik14", "lsid", "lpmid", "np")}
-            if all(path.is_file() for path in files.values()):
-                parts.append({name: np.load(path, mmap_mode=None if name in PUBCHEM_LOADED else "r")
-                              for name, path in files.items()})
-            elif KAGGLE_INPUT.is_dir():
-                raise FileNotFoundError(f"{directory} lacks the PubChem part {structures}*")
-        _PUBCHEM = (directory, parts)
-        console.log(f"Read {sum(len(part['mass']) for part in parts):,} PubChem structures from {directory}")
-    return _PUBCHEM[1]
+    with _PUBCHEM_LOCK:
+        if _PUBCHEM is None or _PUBCHEM[0] != directory:
+            parts = []
+            for structures, annotations in PUBCHEM_PARTS:
+                files = {name: directory / f"{structures}{name}.npy" for name in ("mass", "off", "smiles")}
+                files |= {name: directory / f"{annotations}{name}.npy" for name in ("ik14", "lsid", "lpmid", "np")}
+                if all(path.is_file() for path in files.values()):
+                    parts.append({name: np.load(path, mmap_mode=None if name in PUBCHEM_LOADED else "r")
+                                  for name, path in files.items()})
+                elif KAGGLE_INPUT.is_dir():
+                    raise FileNotFoundError(f"{directory} lacks the PubChem part {structures}*")
+            _PUBCHEM = (directory, parts)
+            console.log(f"Read {sum(len(part['mass']) for part in parts):,} PubChem structures from {directory}")
+        return _PUBCHEM[1]
+
+
+def _prefetched_pubchem() -> threading.Thread | None:
+    """Starts _pubchem_parts' read of _pubchem_dir() in a daemon thread (PUBCHEM_PREFETCH), whose lock makes the next
+    caller wait for it; None, starting nothing, without PUBCHEM_PREFETCH or PUBCHEM. A read that fails leaves the cache
+    empty, so that caller reads again and raises."""
+    if not (PUBCHEM_PREFETCH and PUBCHEM):
+        return None
+    thread = threading.Thread(target=_pubchem_parts, args=(_pubchem_dir(),), name="pubchem-prefetch", daemon=True)
+    thread.start()
+    return thread
 
 
 def _matched(scored: list[tuple[str, str, float]], library_keys: set) -> set:
@@ -3109,6 +3126,7 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
     _stage(f"Read {len(train):,} train and {len(test):,} test spectra")
+    _prefetched_pubchem()
     row_vectors = partial(_streamed_vectors, data_dir)
     extra = _analog_candidates(train, test, queries, row_vectors, train) \
         if DENOVO and DENOVO_ANALOGS and not FITTED_RANKER else None
