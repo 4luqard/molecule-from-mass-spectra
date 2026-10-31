@@ -277,9 +277,11 @@ PUBCHEM_FPNET_POP = 0.15  # weight of a PubChem structure's documentation added 
 # window's best 60, as the public PubChem channel scores them (0.5 lifted 600 fresh natural products +0.0052, but
 # shipped with the GBM pool ranker it scored 0.298 on the public leaderboard against 0.315 with 0.15)
 PUBCHEM_FPNET_THREADS = 8  # windows _pubchem_fingerprinted reads at once: the reads wait on Kaggle's network mount
-PUBCHEM_FPNET_UNTIL: float | None = 600.0  # seconds from the start after which it reads no more windows, keeping a slow
-# machine's submission under 15 minutes (a slow one ran ~550 s without the channel, and the dedupe, fragments and the
-# notebook's own overhead follow it); None reads them all, as validation does
+PUBCHEM_FPNET_UNTIL: float | None = 720.0  # seconds from the start after which it reads no more windows, keeping a slow
+# machine's submission under 15 minutes; None reads them all, as validation does. 600 s, while the documented list was
+# unguarded, cut the tier in 7 of 10 check runs (version 51: 304 of 400 molecules, the tier starting at 544 s, ~1.5
+# molecules/s); at PUBCHEM_DOCUMENTED_UNTIL's 720 s that machine keeps it for ~250-300, and the fragment re-rank and
+# the dedupe (~65 s) still end a run near 790 s on the slowest machine seen
 PUBCHEM_PLACEMENT = "confident"  # "confident": right after the library matches whose cosine reaches PUBCHEM_BELOW,
 # first when none does; "gate": first when none does, else in the places the library leaves free
 FRAGMENT_RERANK = 0.5  # weight of a candidate's standardized fragment score (_fragment_scores) against its
