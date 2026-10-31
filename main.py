@@ -184,6 +184,12 @@ PUBCHEM_LOADED = ("mass", "lsid", "lpmid", "np")  # PubChem arrays read into mem
 PUBCHEM_PREFETCH = True  # read them in a thread from the run's start, so that their one sequential read (43-399 s
 # on Kaggle's machines) overlaps FPNet, the analog search and the pool list: a second stream of another file keeps
 # its speed on Kaggle's mounts, where chunks of one file read at once do not (verification.md, Speed)
+POOL_PREFETCH = True  # likewise read the pool, its fingerprints (909 MB) into memory, in a second thread from the
+# start: the analog search's scattered memory-mapped reads of them took ~300 s on the slowest machine seen
+PUBCHEM_DOCUMENTED_UNTIL: float | None = 720.0  # seconds from the start after which molecules not yet read get no
+# documented list (an empty one, so the fusion still ranks them by their pool and tier lists): its window reads
+# took 399 s on the slowest machine seen, which ran 1,147 s; with the pool list's and the tier's guards, a run's
+# last stages (the fragment re-rank and the dedupe, ~70 s) then end it well before 15 minutes
 PUBCHEM_NP_BONUS = 5.0  # documentation a structure in COCONUT, LOTUS or NPAtlas gains, test molecules being natural
 # products: 233 of the 234 enveda-np-examples answers the pool holds are in COCONUT, 9% of other train molecules
 PUBCHEM_BELOW = 1.01  # library cosine under which a library match yields its place to the PubChem guesses: above
@@ -1844,11 +1850,19 @@ def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_ke
     Returns:
         Each molecule's guesses as SMILES and InChIKey14, best documented first; none for a molecule without a mass.
     """
-    parts = _pubchem_parts(directory or _pubchem_dir())
     medians = _masses(spectra)
+    if PUBCHEM_DOCUMENTED_UNTIL is not None and time.time() - _STARTED > PUBCHEM_DOCUMENTED_UNTIL:
+        _stage(f"Out of time for the documented list: {len(medians):,} molecules left without it")
+        return {molecule_id: [] for molecule_id in medians.sort_values().index}
+    parts = _pubchem_parts(directory or _pubchem_dir())
     held = np.unique(np.array([key.encode() for key in library_keys or ()], dtype="S14"))  # sorted, to search
     guesses = {}
     for molecule_id, mass in medians.sort_values().items():  # in the files' order, so mapped reads stay close
+        if PUBCHEM_DOCUMENTED_UNTIL is not None and time.time() - _STARTED > PUBCHEM_DOCUMENTED_UNTIL:
+            left = [molecule for molecule in medians.index if molecule not in guesses]
+            _stage(f"Out of time for the documented list: {len(left):,} molecules left without it")
+            guesses |= {molecule: [] for molecule in left}
+            break
         windows = []  # each part's index, first row and rows past the last within PUBCHEM_PPM of the mass
         if np.isfinite(mass):
             for index, part in enumerate(parts):
@@ -1940,6 +1954,7 @@ def _documented_placed(guesses: list[str], scored: list[tuple[str, str, float]],
 _FPNET = None  # FPNET_CHECKPOINTS' FPNets, loaded once per process
 _FOLDS = None  # FPNET_FOLDS' identity fold of each InChIKey14, and the panel's InChIKey14s, read once per process
 _POOL = None  # FPNET_POOL's masses, InChIKey14s, SMILES, documentation and packed fingerprints, read once per process
+_POOL_LOCK = threading.Lock()  # held while they are read, so a caller waits for _prefetched_pool's read
 _QUERY_PEAKS: pd.DataFrame | None = None  # FPNET_COLUMNS of the train rows _validate guesses, read before it forks
 FPNET_ADDUCTS = (  # the adducts FPNet embeds, by index: the test's ten, the others it was trained on, then unknown
     "[M+H]+", "[M+NH4]+", "[M-H2O+H]+", "[M-2H2O+H]+", "[M+Na]+", "[M+K]+", "[M-H]-", "[M-H2O-H]-", "[M+CH2O2-H]-",
@@ -2274,26 +2289,38 @@ def _fpnet_viewed(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None
     return {molecule_id: np.mean(rows, axis=0) for molecule_id, rows in logits.items()}
 
 
-def _pool() -> tuple[np.ndarray, ...]:
+def _pool(loaded: bool = False) -> tuple[np.ndarray, ...]:
     """FPNET_POOL's masses (sorted), InChIKey14s, SMILES, documentation (ln(1 + substance records) + ln(1 + PubMed
-    articles), PUBCHEM_DATASET's pool_* arrays) and packed fingerprints (memory-mapped), read once per process.
+    articles), PUBCHEM_DATASET's pool_* arrays) and packed fingerprints (memory-mapped, or `loaded` into memory),
+    read once per process, by the first caller.
 
     Raises:
         ValueError: If they are not row for row.
     """
     global _POOL
-    if _POOL is None:
-        directory = _dataset_dir(*FPNET_POOL)
-        meta = pd.read_parquet(directory / "pool_meta.parquet", columns=["key", "smiles", "mass"])
-        prior = _pubchem_dir()
-        documentation = (np.load(prior / "pool_lsid.npy").astype(np.float32)
-                         + np.load(prior / "pool_lpmid.npy").astype(np.float32))
-        fingerprints = np.load(directory / "pool_fp.npy", mmap_mode="r")
-        if not len(meta) == len(documentation) == len(fingerprints):
-            raise ValueError(f"{directory}'s pool and {prior}'s pool_* arrays are not row for row")
-        _POOL = (meta["mass"].to_numpy(), meta["key"].to_numpy(), meta["smiles"].to_numpy(), documentation,
-                 fingerprints)
-    return _POOL
+    with _POOL_LOCK:
+        if _POOL is None:
+            directory = _dataset_dir(*FPNET_POOL)
+            meta = pd.read_parquet(directory / "pool_meta.parquet", columns=["key", "smiles", "mass"])
+            prior = _pubchem_dir()
+            documentation = (np.load(prior / "pool_lsid.npy").astype(np.float32)
+                             + np.load(prior / "pool_lpmid.npy").astype(np.float32))
+            fingerprints = np.load(directory / "pool_fp.npy", mmap_mode=None if loaded else "r")
+            if not len(meta) == len(documentation) == len(fingerprints):
+                raise ValueError(f"{directory}'s pool and {prior}'s pool_* arrays are not row for row")
+            _POOL = (meta["mass"].to_numpy(), meta["key"].to_numpy(), meta["smiles"].to_numpy(), documentation,
+                     fingerprints)
+        return _POOL
+
+
+def _prefetched_pool() -> threading.Thread | None:
+    """Starts _pool's read, its fingerprints into memory, in a daemon thread (POOL_PREFETCH), whose lock makes the next
+    caller wait for it; None, starting nothing, without POOL_PREFETCH or FPNET."""
+    if not (POOL_PREFETCH and FPNET):
+        return None
+    thread = threading.Thread(target=_pool, kwargs={"loaded": True}, name="pool-prefetch", daemon=True)
+    thread.start()
+    return thread
 
 
 def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None = None,
@@ -2506,13 +2533,10 @@ def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed
         if norm > 0:
             merged.append(summed / norm)
             owners.append((molecule_id, polarity, float(molecule_masses.get(molecule_id, np.nan))))
-    fingerprints = _pool()[4]
-    empty = (np.zeros(0, np.int64), np.zeros(0, np.float32), np.zeros((0, fingerprints.shape[1]), np.uint8))
-    found = dict.fromkeys(spectra["molecule_id"].unique(), empty)
     allowed = np.sort(np.asarray(allowed, np.int64))
     allowed = allowed[np.isfinite(masses[allowed])]
     if not merged or not len(allowed):
-        return found
+        return dict.fromkeys(spectra["molecule_id"].unique(), _no_analogs())
     topped = _topped(sparse.vstack(merged).tocsr().astype(np.float32), ANALOG_QUERY_PEAKS)
     topped.sort_indices()
     query = topped.T.tocsr()
@@ -2538,6 +2562,8 @@ def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed
         cosine = _analog_similarities(matrix, topped, row, column, cosine, query_mass[column] - masses[row])
     kept = cosine >= ANALOG_COSINE
     column, row, cosine = column[kept], row[kept], cosine[kept]
+    fingerprints = _pool()[4]  # only now, so that a prefetch of the pool overlaps the search
+    found = dict.fromkeys(spectra["molecule_id"].unique(), _no_analogs())
     frame = pd.DataFrame({"molecule": np.array([owners[i][0] for i in column], dtype=object), "key": keys[row],
                           "pool_row": pool_rows[row], "cosine": cosine})
     best = frame.sort_values("cosine", ascending=False).drop_duplicates(["molecule", "key"]) \
@@ -2553,6 +2579,11 @@ def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed
 
 
 _ANALOGS_PLAIN = False  # whether the last _spectral_analogs fell back to the plain cosine (ANALOG_MODIFIED_UNTIL)
+
+
+def _no_analogs() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """_spectral_analogs' triple of a molecule without analogs: no rows, no similarities, no packed fingerprints"""
+    return np.zeros(0, np.int64), np.zeros(0, np.float32), np.zeros((0, _pool()[4].shape[1]), np.uint8)
 
 
 def _pool_weights() -> tuple:
@@ -2680,6 +2711,9 @@ def _pubchem_fingerprinted(spectra: pd.DataFrame, logits: dict[str, np.ndarray],
     if not (directory / f"{PUBCHEM_PARTS[0][0]}mass.npy").is_file() or not (directory / "INDEX.json").is_file():
         console.log(f"{directory} holds no PubChem tier fingerprints: no list of FPNet-ranked PubChem structures")
         return {}  # the tier is mounted on Kaggle; a local copy of its 69 GB is optional
+    if PUBCHEM_FPNET_UNTIL is not None and time.time() - _STARTED > PUBCHEM_FPNET_UNTIL:  # before waiting on a read
+        _stage(f"Out of time for the PubChem tier: {spectra['molecule_id'].nunique():,} molecules left without its list")
+        return {molecule_id: [] for molecule_id in spectra["molecule_id"].unique()}
     tier = _pubchem_parts(directory)[0]
     held = np.unique(np.array([key.encode() for key in library_keys or ()], dtype="S14"))
     guesses, windows = {}, []
@@ -3126,7 +3160,7 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
     _stage(f"Read {len(train):,} train and {len(test):,} test spectra")
-    _prefetched_pubchem()
+    _prefetched_pool(), _prefetched_pubchem()
     row_vectors = partial(_streamed_vectors, data_dir)
     extra = _analog_candidates(train, test, queries, row_vectors, train) \
         if DENOVO and DENOVO_ANALOGS and not FITTED_RANKER else None
