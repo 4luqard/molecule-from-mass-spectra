@@ -210,3 +210,15 @@ def test_no_prefetch_without_pubchem(monkeypatch):
     monkeypatch.setattr(main, "PUBCHEM_PREFETCH", True)
     monkeypatch.setattr(main, "PUBCHEM", False)
     assert main._prefetched_pubchem() is None
+
+
+def test_a_late_documented_list_leaves_every_molecule_an_empty_list(delta, monkeypatch):
+    """Past PUBCHEM_DOCUMENTED_UNTIL seconds from the start, molecules not yet read get no PubChem guess, but each
+    keeps its entry, so the fusion still ranks it by its other lists; in time, they are guessed as ever"""
+    spectra = _spectra(_crowded_mass(delta), float(delta["mass"][0]))
+    monkeypatch.setattr(main, "PUBCHEM_DOCUMENTED_UNTIL", None)
+    in_time = _documented(spectra, PUBCHEM_DIR)
+    assert all(in_time[molecule] for molecule in ("m_0", "m_1"))
+    monkeypatch.setattr(main, "PUBCHEM_DOCUMENTED_UNTIL", -1.0)
+    late = _documented(spectra, PUBCHEM_DIR)
+    assert late == {"m_0": [], "m_1": []}

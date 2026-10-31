@@ -229,3 +229,24 @@ def test_a_late_search_keeps_the_plain_cosine_and_l6s_weights(library, monkeypat
     modified = main._spectral_analogs(spectra, queries, allowed)["m_0"]
     assert main._pool_weights() == (main.FPNET_LEARNED, main.FPNET_SUPPORT, main.FPNET_FRAGMENT)
     assert not all(len(a) == len(b) and np.array_equal(a, b) for a, b in zip(modified, plain))
+
+
+def test_a_prefetched_pool_equals_a_memory_mapped_one(monkeypatch):
+    """_prefetched_pool reads the pool in a thread, its fingerprints into memory; the next _pool waits for it and
+    serves what a memory-mapped read gives"""
+    if not (EXTERNAL / "casmi26-v2-pool" / "pool_fp.npy").is_file():
+        pytest.skip("the pool is not in data/external")
+    monkeypatch.setattr(main, "_POOL", None)
+    mapped = main._pool()
+    monkeypatch.setattr(main, "_POOL", None)
+    thread = main._prefetched_pool()
+    assert thread is not None
+    loaded = main._pool()
+    thread.join()
+    assert not isinstance(loaded[4], np.memmap) and isinstance(mapped[4], np.memmap)
+    assert all(np.array_equal(a, b) for a, b in zip(loaded[:4], mapped[:4]))
+    rows = np.linspace(0, len(loaded[4]) - 1, 2000).astype(int)
+    assert np.array_equal(loaded[4][rows], np.asarray(mapped[4][rows]))
+    assert main._pool() is loaded
+    monkeypatch.setattr(main, "POOL_PREFETCH", False)
+    assert main._prefetched_pool() is None
