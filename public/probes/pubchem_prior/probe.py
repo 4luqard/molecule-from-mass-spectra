@@ -42,7 +42,7 @@ def z(x):
     return (x - x.mean()) / (s if s > 1e-9 else 1.0)
 
 rules = {}
-BETAS = (0.1, 0.25, 0.5, 1.0)
+BETAS = (0.05, 0.1, 0.25, 0.5)
 out = []
 for n, (mol, g) in enumerate(cand.groupby("molecule", sort=False)):
     g = g[~g.in_pool | g.is_truth].copy()
@@ -51,7 +51,8 @@ for n, (mol, g) in enumerate(cand.groupby("molecule", sort=False)):
     g["z"] = z(g.fpnet_score.to_numpy())
     g["doc"] = g.log_substances.fillna(0).to_numpy() + g.log_pubmed.fillna(0).to_numpy()
     g["zd"] = g.z + 0.25 * g.doc
-    short = g.loc[g.z.nlargest(400).index.union(g.zd.nlargest(400).index)].copy()
+    g["zp"] = g.z + 0.15 * (g.doc + 1.0 * (g.np_flags.fillna(0).to_numpy() != 0))  # the pipeline's channel score
+    short = g.loc[g.z.nlargest(400).index.union(g.zd.nlargest(400).index).union(g.zp.nlargest(400).index)].copy()
     j = index.get(mol)
     pri = []
     for row in short.tier_row:
@@ -68,7 +69,7 @@ for n, (mol, g) in enumerate(cand.groupby("molecule", sort=False)):
     ident = np.where(short.scorer_key.astype(str) != "", short.scorer_key.astype(str), short.connectivity.astype(str))
     short["ident"] = ident
     res = {"molecule": mol, "truth_in_short": bool(short.is_truth.any())}
-    for base in ("z", "zd"):
+    for base in ("z", "zd", "zp"):
         for beta in (0.0,) + BETAS:
             s = short[base].to_numpy() + beta * short.pz.to_numpy()
             o = np.argsort(-s, kind="stable")
@@ -82,7 +83,7 @@ for n, (mol, g) in enumerate(cand.groupby("molecule", sort=False)):
 r = pd.DataFrame(out)
 summary = {c: round(float(r[c].sum() / 250), 4) for c in r.columns if c not in ("molecule", "truth_in_short")}
 print(json.dumps(summary, indent=1))
-for base in ("z", "zd"):
+for base in ("z", "zd", "zp"):
     b0 = r[f"{base}_0.0"]
     for beta in BETAS:
         d = r[f"{base}_{beta}"] - b0
