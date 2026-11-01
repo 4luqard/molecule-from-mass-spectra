@@ -7,7 +7,7 @@
 # by 1/(3 + position) + ISO_ALPHA * their ranker score standardized over the formula's candidates. Rank 1 stays.
 ISO_LIB_GATE, ISO_ALPHA = __LIB_GATE__, __ALPHA__
 _ISO_FEATURES_SOURCE = __FEATURES_SOURCE__
-_ISO_MODEL = __MODEL__
+_ISO_MODEL = __import__('lzma').decompress(__import__('base64').b64decode(__MODEL__)).decode()
 
 
 def _iso_reorder(candidates, formulas, frozen, scores, alpha=ISO_ALPHA):
