@@ -186,10 +186,10 @@ PUBCHEM_PREFETCH = True  # read them in a thread from the run's start, so that t
 # its speed on Kaggle's mounts, where chunks of one file read at once do not (verification.md, Speed)
 POOL_PREFETCH = True  # likewise read the pool, its fingerprints (909 MB) into memory, in a second thread from the
 # start: the analog search's scattered memory-mapped reads of them took ~300 s on the slowest machine seen
-PUBCHEM_DOCUMENTED_UNTIL: float | None = 720.0  # seconds from the start after which molecules not yet read get no
-# documented list (an empty one, so the fusion still ranks them by their pool and tier lists): its window reads
-# took 399 s on the slowest machine seen, which ran 1,147 s; with the pool list's and the tier's guards, a run's
-# last stages (the fragment re-rank and the dedupe, ~70 s) then end it well before 15 minutes
+PUBCHEM_DOCUMENTED_UNTIL: float | None = None  # seconds from the start after which molecules not yet read get no
+# documented list (an empty one, so the fusion still ranks them by their pool and tier lists); None reads every
+# molecule's. Off, as every guard: one that fires makes the scored rerun depend on the machine it lands on (the same
+# ranking code scored 0.302 and 0.319), and the competition allows 9 hours (the slowest read seen took 399 s)
 PUBCHEM_NP_BONUS = 5.0  # documentation a structure in COCONUT, LOTUS or NPAtlas gains, test molecules being natural
 # products: 233 of the 234 enveda-np-examples answers the pool holds are in COCONUT, 9% of other train molecules
 PUBCHEM_BELOW = 1.01  # library cosine under which a library match yields its place to the PubChem guesses: above
@@ -232,9 +232,8 @@ FPNET_SUPPORT = 0.7154  # weight of a pool structure's cross-mass analog support
 FPNET_FRAGMENT = 0.7377  # weight of a pool structure's fragment score (_fragment_scores of its molecule's first
 # FRAGMENT_SPECTRA spectra), standardized over the structures FPNET_LEARNED scores (one RDKit cannot read scoring the
 # window's least), added to their learned score, learned with FPNET_LEARNED; 0 scores none
-FPNET_FRAGMENT_UNTIL: float | None = 480.0  # seconds from the start after which molecules' pool lists leave the
-# fragment score out, so that a slow machine stays under 15 minutes: the documented list's read (up to 315 s), the
-# fusion and the dedupe follow the pool list; _validate scores every molecule's
+FPNET_FRAGMENT_UNTIL: float | None = None  # seconds from the start after which molecules' pool lists leave the
+# fragment score out; None scores every molecule's, as _validate does (off, as PUBCHEM_DOCUMENTED_UNTIL)
 ANALOG_LIBRARY = ("turhantas", "casmi26-analog-library")  # every train spectrum's _vectors cut to its ANALOG_PEAKS
 # largest bins, with its polarity, molecule mass, InChIKey14 code and pool row (scripts/build_analog_library.py)
 ANALOG_PEAKS = 20  # largest bins of a library spectrum the analog search compares (its build's cut)
@@ -248,12 +247,12 @@ ANALOG_SIMILARITY = "modified"  # how an analog's spectrum is compared with the 
 # by spectral_features.modified_cosines, fragments paired at the same m/z or shifted by the molecules' mass
 # difference, as an analog's fragments that carry the substituent are (verification.md, AS)
 ANALOG_PAIR_COSINE = 0.05  # least plain cosine of a pair the modified similarity rescores
-ANALOG_MODIFIED_UNTIL: float | None = 240.0  # seconds from the start by which the plain search must be done for the
-# modified similarity to rescore its pairs (+60 s on a fast machine); later, a slow machine keeps the plain cosine and
-# the pool list PLAIN_WEIGHTS, as L6 ran (861 s on the slowest machine seen), so that it stays under 15 minutes
-ANALOG_SEARCH_UNTIL: float | None = 600.0  # seconds from the start after which the search compares no more library
-# rows (analogs from those compared; none if it is late from the first): the last unguarded stage, so that a machine
-# slower than any seen still ends under 15 minutes (the slowest seen was done with it by 601 s)
+ANALOG_MODIFIED_UNTIL: float | None = None  # seconds from the start by which the plain search must be done for the
+# modified similarity to rescore its pairs; later, the plain cosine is kept with the pool list's PLAIN_WEIGHTS, as L6
+# ran. None always rescores them (off, as PUBCHEM_DOCUMENTED_UNTIL)
+ANALOG_SEARCH_UNTIL: float | None = None  # seconds from the start after which the search compares no more library
+# rows (analogs from those compared; none if it is late from the first); None compares them all (off, as
+# PUBCHEM_DOCUMENTED_UNTIL)
 PLAIN_WEIGHTS = ((0.9477, -0.1503, 0.3488, -1.2634, -0.7293, -1.9688, -0.2287, 0.9103), 0.5227, 0.7299)  # L6's
 # FPNET_LEARNED, FPNET_SUPPORT and FPNET_FRAGMENT, learned with the plain cosine's analog support
 FPNET_STANDARDIZED = 0  # best f.z of a molecule's window whose mean and deviation standardize its f.z before
@@ -263,6 +262,12 @@ FPNET_CHECKPOINTS = tuple(f"fpnet_fold{fold}.pt" for fold in range(5))  # the en
 # mean of its logits; model k was trained without fold k of FPNET_FOLDS and without the 250 enveda-np-examples
 # molecules, so validation ranks each train molecule with the model that never saw it (_fpnet_folds) and np and novel
 # with the whole ensemble, as the test
+FPNET_EXTRA: tuple = (("ahmedberatozer", "casmi26-fpnet-full1", "fpnet_full1.pt"),)  # (owner, dataset, file) of the
+# FPNets that read every test molecule beside FPNET_CHECKPOINTS: Ahmed Berat Özer's full1, trained on all of train, the
+# 250 enveda-np-examples natural products (the test's instrument) included, which the public main engine ranks by;
+# () in validation, where it would read answers it saw
+FPNET_EXTRA_WEIGHT = 0.5  # share of a molecule's logits from the FPNET_EXTRA models' mean, the rest from the mean of the
+# FPNET_CHECKPOINTS models reading it
 FPNET_FOLDS = ("dmitriigluzdov", "casmi26-identity-disjoint-validation-folds", "structures.parquet")  # each train
 # structure's identity fold (fold_identity)
 FPNET_POOL = ("ahmedberatozer", "casmi26-v2-pool")  # 710,701 COCONUT and train structures sorted by mass, with the
@@ -280,11 +285,9 @@ PUBCHEM_FPNET_POP = 0.15  # weight of a PubChem structure's documentation added 
 # window's best 60, as the public PubChem channel scores them (0.5 lifted 600 fresh natural products +0.0052, but
 # shipped with the GBM pool ranker it scored 0.298 on the public leaderboard against 0.315 with 0.15)
 PUBCHEM_FPNET_THREADS = 8  # windows _pubchem_fingerprinted reads at once: the reads wait on Kaggle's network mount
-PUBCHEM_FPNET_UNTIL: float | None = 720.0  # seconds from the start after which it reads no more windows, keeping a slow
-# machine's submission under 15 minutes; None reads them all, as validation does. 600 s, while the documented list was
-# unguarded, cut the tier in 7 of 10 check runs (version 51: 304 of 400 molecules, the tier starting at 544 s, ~1.5
-# molecules/s); at PUBCHEM_DOCUMENTED_UNTIL's 720 s that machine keeps it for ~250-300, and the fragment re-rank and
-# the dedupe (~65 s) still end a run near 790 s on the slowest machine seen
+PUBCHEM_FPNET_UNTIL: float | None = None  # seconds from the start after which it reads no more windows; None reads
+# them all, as validation does (off, as PUBCHEM_DOCUMENTED_UNTIL: 600 s cut the tier in 7 of 10 check runs, version
+# 51 keeping it for 304 of 400 molecules)
 PUBCHEM_PLACEMENT = "confident"  # "confident": right after the library matches whose cosine reaches PUBCHEM_BELOW,
 # first when none does; "gate": first when none does, else in the places the library leaves free
 FRAGMENT_RERANK = 0.5  # weight of a candidate's standardized fragment score (_fragment_scores) against its
@@ -1956,7 +1959,7 @@ def _documented_placed(guesses: list[str], scored: list[tuple[str, str, float]],
 
 # ---- FPNet ----
 
-_FPNET = None  # FPNET_CHECKPOINTS' FPNets, loaded once per process
+_FPNET = None  # (the checkpoints read, FPNET_CHECKPOINTS' and FPNET_EXTRA's FPNets), loaded once per process
 _FOLDS = None  # FPNET_FOLDS' identity fold of each InChIKey14, and the panel's InChIKey14s, read once per process
 _POOL = None  # FPNET_POOL's masses, InChIKey14s, SMILES, documentation and packed fingerprints, read once per process
 _POOL_LOCK = threading.Lock()  # held while they are read, so a caller waits for _prefetched_pool's read
@@ -2091,7 +2094,8 @@ def _fpnet_network(checkpoint: dict):
 
 
 def _fpnet() -> list:
-    """FPNET_CHECKPOINTS' FPNets on a GPU if there is one, else the CPU, loaded once per process.
+    """FPNET_CHECKPOINTS' FPNets, then FPNET_EXTRA's, on a GPU if there is one, else the CPU, loaded once per process
+    (again when FPNET_EXTRA changes).
 
     Their weights are read as tensors only (torch.load's weights_only), so
     the checkpoints can run no code. Loaded only where they run: one loaded
@@ -2099,15 +2103,27 @@ def _fpnet() -> list:
     on. The VALIDATION_PROCESSES splits scored at once share N_JOBS threads.
     """
     global _FPNET
-    if _FPNET is None:
+    paths = [_dataset_dir(*FPNET_MODELS) / name for name in FPNET_CHECKPOINTS]
+    paths += [_dataset_dir(owner, slug) / name for owner, slug, name in FPNET_EXTRA]
+    if _FPNET is None or _FPNET[0] != paths:
         import torch
         torch.set_num_threads(max(1, N_JOBS // VALIDATION_PROCESSES))
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        _stage(f"Loading {len(FPNET_CHECKPOINTS)} FPNets on the {device}")
-        directory = _dataset_dir(*FPNET_MODELS)
-        _FPNET = [_fpnet_network(torch.load(directory / name, map_location="cpu", weights_only=True)).to(device)
-                  for name in FPNET_CHECKPOINTS]
-    return _FPNET
+        _stage(f"Loading {len(paths)} FPNets on the {device}")
+        _FPNET = (paths, [_fpnet_network(torch.load(path, map_location="cpu", weights_only=True)).to(device)
+                          for path in paths])
+    return _FPNET[1]
+
+
+def _fpnet_mean(rows: list[tuple[int, np.ndarray]]) -> np.ndarray:
+    """A query's logits from those of the models reading it, as (index in _fpnet(), logits): the mean of the
+    FPNET_CHECKPOINTS models', or, when FPNET_EXTRA models read it too, that mean and theirs weighed
+    1 - FPNET_EXTRA_WEIGHT and FPNET_EXTRA_WEIGHT."""
+    own = [logits for index, logits in rows if index < len(FPNET_CHECKPOINTS)]
+    extra = [logits for index, logits in rows if index >= len(FPNET_CHECKPOINTS)]
+    if not own or not extra:
+        return np.mean(own or extra, axis=0)
+    return (1 - FPNET_EXTRA_WEIGHT) * np.mean(own, axis=0) + FPNET_EXTRA_WEIGHT * np.mean(extra, axis=0)
 
 
 def _fpnet_folds(spectra: pd.DataFrame) -> dict[str, tuple[int, ...]]:
@@ -2145,9 +2161,10 @@ def _fpnet_logits(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None
     if FPNET_CACHE is None:
         return compute(peaks, models)
     digest = hashlib.sha256()
-    for function in (_fpnet_peaks, _fpnet_merged, _fpnet_network, compute):
+    for function in (_fpnet_peaks, _fpnet_merged, _fpnet_network, _fpnet_mean, compute):
         digest.update(inspect.getsource(function).encode())
-    digest.update(repr((FPNET_MODELS, FPNET_CHECKPOINTS, FPNET_SPECTRA, FPNET_PEAKS, FPNET_ADDUCTS)).encode())
+    digest.update(repr((FPNET_MODELS, FPNET_CHECKPOINTS, FPNET_EXTRA, FPNET_EXTRA_WEIGHT, FPNET_SPECTRA, FPNET_PEAKS,
+                        FPNET_ADDUCTS)).encode())
     path = FPNET_CACHE / f"{digest.hexdigest()}.pickle"
     stored = pickle.loads(path.read_bytes()) if path.is_file() else {}
     every = tuple(range(len(FPNET_CHECKPOINTS)))
@@ -2195,7 +2212,7 @@ def _fpnet_computed(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | No
         owners.append(molecule_id)
     every = tuple(range(len(networks)))
     read_by = [(models or {}).get(owner, every) for owner in owners]
-    outputs = [[] for _ in queries]  # each query's logits from each model reading it
+    outputs = [[] for _ in queries]  # each query's (model, logits) from each model reading it
     with torch.no_grad():
         for index, network in enumerate(networks):
             chosen = [query for query, chosen_models in enumerate(read_by) if index in chosen_models]
@@ -2215,10 +2232,10 @@ def _fpnet_computed(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | No
                 device = next(network.parameters()).device
                 predicted = network(*(tensor.to(device) for tensor in inputs)).float().cpu().numpy()
                 for query, row in zip(chosen[start:start + 64], predicted):
-                    outputs[query].append(row)
+                    outputs[query].append((index, row))
     logits = {}
     for molecule_id, rows in zip(owners, outputs):
-        logits.setdefault(molecule_id, []).append(np.mean(rows, axis=0))
+        logits.setdefault(molecule_id, []).append(_fpnet_mean(rows))
     return {molecule_id: np.mean(rows, axis=0) for molecule_id, rows in logits.items()}
 
 
@@ -2263,7 +2280,7 @@ def _fpnet_viewed(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None
             owners.append((molecule_id, number, single))
     every = tuple(range(len(networks)))
     read_by = [(models or {}).get(molecule_id, every) for molecule_id, _, _ in owners]
-    outputs = [[] for _ in queries]  # each query's logits from each model reading it
+    outputs = [[] for _ in queries]  # each query's (model, logits) from each model reading it
     with torch.no_grad():
         for index, network in enumerate(networks):
             chosen = [query for query, chosen_models in enumerate(read_by) if index in chosen_models]
@@ -2283,10 +2300,10 @@ def _fpnet_viewed(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None
                 device = next(network.parameters()).device
                 predicted = network(*(tensor.to(device) for tensor in inputs)).float().cpu().numpy()
                 for query, row in zip(chosen[start:start + 64], predicted):
-                    outputs[query].append(row)
+                    outputs[query].append((index, row))
     views = {}  # each polarity group's merged and single views' logits, each the mean of its models'
     for (molecule_id, number, single), rows in zip(owners, outputs):
-        views.setdefault((molecule_id, number), ([], []))[single].append(np.mean(rows, axis=0))
+        views.setdefault((molecule_id, number), ([], []))[single].append(_fpnet_mean(rows))
     logits = {}
     for (molecule_id, _), (merged, singles) in views.items():
         logits.setdefault(molecule_id, []).append(
@@ -3680,11 +3697,12 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     """
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
-    global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, FPNET_FRAGMENT_UNTIL, METRIC_DISTINCT, PUBCHEM_FPNET_UNTIL, \
-        _QUERY_PEAKS
+    global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, FPNET_EXTRA, FPNET_FRAGMENT_UNTIL, METRIC_DISTINCT, \
+        PUBCHEM_FPNET_UNTIL, _QUERY_PEAKS
     ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     FPNET_CACHE = data_dir.parent / "cache" / "fpnet"
     METRIC_DISTINCT = False  # monotone by construction, and minutes of tautomer canonicalization here
+    FPNET_EXTRA = ()  # FPNET_EXTRA's FPNets were trained on every train molecule, so they would read answers they saw
     PUBCHEM_FPNET_UNTIL = None  # every split's molecules get the tier's list, however long validation runs
     FPNET_FRAGMENT_UNTIL = None  # and their pool lists' fragment scores
     if CANDIDATE_DUMP and VALIDATION_PROCESSES > 1:

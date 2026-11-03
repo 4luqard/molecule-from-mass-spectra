@@ -15,18 +15,22 @@
 #   DATA_DIR  Target directory (default: <repo>/data/raw).
 #   KERNEL_DIR  Staged notebook directory (default: <repo>/build/kernel).
 #   RANKER_DIR  Selected policy/model directory (default: DATA_DIR/../cache/reranker).
+#   MESSAGE  The submission's description (default: main.py's latest commit), for a candidate not yet committed.
+#   KERNEL  The notebook to push (default: turhantas/casmi26-mass-shortlist-baseline); another lets a candidate's
+#     check run overlap the previous candidate's.
 # --stage-only builds the offline notebook without downloading or submitting.
 
 set -euo pipefail
 
 readonly COMPETITION="enveda-CASMI26-molecule-id-mass-spectra"
-readonly KERNEL="turhantas/casmi26-mass-shortlist-baseline"
+readonly KERNEL="${KERNEL:-turhantas/casmi26-mass-shortlist-baseline}"  # a candidate may run under a kernel of its own
 readonly RDKIT_WHEELS="metric/rdkit-2026-3-3-wheel"  # the competition metric's RDKit, for Kaggle's image lacks it
 readonly PUBCHEM="dmitriigluzdov/casmi26-pubchem-popularity-prior"  # the PubChem structures main._documented guesses
 readonly FPNET_MODEL="dmitriigluzdov/casmi26-fold-safe-fpnet"  # main._fingerprinted's FPNet
 readonly FPNET_POOL="ahmedberatozer/casmi26-v2-pool"  # the structures and fingerprints it ranks
 readonly POOL_RANKER="turhantas/casmi26-pool-ranker"  # main._pool_ranker's LightGBM ranker of them (private)
 readonly ANALOG_LIBRARY="turhantas/casmi26-analog-library"  # main._analog_library's cut train spectra (private)
+readonly FPNET_FULL="ahmedberatozer/casmi26-fpnet-full1"  # main.FPNET_EXTRA's FPNet, trained on all of train
 readonly POLL_SECONDS=15
 readonly STATUS_FAILURES=10  # consecutive failed status checks (no answer from Kaggle) after which the wait gives up
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -163,7 +167,7 @@ PYTHON
   "enable_gpu": true,
   "enable_internet": false,
   "dataset_sources": ["${RDKIT_WHEELS}", "${PUBCHEM}", "${FPNET_MODEL}", "${FPNET_POOL}", "${POOL_RANKER}",
-                      "${ANALOG_LIBRARY}"],
+                      "${ANALOG_LIBRARY}", "${FPNET_FULL}"],
   "competition_sources": ["${COMPETITION}"]
 }
 JSON
@@ -236,7 +240,7 @@ main() {
     return 1
   fi
   kaggle competitions submit "${COMPETITION}" --kernel "${KERNEL}" --version "${version}" \
-    --file submission.csv --message "$(git -C "${REPO_ROOT}" log -1 --format='%h %s' -- main.py)"
+    --file submission.csv --message "${MESSAGE:-$(git -C "${REPO_ROOT}" log -1 --format='%h %s' -- main.py)}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
