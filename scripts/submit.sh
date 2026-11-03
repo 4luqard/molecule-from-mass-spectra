@@ -32,6 +32,11 @@ readonly POOL_RANKER="turhantas/casmi26-pool-ranker"  # main._pool_ranker's Ligh
 readonly ANALOG_LIBRARY="turhantas/casmi26-analog-library"  # main._analog_library's cut train spectra (private)
 readonly FPNET_FULL="ahmedberatozer/casmi26-fpnet-full1"  # main.FPNET_EXTRA's FPNet, trained on all of train
 readonly SPEC2MOL="dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets"  # main.SPEC2MOL's model
+readonly ICEBERG="ahmedberatozer/casmi26-iceberg"  # main.SIMULATORS' first forward model and its runner
+readonly GLACIER="ahmedberatozer/casmi26-glacier"  # and its second
+# The image the notebook runs on, pinned: the simulators' runners install an RDKit built for its Python 3.12, which
+# Kaggle's latest image (Python 3.13) cannot install; the public pipelines pin the same one.
+readonly DOCKER_IMAGE="gcr.io/kaggle-private-byod/python@sha256:37c64f7dd9c54116ecd1bcc88817c5469b88387388fade02bfa8bf3fc647d461"
 readonly POLL_SECONDS=15
 readonly STATUS_FAILURES=10  # consecutive failed status checks (no answer from Kaggle) after which the wait gives up
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -168,7 +173,9 @@ PYTHON
   "enable_gpu": true,
   "enable_internet": false,
   "dataset_sources": ["${RDKIT_WHEELS}", "${PUBCHEM}", "${FPNET_MODEL}", "${FPNET_POOL}", "${POOL_RANKER}",
-                      "${ANALOG_LIBRARY}", "${FPNET_FULL}", "${SPEC2MOL}"],
+                      "${ANALOG_LIBRARY}", "${FPNET_FULL}", "${SPEC2MOL}", "${ICEBERG}", "${GLACIER}"],
+  "docker_image": "${DOCKER_IMAGE}",
+  "docker_image_pinning_type": "original",
   "competition_sources": ["${COMPETITION}"]
 }
 JSON

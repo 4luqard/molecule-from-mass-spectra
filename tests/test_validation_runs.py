@@ -142,7 +142,7 @@ def test_validate_saves_every_split(tmp_path, monkeypatch, processes):
     monkeypatch.setattr(main, "FITTED_RANKER", False)
     monkeypatch.setattr(main, "VALIDATION_PROCESSES", processes)
     for name in ("ANALOG_CACHE", "CANDIDATES", "FPNET_CACHE", "FPNET_EXTRA", "FPNET_FRAGMENT_UNTIL", "METRIC_DISTINCT",
-                 "PUBCHEM_FPNET_UNTIL", "SPEC2MOL_POOL", "SPEC2MOL_TIER", "_QUERY_PEAKS"):
+                 "PUBCHEM_FPNET_UNTIL", "SIMULATORS", "SPEC2MOL_POOL", "SPEC2MOL_TIER", "_QUERY_PEAKS"):
         monkeypatch.setattr(main, name, getattr(main, name))  # _validate sets them for itself; later tests keep theirs
     monkeypatch.setattr(main, "_train_vectors", lambda data_dir: None)
     monkeypatch.setattr(main, "_cached_train_sources", lambda data_dir, train: sources)

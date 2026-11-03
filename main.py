@@ -90,10 +90,12 @@ except importlib.metadata.PackageNotFoundError:
 if _rdkit_version not in ("2026.3.3", "2026.03.3"):
     if not Path("/kaggle/input").is_dir():
         raise ImportError("Install requirements.txt: ranking requires the metric's rdkit==2026.3.3")
-    # Install before importing RDKit; an incompatible preinstalled wheel also needs replacing.
+    # Install before importing RDKit; an incompatible preinstalled wheel also needs replacing. The wheel is looked for
+    # by this interpreter's tag, as a pinned image may run another Python than Kaggle's latest (SIMULATORS need 3.12).
+    _wheel = f"rdkit-2026.3.3-cp{sys.version_info.major}{sys.version_info.minor}-*.whl"
     subprocess.run([
         sys.executable, "-m", "pip", "install", "--no-deps", "--no-index", "--force-reinstall",
-        f"--find-links={next(Path('/kaggle/input').rglob('rdkit-*.whl')).parent}", "rdkit==2026.3.3",
+        f"--find-links={next(Path('/kaggle/input').rglob(_wheel)).parent}", "rdkit==2026.3.3",
     ], check=True)
     importlib.invalidate_caches()
 import rdkit
@@ -311,6 +313,22 @@ FRAGMENT_WINDOW = 40  # fused guesses a molecule's fragment re-rank reorders, an
 METRIC_DISTINCT = True  # drop a test guess the metric reads as an earlier one (_metric_identity), filling the list
 # from deeper fused guesses: monotone, no molecule's first hit can move down. Off in validation, where its RDKit
 # tautomer canonicalization of ~40 guesses a molecule would cost minutes
+SIMULATORS = (  # forward models predicting a candidate's spectra at each of a molecule's covered conditions, run by
+    # Ahmed Berat Özer's runners in a subprocess with their own RDKit 2025.03.6 (ICEBERG, then GLACIER: the Coley
+    # group's ms-pred, MassSpecGym checkpoints): (owner, dataset, runner, weight, budget in s, whether it takes the
+    # first's wheels). A candidate's score, the mean entropy similarity of its predicted spectra to the molecule's
+    # SIMULATED_ADDUCTS spectra, reorders a formula's members in _fragment_reranked, as on the public board, where they
+    # added +0.025 (with ICEBERG's engine) and +0.007; () simulates nothing
+    ("ahmedberatozer", "casmi26-iceberg", "ice_runner.py", 0.5, 5400.0, False),
+    ("ahmedberatozer", "casmi26-glacier", "gl_runner.py", 0.5, 4000.0, True),
+)
+SIMULATED_ADDUCTS = ("[M+H]+", "[M+Na]+")  # positive-mode adducts the simulators predict; other spectra are not sent
+SIMULATOR_COLUMNS = ["instrument_type", "collision_energy_orig", "collision_energy_orig_units"]  # what they read too
+SIMULATOR_SITE = Path("/tmp/simulators")  # where the runners install their wheels and keep their input and output
+SIMULATOR_SMOKE = 16  # molecules simulated when the test is the visible placeholder, so that a commit run ends in
+# minutes; the scoring rerun on the hidden test simulates every molecule
+SIMULATED_MOLECULES: int | None = None  # molecules _simulated sends, in window order; None sends all (_submit sets it)
+PLACEHOLDER = "654e030e4173780e945252b4a5adf70b"  # md5 of the visible placeholder test's sorted spectrum ids
 FRAGMENT_SPECTRA = 8  # most spectra of a molecule its fragment scores are the mean over
 FRAGMENT_TOLERANCE = 0.005  # Da a peak's m/z, less its carrier and hydrogen shift, may be from a fragment's mass
 FRAGMENT_H_SHIFTS = (-2, -1, 0, 1, 2, 3)  # hydrogens a fragment ion may hold beyond (+) or short of (-) its piece's
@@ -1260,9 +1278,12 @@ def _legacy_guesses(
         documented = _documented(spectra, library_keys=library_keys, matched=matched, supporters=supporters)
         if fingerprinting:
             pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched, spec2mol) if PUBCHEM_FPNET else {}
-            documented = {molecule_id: _fragment_reranked(
-                _fused_scored(found, fingerprinted.get(molecule_id, []), pubchem.get(molecule_id), FRAGMENT_WINDOW),
-                measured.get(molecule_id, [])) for molecule_id, found in documented.items()}
+            windows = {molecule_id: _fused_scored(found, fingerprinted.get(molecule_id, []), pubchem.get(molecule_id),
+                                                  FRAGMENT_WINDOW) for molecule_id, found in documented.items()}
+            simulated = _simulated(windows, peaks) if SIMULATORS else {}
+            documented = {molecule_id: _fragment_reranked(window, measured.get(molecule_id, []),
+                                                          simulated.get(molecule_id))
+                          for molecule_id, window in windows.items()}
             if FRAGMENT_RERANK:
                 _stage(f"Reranked {len(documented):,} molecules' formula groups by fragments")
             documented = {molecule_id: _metric_distinct(found) if METRIC_DISTINCT else found[:TOP_K]
@@ -3260,11 +3281,13 @@ def _fragment_scores(spectra: list[tuple[np.ndarray, np.ndarray, str, str]],
     return scores
 
 
-def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple[np.ndarray, np.ndarray, str, str]]
-                       ) -> list[tuple[str, str]]:
+def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple[np.ndarray, np.ndarray, str, str]],
+                       simulated: list[dict[str, float]] | None = None) -> list[tuple[str, str]]:
     """A molecule's fused guesses with each molecular formula's members reordered within the slots it holds, by their
     fused score standardized over the guesses plus FRAGMENT_RERANK times their _fragment_scores standardized over
-    those RDKit reads (an unread one adds nothing).
+    those RDKit reads (an unread one adds nothing), and, for a formula at least two of whose members a simulator
+    scores, by that weight standardized within the formula plus each SIMULATORS weight times its scores so
+    standardized (_formula_z), as the public pipelines fuse ICEBERG and GLACIER.
 
     Moving only within a formula's own slots, a structure never passes one of another formula: the re-rank weighs
     isomers' fragments, which FPNet's fingerprints and documentation do not tell apart.
@@ -3272,24 +3295,136 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
     Args:
         scored: The fused guesses as SMILES, InChIKey14 and fused score, best first.
         spectra: The molecule's spectra as _fragment_scores takes them.
+        simulated: Each SIMULATORS model's scores of the molecule's candidates by SMILES; None or empty dicts
+            reorder by the fragment score alone.
     """
-    if not FRAGMENT_RERANK or len(scored) < 2:
+    simulated = [scores for scores in simulated or [] if scores]
+    if not (FRAGMENT_RERANK or simulated) or len(scored) < 2:
         return [(smiles, key) for smiles, key, _ in scored]
     fused = np.array([score for _, _, score in scored], dtype=float)
-    fragments = np.array([np.nan if value is None else value
-                          for value in _fragment_scores(spectra, [smiles for smiles, _, _ in scored])], dtype=float)
-    known = np.isfinite(fragments)
     standard = lambda values: (values - values.mean()) / max(float(values.std()), 1e-9)
     weight = standard(fused)
-    if known.sum() > 1:
-        weight[known] += FRAGMENT_RERANK * standard(fragments[known])
+    if FRAGMENT_RERANK:
+        fragments = np.array([np.nan if value is None else value for value in
+                              _fragment_scores(spectra, [smiles for smiles, _, _ in scored])], dtype=float)
+        known = np.isfinite(fragments)
+        if known.sum() > 1:
+            weight[known] += FRAGMENT_RERANK * standard(fragments[known])
     formulas = [_formula(smiles) for smiles, _, _ in scored]
     order = list(range(len(scored)))
     for formula in set(formulas) - {None}:
         slots = [index for index, found in enumerate(formulas) if found == formula]
-        for slot, index in zip(slots, sorted(slots, key=lambda index: -weight[index])):
+        rank = dict(zip(slots, weight[slots]))
+        columns = [np.array([scores.get(scored[index][0], np.nan) for index in slots], dtype=float)
+                   for scores in simulated]
+        columns = [(column, model[3]) for column, model in zip(columns, SIMULATORS) if np.isfinite(column).sum() > 1]
+        if len(slots) > 1 and columns:
+            final = _formula_z(weight[slots]) + sum(model_weight * _formula_z(column) for column, model_weight in columns)
+            rank = dict(zip(slots, np.round(final / 1e-9)))  # float noise must not break a tie two terms make
+        for slot, index in zip(slots, sorted(slots, key=lambda index: -rank[index])):
             order[slot] = index
     return [(scored[index][0], scored[index][1]) for index in order]
+
+
+def _formula_z(values: np.ndarray) -> np.ndarray:
+    """Values standardized over a formula's members that have one, by their sample deviation (pandas' std), as the
+    public simulator fusion does; a member without one, or all of a formula with fewer than two or no spread, 0."""
+    known = np.isfinite(values)
+    z = np.zeros(len(values))
+    if known.sum() > 1:
+        spread = float(np.std(values[known], ddof=1))
+        if spread > 0:
+            z[known] = (values[known] - values[known].mean()) / spread
+    return z
+
+
+def _isomers(window: list[tuple[str, str, float]]) -> list[str]:
+    """The SMILES of a molecule's window whose formula another member shares, in window order: only they can be
+    reordered by simulator scores."""
+    formulas = [_formula(smiles) for smiles, _, _ in window]
+    counts = {formula: formulas.count(formula) for formula in set(formulas) - {None}}
+    return list(dict.fromkeys(smiles for (smiles, _, _), formula in zip(window, formulas)
+                              if counts.get(formula, 0) > 1))
+
+
+def _simulator_items(peaks: pd.DataFrame, candidates: dict[str, list[str]]) -> list[dict]:
+    """The runners' input: for each molecule of `candidates`, in its order, its SIMULATED_ADDUCTS spectra in
+    positive mode (`peaks`, with "molecule_id", FPNET_COLUMNS and, if read, SIMULATOR_COLUMNS) and its candidates."""
+    floats = lambda values: None if values is None else [float(value) for value in values]
+    text = lambda value: None if value is None or (isinstance(value, float) and np.isnan(value)) else str(value)
+    covered = peaks[(peaks["ionization_mode"].astype(str) == "positive")
+                    & peaks["adduct"].astype(str).isin(SIMULATED_ADDUCTS)]
+    spectra = {}
+    for row in covered.itertuples(index=False):  # SIMULATOR_COLUMNS are optional, as for the runners: None if absent
+        spectra.setdefault(str(row.molecule_id), []).append(dict(
+            mz=floats(row.ms2_mzs) or [], it=floats(row.ms2_normalized_intensities) or [],
+            prec=float(row.precursor_mz), adduct=str(row.adduct), mode="positive",
+            instrument=text(getattr(row, "instrument_type", None)), ce_ev=floats(row.collision_energy_ev),
+            ce_orig=text(getattr(row, "collision_energy_orig", None)),
+            ce_units=text(getattr(row, "collision_energy_orig_units", None))))
+    return [dict(mid=molecule_id, spectra=spectra.get(molecule_id, []), cands=list(found))
+            for molecule_id, found in candidates.items()]
+
+
+def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataFrame
+               ) -> dict[str, list[dict[str, float]]]:
+    """Each SIMULATORS model's scores of the _isomers of each molecule's window, by molecule then model, of the first
+    SIMULATED_MOLECULES molecules holding isomers and covered spectra (all when None).
+
+    Each runner runs in a subprocess, which installs its RDKit and model
+    dependencies offline into SIMULATOR_SITE, stops itself at its budget and
+    leaves a molecule it did not reach, or any failure, without scores: the
+    re-rank then keeps the fragment order there. Its status and counts are
+    logged, so that a run's log shows whether the simulators scored.
+    """
+    candidates = {molecule_id: _isomers(window) for molecule_id, window in windows.items()}
+    items = [item for item in _simulator_items(peaks, {key: found for key, found in candidates.items() if found})
+             if item["spectra"]][:SIMULATED_MOLECULES]
+    if not items or not SIMULATORS:
+        return {}
+    import torch
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda":
+        torch.cuda.empty_cache()  # the runners need several GB of the GPU's memory
+    SIMULATOR_SITE.mkdir(parents=True, exist_ok=True)
+    (SIMULATOR_SITE / "items.json").write_text(json.dumps(items))
+    scores = {}
+    for number, (owner, slug, runner, _, budget, wheels) in enumerate(SIMULATORS):
+        output = SIMULATOR_SITE / f"{Path(runner).stem}.json"
+        output.unlink(missing_ok=True)
+        directory = _dataset_dir(owner, slug)
+        command = [sys.executable, str(directory / runner), str(directory), str(SIMULATOR_SITE / "items.json"),
+                   str(output), "--device", device, "--budget", str(budget), "--site", str(SIMULATOR_SITE / "site")]
+        if wheels:
+            command += ["--wheels", str(_dataset_dir(*SIMULATORS[0][:2]) / "wheels")]
+        _stage(f"Simulating {sum(len(item['cands']) for item in items):,} isomers of {len(items):,} molecules by "
+               f"{slug}, within {budget:.0f} s")
+        try:
+            run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 timeout=budget + 600)
+            print(run.stdout[-3000:], flush=True)
+        except subprocess.TimeoutExpired:
+            _stage(f"{runner} outlived its budget by 600 s and was stopped")
+        found = json.loads(output.read_text()) if output.is_file() else {}
+        meta = Path(f"{output}.meta.json")
+        if meta.is_file():
+            meta = json.loads(meta.read_text())
+            _stage(f"{runner}: " + ", ".join(f"{name} {meta.get(name)}" for name in (
+                "status", "n_mols", "n_mols_covered", "n_mols_scored", "n_cands", "n_scored", "seconds", "device",
+                "rdkit")) + (f"; errors {meta['errors'][:3]}" if meta.get("errors") else ""))
+        for molecule_id, by_smiles in found.items():
+            scores.setdefault(molecule_id, [{} for _ in SIMULATORS])[number] = {
+                smiles: float(value) for smiles, value in by_smiles.items() if value is not None}
+    return scores
+
+
+def _placeholder(data_dir: Path) -> bool:
+    """Whether the test in `data_dir` is the visible placeholder, which commit runs read, rather than the hidden
+    test of the scoring rerun: its spectrum ids, sorted and joined by commas, have PLACEHOLDER as their md5."""
+    if os.environ.get("KAGGLE_IS_COMPETITION_RERUN"):
+        return False
+    ids = pd.read_parquet(data_dir / "test.parquet", columns=["spectrum_id"])["spectrum_id"].astype(str)
+    return hashlib.md5(",".join(sorted(ids)).encode()).hexdigest() == PLACEHOLDER
 
 
 _TAUTOMERS = None  # RDKit's tautomer enumerator, made once per process for _metric_identity
@@ -3358,7 +3493,13 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
         with ChemistryCache(chemistry_directory / "chemistry.sqlite") as chemistry_cache:
             guesses = _configured_guesses(train, train, test, queries, row_vectors, policy, model, chemistry_cache)
     else:
-        peaks = pd.read_parquet(data_dir / "test.parquet", columns=["molecule_id", *FPNET_COLUMNS]) if FPNET else None
+        peaks = pd.read_parquet(data_dir / "test.parquet", columns=["molecule_id", *FPNET_COLUMNS, *SIMULATOR_COLUMNS]) \
+            if FPNET else None
+        global SIMULATED_MOLECULES
+        SIMULATED_MOLECULES = SIMULATOR_SMOKE if _placeholder(data_dir) else None
+        _stage(f"Simulating {'every' if SIMULATED_MOLECULES is None else SIMULATED_MOLECULES} molecule"
+               f"{'' if SIMULATED_MOLECULES == 1 else 's'}: the test is "
+               f"{'the visible placeholder' if SIMULATED_MOLECULES is not None else 'hidden'}")
         guesses = _legacy_guesses(train, train, test, queries, row_vectors, novel, peaks)
     _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
@@ -3858,11 +3999,12 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
     global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, FPNET_EXTRA, FPNET_FRAGMENT_UNTIL, METRIC_DISTINCT, \
-        PUBCHEM_FPNET_UNTIL, SPEC2MOL_POOL, SPEC2MOL_TIER, _QUERY_PEAKS
+        PUBCHEM_FPNET_UNTIL, SIMULATORS, SPEC2MOL_POOL, SPEC2MOL_TIER, _QUERY_PEAKS
     ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     FPNET_CACHE = data_dir.parent / "cache" / "fpnet"
     METRIC_DISTINCT = False  # monotone by construction, and minutes of tautomer canonicalization here
     FPNET_EXTRA = ()  # FPNET_EXTRA's FPNets were trained on every train molecule, so they would read answers they saw
+    SIMULATORS = ()  # hours of a GPU for every split
     if not VALIDATION_SPLITS or not set(VALIDATION_SPLITS.split("|")) <= {TEST_LIKE_SPLIT, TEST_LIKE_NOVEL_SPLIT}:
         SPEC2MOL_POOL = SPEC2MOL_TIER = 0.0  # SPEC2MOL was trained on 95% of train's structures, the panel's held out
     PUBCHEM_FPNET_UNTIL = None  # every split's molecules get the tier's list, however long validation runs
