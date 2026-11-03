@@ -36,6 +36,7 @@ def test_the_pool_list_is_ranked_before_the_documented_list_and_the_tier_after(m
         pytest.skip(f"FPNet's checkpoints are not in {models}")
     monkeypatch.setattr(main, "PUBCHEM", True)
     monkeypatch.setattr(main, "FPNET", True)
+    monkeypatch.setattr(main, "SIMULATORS", ())  # their runners install a Python 3.12 RDKit: Kaggle's notebooks only
     order = []
     for stage, name in STAGES.items():  # each stage's own function, noting when it is called
         function = getattr(main, name)
