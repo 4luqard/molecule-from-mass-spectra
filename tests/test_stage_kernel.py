@@ -61,7 +61,8 @@ def test_stages_all_local_modules_without_a_selected_policy(tmp_path):
     assert metadata["dataset_sources"] == [
         "metric/rdkit-2026-3-3-wheel", "dmitriigluzdov/casmi26-pubchem-popularity-prior",
         "dmitriigluzdov/casmi26-fold-safe-fpnet", "ahmedberatozer/casmi26-v2-pool", "turhantas/casmi26-pool-ranker",
-        "turhantas/casmi26-analog-library", "ahmedberatozer/casmi26-fpnet-full1"]
+        "turhantas/casmi26-analog-library", "ahmedberatozer/casmi26-fpnet-full1",
+        "dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets"]
     assert metadata["competition_sources"] == ["enveda-CASMI26-molecule-id-mass-spectra"]
 
 
