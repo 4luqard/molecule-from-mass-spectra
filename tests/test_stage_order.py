@@ -54,7 +54,9 @@ def test_the_pool_list_is_ranked_before_the_documented_list_and_the_tier_after(m
     assert len(guesses["m_0"]) == main.TOP_K
 
 
-def test_the_fragment_guard_leaves_the_documented_read_time_within_15_minutes():
-    """Past FPNET_FRAGMENT_UNTIL, the slowest documented read seen (315 s, version 42) and the fusion, dedupe and the
-    notebook's own overhead (~105 s on the slowest machines) still end within 15 minutes"""
-    assert main.FPNET_FRAGMENT_UNTIL + 315 + 105 <= 15 * 60
+def test_no_stage_is_cut_by_the_clock():
+    """Every molecule gets every stage, however slow the machine: a guard that fires makes the scored rerun depend on
+    the machine it lands on (the same ranking code scored 0.302 and 0.319), and the competition allows 9 hours"""
+    guards = ("ANALOG_MODIFIED_UNTIL", "ANALOG_SEARCH_UNTIL", "FPNET_FRAGMENT_UNTIL", "PUBCHEM_DOCUMENTED_UNTIL",
+              "PUBCHEM_FPNET_UNTIL")
+    assert {guard: getattr(main, guard) for guard in guards} == dict.fromkeys(guards)

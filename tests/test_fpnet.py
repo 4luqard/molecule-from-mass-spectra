@@ -257,11 +257,37 @@ def test_cached_logits_cover_every_scored_molecule(apigenin, structures, tmp_pat
 
 
 def test_the_ensemble_reads_the_mean_of_its_models_logits(apigenin):
-    """Unless told otherwise, a molecule's logits are the mean of every model's"""
+    """A molecule read by the fold-safe models gets the mean of their logits"""
     _, peaks = apigenin
     alone = [main._fpnet_logits(peaks, {"m_0": (model,)})["m_0"] for model in range(len(main.FPNET_CHECKPOINTS))]
-    assert main._fpnet_logits(peaks)["m_0"] == pytest.approx(np.mean(alone, axis=0), abs=1e-4)
+    every = tuple(range(len(main.FPNET_CHECKPOINTS)))
+    assert main._fpnet_logits(peaks, {"m_0": every})["m_0"] == pytest.approx(np.mean(alone, axis=0), abs=1e-4)
     assert not np.allclose(alone[0], alone[1])
+
+
+def test_extra_models_weigh_their_share_of_a_query_s_logits(monkeypatch):
+    """A query read by fold-safe models and an extra one takes 1 - FPNET_EXTRA_WEIGHT of the former's mean and
+    FPNET_EXTRA_WEIGHT of the latter's; a query read by either kind alone, that kind's mean"""
+    monkeypatch.setattr(main, "FPNET_EXTRA_WEIGHT", 0.25)
+    first = len(main.FPNET_CHECKPOINTS)
+    rows = [(0, np.array([1.0, 0.0])), (1, np.array([3.0, 0.0])), (first, np.array([0.0, 4.0]))]
+    assert main._fpnet_mean(rows) == pytest.approx([1.5, 1.0])
+    assert main._fpnet_mean(rows[:2]) == pytest.approx([2.0, 0.0])
+    assert main._fpnet_mean(rows[2:]) == pytest.approx([0.0, 4.0])
+
+
+def test_a_test_molecule_reads_the_fold_safe_mean_and_full1_weighed(apigenin):
+    """Unless told otherwise, a molecule's logits weigh the fold-safe models' mean and full1's by
+    FPNET_EXTRA_WEIGHT; full1 reads apigenin much as the ensemble does, so it predicts the same fingerprint bits"""
+    if not all((EXTERNAL / slug / name).is_file() for _, slug, name in main.FPNET_EXTRA):
+        pytest.skip(f"FPNET_EXTRA's checkpoints are not in {EXTERNAL}")
+    _, peaks = apigenin
+    first = len(main.FPNET_CHECKPOINTS)
+    own = main._fpnet_logits(peaks, {"m_0": tuple(range(first))})["m_0"]
+    extra = main._fpnet_logits(peaks, {"m_0": tuple(range(first, first + len(main.FPNET_EXTRA)))})["m_0"]
+    weight = main.FPNET_EXTRA_WEIGHT
+    assert main._fpnet_logits(peaks)["m_0"] == pytest.approx((1 - weight) * own + weight * extra, abs=1e-4)
+    assert np.corrcoef(own, extra)[0, 1] > 0.5
 
 
 def test_cached_logits_are_the_logits_and_are_read_back(apigenin, tmp_path, monkeypatch):
