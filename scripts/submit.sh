@@ -31,6 +31,7 @@ readonly FPNET_POOL="ahmedberatozer/casmi26-v2-pool"  # the structures and finge
 readonly POOL_RANKER="turhantas/casmi26-pool-ranker"  # main._pool_ranker's LightGBM ranker of them (private)
 readonly ANALOG_LIBRARY="turhantas/casmi26-analog-library"  # main._analog_library's cut train spectra (private)
 readonly FPNET_FULL="ahmedberatozer/casmi26-fpnet-full1"  # main.FPNET_EXTRA's FPNet, trained on all of train
+readonly SPEC2MOL="dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets"  # main.SPEC2MOL's model
 readonly POLL_SECONDS=15
 readonly STATUS_FAILURES=10  # consecutive failed status checks (no answer from Kaggle) after which the wait gives up
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -167,7 +168,7 @@ PYTHON
   "enable_gpu": true,
   "enable_internet": false,
   "dataset_sources": ["${RDKIT_WHEELS}", "${PUBCHEM}", "${FPNET_MODEL}", "${FPNET_POOL}", "${POOL_RANKER}",
-                      "${ANALOG_LIBRARY}", "${FPNET_FULL}"],
+                      "${ANALOG_LIBRARY}", "${FPNET_FULL}", "${SPEC2MOL}"],
   "competition_sources": ["${COMPETITION}"]
 }
 JSON

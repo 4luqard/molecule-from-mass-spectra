@@ -268,6 +268,19 @@ FPNET_EXTRA: tuple = (("ahmedberatozer", "casmi26-fpnet-full1", "fpnet_full1.pt"
 # () in validation, where it would read answers it saw
 FPNET_EXTRA_WEIGHT = 0.5  # share of a molecule's logits from the FPNET_EXTRA models' mean, the rest from the mean of the
 # FPNET_CHECKPOINTS models reading it
+SPEC2MOL = ("dmitriigluzdov", "casmi26-attributed-v4g-reproduction-assets", "casmi26-spec2mol/spec2mol.pt")  # Dmitrii
+# Gluzdov's spectrum-structure model (_spec2mol_network): a transformer embeds each spectrum, a network a structure's
+# FPNet fingerprint bits, trained contrastively against up to 32 PubChem structures within 10 ppm of each answer, the
+# test's decoys, so it scores pool and tier structures from the bits they store
+SPEC2MOL_BITS = 10226  # fingerprint bits it reads, FPNet's
+SPEC2MOL_PEAKS = 64  # most intense peaks of a spectrum it reads; fewer than 3 and the spectrum is not read
+SPEC2MOL_ADDUCTS = ("[M+H]+", "[M-H]-", "[M+Na]+", "[M+K]+", "[M+NH4]+", "[M+Cl]-", "[M+FA-H]-", "[M+H-H2O]+",
+                    "[M+2H]2+", "[M-2H]2-")  # the adducts it embeds, from 1; any other is 0
+SPEC2MOL_POOL = 0.7  # weight of a pool structure's _spec2mol_scores standardized over the structures FPNET_LEARNED
+# scores, added to their learned score as FPNET_SUPPORT's and FPNET_FRAGMENT's terms are; 0 adds none
+SPEC2MOL_TIER = 1.0  # weight of a PubChem tier structure's _spec2mol_scores standardized over its window's
+# SPEC2MOL_TIER_ROWS best, added to their f.z standardized over the best 60; 0 adds none
+SPEC2MOL_TIER_ROWS = 300  # best tier structures of a window by f.z and documentation that it rescores
 FPNET_FOLDS = ("dmitriigluzdov", "casmi26-identity-disjoint-validation-folds", "structures.parquet")  # each train
 # structure's identity fold (fold_identity)
 FPNET_POOL = ("ahmedberatozer", "casmi26-v2-pool")  # 710,701 COCONUT and train structures sorted by mass, with the
@@ -1234,6 +1247,7 @@ def _legacy_guesses(
             # and reading the documented list, unguarded, took 45-315 s on Kaggle's machines; the tier, cut at
             # PUBCHEM_FPNET_UNTIL, still comes last, so a slow machine gives up the tier before the fragments
             logits = _fpnet_logits(peaks, models)
+            spec2mol = _spec2mol_queries(peaks) if SPEC2MOL_POOL or SPEC2MOL_TIER else None
             analogs = _spectral_analogs(peaks, queries, library.index.to_numpy()) if FPNET_SUPPORT else None
             measured = {molecule_id: [(mz, intensity, adduct, mode) for mz, intensity, adduct, mode in zip(
                 group["ms2_mzs"], group["ms2_normalized_intensities"], group["adduct"].astype(str),
@@ -1242,10 +1256,10 @@ def _legacy_guesses(
                 if FRAGMENT_RERANK or FPNET_FRAGMENT else {}
             fingerprinted = _fingerprinted(spectra, peaks, models, library_keys, matched,
                                            {molecule_id: scored for molecule_id, (_, scored) in made.items()}, logits,
-                                           analogs, measured)
+                                           analogs, measured, spec2mol)
         documented = _documented(spectra, library_keys=library_keys, matched=matched, supporters=supporters)
         if fingerprinting:
-            pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched) if PUBCHEM_FPNET else {}
+            pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched, spec2mol) if PUBCHEM_FPNET else {}
             documented = {molecule_id: _fragment_reranked(
                 _fused_scored(found, fingerprinted.get(molecule_id, []), pubchem.get(molecule_id), FRAGMENT_WINDOW),
                 measured.get(molecule_id, [])) for molecule_id, found in documented.items()}
@@ -2126,6 +2140,133 @@ def _fpnet_mean(rows: list[tuple[int, np.ndarray]]) -> np.ndarray:
     return (1 - FPNET_EXTRA_WEIGHT) * np.mean(own, axis=0) + FPNET_EXTRA_WEIGHT * np.mean(extra, axis=0)
 
 
+_SPEC2MOL = None  # SPEC2MOL's network, loaded once per process
+
+
+def _spec2mol_network(checkpoint: dict):
+    """SPEC2MOL's network as its TRAINING.md and spec2mol_model.py describe it, with a checkpoint's weights.
+
+    A spectrum's peaks (m/z / 1000, square-rooted relative intensity,
+    precursor less m/z / 1000, and sinusoids of m/z and loss at wavelengths
+    0.01 to 1,000) are embedded, a token of its precursor, collision energy
+    and polarity plus its adduct leads them through a transformer, and the
+    lead token is projected to a unit vector (and to fingerprint logits,
+    unused here); a structure's fingerprint bits pass a two-layer network to
+    a unit vector; a pair scores their cosine.
+    """
+    import torch
+    from torch import nn
+    from torch.nn import functional
+
+    settings = checkpoint["cfg"]
+
+    class Network(nn.Module):
+        def __init__(self, d, layers, heads, emb, dropout, nfreq):
+            super().__init__()
+            self.nfreq = nfreq
+            self.peak = nn.Linear(3 + 4 * nfreq, d)
+            self.meta = nn.Sequential(nn.Linear(4, d), nn.GELU(), nn.Linear(d, d))
+            self.adduct = nn.Embedding(16, d)
+            self.cls = nn.Parameter(torch.zeros(1, 1, d))
+            layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout, batch_first=True, norm_first=True)
+            self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
+            self.norm = nn.LayerNorm(d)
+            self.spec_proj = nn.Linear(d, emb)
+            self.fp_head = nn.Linear(d, SPEC2MOL_BITS)
+            self.mol = nn.Sequential(nn.Linear(SPEC2MOL_BITS, 1024), nn.GELU(), nn.Dropout(dropout), nn.Linear(1024, emb))
+            self.log_scale = nn.Parameter(torch.tensor(0.0))
+
+        def encode_spectra(self, peaks, counts, meta, adduct):
+            waves = torch.logspace(np.log10(0.01), np.log10(1000.0), self.nfreq, device=peaks.device)
+            angles = 2 * np.pi * torch.cat([peaks[..., 0:1] * 1000.0 / waves, peaks[..., 2:3] * 1000.0 / waves], -1)
+            x = self.peak(torch.cat([peaks, angles.sin(), angles.cos()], -1))
+            lead = self.cls.expand(len(x), -1, -1) + self.meta(meta)[:, None] + self.adduct(adduct)[:, None]
+            x = torch.cat([lead, x], 1)
+            pad = torch.arange(x.shape[1], device=x.device)[None] > counts[:, None]
+            return functional.normalize(self.spec_proj(self.norm(self.encoder(x, src_key_padding_mask=pad)[:, 0])), dim=-1)
+
+        def encode_molecules(self, bits):
+            return functional.normalize(self.mol(bits), dim=-1)
+
+    network = Network(**settings)
+    network.load_state_dict(checkpoint["model"])
+    return network.eval()
+
+
+def _spec2mol():
+    """SPEC2MOL's network on a GPU if there is one, else the CPU, loaded once per process (weights only)."""
+    global _SPEC2MOL
+    if _SPEC2MOL is None:
+        import torch
+        owner, slug, name = SPEC2MOL
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        checkpoint = torch.load(_dataset_dir(owner, slug) / name, map_location="cpu", weights_only=True)
+        _SPEC2MOL = _spec2mol_network(checkpoint).to(device)
+        _stage(f"Loaded {name} of {owner}/{slug} on the {device}")
+    return _SPEC2MOL
+
+
+def _spec2mol_spectrum(mz, intensities, precursor: float, adduct: str, mode: str, energy):
+    """One spectrum as SPEC2MOL reads it (its spec2mol_features.spectrum): its SPEC2MOL_PEAKS most intense usable peaks by
+    m/z, then its precursor, mean collision energy, whether it is known and its polarity, and its adduct's number;
+    None with fewer than 3 usable peaks."""
+    mz, intensities = np.asarray(mz, np.float64), np.asarray(intensities, np.float64)
+    keep = np.isfinite(mz) & np.isfinite(intensities) & (mz > 0) & (intensities > 0)
+    mz, intensities = mz[keep], intensities[keep]
+    if len(mz) < 3:
+        return None
+    top = np.argsort(-intensities, kind="stable")[:SPEC2MOL_PEAKS]
+    top = top[np.argsort(mz[top], kind="stable")]
+    mz, intensities = mz[top], intensities[top] / intensities[top].max()
+    peaks = np.zeros((SPEC2MOL_PEAKS, 3), np.float32)
+    peaks[:len(mz)] = np.stack([mz / 1000.0, np.sqrt(intensities), (float(precursor) - mz) / 1000.0], 1).astype(
+        np.float16)  # as it was trained, from float16 arrays
+    energies = np.atleast_1d(np.asarray(energy, dtype=float)) if energy is not None else np.zeros(0)
+    energies = energies[np.isfinite(energies)]
+    meta = np.array((float(precursor) / 1000.0, np.clip(energies.mean(), 0, 500) / 100.0 if len(energies) else 0.0,
+                     float(len(energies) > 0), 1.0 if str(mode).lower().startswith("pos") else -1.0), np.float32)
+    return peaks, len(mz), meta, SPEC2MOL_ADDUCTS.index(adduct) + 1 if adduct in SPEC2MOL_ADDUCTS else 0
+
+
+def _spec2mol_queries(peaks: pd.DataFrame) -> dict[str, np.ndarray]:
+    """Each molecule's SPEC2MOL query: the mean of its read spectra's unit embeddings (`peaks`, with "molecule_id" and
+    FPNET_COLUMNS); a molecule with no spectrum read has none."""
+    import torch
+    network = _spec2mol()
+    device = next(network.parameters()).device
+    read = [(molecule_id, _spec2mol_spectrum(*row)) for molecule_id, *row in zip(
+        peaks["molecule_id"], peaks["ms2_mzs"], peaks["ms2_normalized_intensities"], peaks["precursor_mz"],
+        peaks["adduct"].astype(str), peaks["ionization_mode"].astype(str), peaks["collision_energy_ev"])]
+    read = [(molecule_id, spectrum) for molecule_id, spectrum in read if spectrum is not None]
+    embedded = []
+    with torch.inference_mode():
+        for first in range(0, len(read), 256):
+            batch = [spectrum for _, spectrum in read[first:first + 256]]
+            columns = [torch.as_tensor(np.stack([spectrum[column] for spectrum in batch]), device=device)
+                       for column in range(4)]
+            embedded.append(network.encode_spectra(columns[0].float(), columns[1].long(), columns[2].float(),
+                                                   columns[3].long()).float().cpu().numpy())
+    embedded = np.concatenate(embedded) if embedded else np.zeros((0, 0), np.float32)
+    queries = {}
+    for (molecule_id, _), row in zip(read, embedded):
+        queries.setdefault(str(molecule_id), []).append(row)
+    return {molecule_id: np.mean(rows, axis=0) for molecule_id, rows in queries.items()}
+
+
+def _spec2mol_scores(query: np.ndarray, bits: np.ndarray) -> np.ndarray:
+    """SPEC2MOL's score of each structure for a molecule's query: the cosine of the structure's embedding, from its
+    unpacked fingerprint bits, with the query (whose norm is the same for every structure)."""
+    import torch
+    network = _spec2mol()
+    device = next(network.parameters()).device
+    scores = []
+    with torch.inference_mode():
+        for first in range(0, len(bits), 4096):
+            embedded = network.encode_molecules(torch.as_tensor(bits[first:first + 4096], device=device).float())
+            scores.append((embedded @ torch.as_tensor(query, device=device).float()).double().cpu().numpy())
+    return np.concatenate(scores) if scores else np.zeros(0)
+
+
 def _fpnet_folds(spectra: pd.DataFrame) -> dict[str, tuple[int, ...]]:
     """The FPNET_CHECKPOINTS models that never saw each molecule's answer, by molecule: the one trained without its
     identity fold, or every model for the panel's natural products, which none was trained on.
@@ -2350,7 +2491,8 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
                    scored: dict[str, list[tuple[str, str, float]]] | None = None,
                    logits: dict[str, np.ndarray] | None = None,
                    analogs: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
-                   measured: dict[str, list] | None = None) -> dict[str, list[tuple[str, str]]]:
+                   measured: dict[str, list] | None = None, spec2mol: dict[str, np.ndarray] | None = None
+                   ) -> dict[str, list[tuple[str, str]]]:
     """Each molecule's TOP_K candidate-pool structures within PUBCHEM_PPM of its mass, ranked by FPNet.
 
     A structure scores its fingerprint dotted with the FPNet logits of the
@@ -2372,6 +2514,7 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
         logits: The molecules' _fpnet_logits, if already read.
         analogs: Each molecule's _spectral_analogs, whose _analog_support FPNET_SUPPORT weighs; none if None.
         measured: Each molecule's spectra as _fragment_scores reads them, which FPNET_FRAGMENT weighs; none if None.
+        spec2mol: Each molecule's _spec2mol_queries, whose _spec2mol_scores SPEC2MOL_POOL weighs; none if None.
 
     Returns:
         Each molecule's guesses as SMILES and InChIKey14, best first; none without a mass or a spectrum.
@@ -2421,6 +2564,10 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
                                     np.nanmin(fragment) if np.isfinite(fragment).any() else 0.0)
                 if fragment.std() > 0:
                     scores[rows] = scores[rows] + fragment_weight * (fragment - fragment.mean()) / fragment.std()
+            if SPEC2MOL_POOL and spec2mol and molecule_id in spec2mol and len(rows) > 1:
+                found = _spec2mol_scores(spec2mol[molecule_id], bits[rows])
+                if found.std() > 0:
+                    scores[rows] = scores[rows] + SPEC2MOL_POOL * (found - found.mean()) / found.std()
         guessed = {}
         for best in np.argsort(-scores, kind="stable"):
             if not np.isfinite(scores[best]):
@@ -2717,7 +2864,8 @@ def _tier_fingerprints(start: int, stop: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _pubchem_fingerprinted(spectra: pd.DataFrame, logits: dict[str, np.ndarray], library_keys: set | None = None,
-                           matched: dict[str, set] | None = None) -> dict[str, list[tuple[str, str]]]:
+                           matched: dict[str, set] | None = None, spec2mol: dict[str, np.ndarray] | None = None
+                           ) -> dict[str, list[tuple[str, str]]]:
     """Each molecule's TOP_K PubChem tier structures within PUBCHEM_PPM of its mass, ranked by FPNet and documentation.
 
     A structure scores its f.z (_byte_scores of its stored fingerprint and
@@ -2730,6 +2878,7 @@ def _pubchem_fingerprinted(spectra: pd.DataFrame, logits: dict[str, np.ndarray],
         logits: Their _fpnet_logits.
         library_keys: The library's InChIKey14s; none if None.
         matched: Each molecule's library matches that keep their documentation, as _matched gives them.
+        spec2mol: Each molecule's _spec2mol_queries, whose _spec2mol_scores SPEC2MOL_TIER weighs; none if None.
 
     Returns:
         Each molecule's guesses as SMILES and InChIKey14, best first; none at all where the tier is not mounted.
@@ -2767,15 +2916,16 @@ def _pubchem_fingerprinted(spectra: pd.DataFrame, logits: dict[str, np.ndarray],
             batch = windows[first:first + 4 * PUBCHEM_FPNET_THREADS]
             for (molecule_id, start, stop), read_window in zip(batch, threads.map(read, batch)):
                 guesses[molecule_id] = _tier_guesses(molecule_id, start, stop, *read_window, tier, logits, held,
-                                                     matched)
+                                                     matched, (spec2mol or {}).get(molecule_id))
     _stage(f"Ranked PubChem structures by FPNet for {len(guesses):,} molecules")
     return guesses
 
 
 def _tier_guesses(molecule_id: str, start: int, stop: int, packed: np.ndarray, valid: np.ndarray,
                   offsets: np.ndarray, text: bytes, keys: np.ndarray, tier: dict, logits: dict, held: np.ndarray,
-                  matched: dict | None) -> list[tuple[str, str]]:
-    """_pubchem_fingerprinted's guesses for one molecule, from its tier window start to stop as read"""
+                  matched: dict | None, query: np.ndarray | None = None) -> list[tuple[str, str]]:
+    """_pubchem_fingerprinted's guesses for one molecule, from its tier window start to stop as read; with its SPEC2MOL
+    `query` and SPEC2MOL_TIER, its SPEC2MOL_TIER_ROWS best structures are rescored and the rest left out"""
     if not valid.any():
         return []
     fz = _byte_scores(logits[molecule_id], packed)
@@ -2789,6 +2939,16 @@ def _tier_guesses(molecule_id: str, start: int, stop: int, packed: np.ndarray, v
     best = np.sort(fz[valid])[-60:]
     scores = np.where(valid, (fz - best.mean()) / max(float(best.std()), 1e-6) + PUBCHEM_FPNET_POP * documentation,
                       -np.inf)
+    if SPEC2MOL_TIER and query is not None:
+        top = np.argsort(-scores, kind="stable")[:SPEC2MOL_TIER_ROWS]
+        top = top[np.isfinite(scores[top])]
+        if len(top) > 1:
+            bits = np.unpackbits(packed[top], axis=1)[:, :SPEC2MOL_BITS].astype(np.float32)
+            found = _spec2mol_scores(query, bits)
+            rescored = np.full(len(scores), -np.inf)
+            rescored[top] = scores[top] + (SPEC2MOL_TIER * (found - found.mean()) / found.std() if found.std() > 0
+                                           else 0.0)
+            scores = rescored
     order = np.argsort(-scores, kind="stable")
     rows = order[np.sort(np.unique(keys[order], return_index=True)[1])]  # each key's best row, best first
     rows = rows[np.isfinite(scores[rows])]
@@ -3698,11 +3858,13 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
     global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, FPNET_EXTRA, FPNET_FRAGMENT_UNTIL, METRIC_DISTINCT, \
-        PUBCHEM_FPNET_UNTIL, _QUERY_PEAKS
+        PUBCHEM_FPNET_UNTIL, SPEC2MOL_POOL, SPEC2MOL_TIER, _QUERY_PEAKS
     ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     FPNET_CACHE = data_dir.parent / "cache" / "fpnet"
     METRIC_DISTINCT = False  # monotone by construction, and minutes of tautomer canonicalization here
     FPNET_EXTRA = ()  # FPNET_EXTRA's FPNets were trained on every train molecule, so they would read answers they saw
+    if not VALIDATION_SPLITS or not set(VALIDATION_SPLITS.split("|")) <= {TEST_LIKE_SPLIT, TEST_LIKE_NOVEL_SPLIT}:
+        SPEC2MOL_POOL = SPEC2MOL_TIER = 0.0  # SPEC2MOL was trained on 95% of train's structures, the panel's held out
     PUBCHEM_FPNET_UNTIL = None  # every split's molecules get the tier's list, however long validation runs
     FPNET_FRAGMENT_UNTIL = None  # and their pool lists' fragment scores
     if CANDIDATE_DUMP and VALIDATION_PROCESSES > 1:
