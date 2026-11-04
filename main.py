@@ -319,8 +319,8 @@ SIMULATORS = (  # forward models predicting a candidate's spectra at each of a m
     # first's wheels). A candidate's score, the mean entropy similarity of its predicted spectra to the molecule's
     # SIMULATED_ADDUCTS spectra, reorders a formula's members in _fragment_reranked, as on the public board, where they
     # added +0.025 (with ICEBERG's engine) and +0.007; () simulates nothing
-    ("ahmedberatozer", "casmi26-iceberg", "ice_runner.py", 0.5, 5400.0, False),
-    ("ahmedberatozer", "casmi26-glacier", "gl_runner.py", 0.5, 4000.0, True),
+    ("ahmedberatozer", "casmi26-iceberg", "ice_runner.py", 1.0, 5400.0, False),
+    ("ahmedberatozer", "casmi26-glacier", "gl_runner.py", 1.0, 4000.0, True),
 )
 SIMULATED_ADDUCTS = ("[M+H]+", "[M+Na]+")  # positive-mode adducts the simulators predict; other spectra are not sent
 SIMULATOR_COLUMNS = ["instrument_type", "collision_energy_orig", "collision_energy_orig_units"]  # what they read too
