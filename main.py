@@ -309,7 +309,7 @@ FRAGMENT_RERANK = 0.5  # weight of a candidate's standardized fragment score (_f
 # standardized fused score when the fused top FRAGMENT_WINDOW are reordered within each formula's own slots
 # (_fragment_reranked); 0 reorders nothing. 0.5 lifted 600 fresh natural products of the CV folds +0.017 (87 up 38
 # down, p 0.0001; round 12), np and novel not worse
-FRAGMENT_WINDOW = 40  # fused guesses a molecule's fragment re-rank reorders, and _metric_distinct fills from
+FRAGMENT_WINDOW = 60  # fused guesses a molecule's fragment re-rank reorders, and _metric_distinct fills from
 METRIC_DISTINCT = True  # drop a test guess the metric reads as an earlier one (_metric_identity), filling the list
 # from deeper fused guesses: monotone, no molecule's first hit can move down. Off in validation, where its RDKit
 # tautomer canonicalization of ~40 guesses a molecule would cost minutes
