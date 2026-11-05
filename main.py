@@ -236,6 +236,7 @@ FPNET_WEIGHT = 4.0  # weight of a guess's FPNet reciprocal rank against its docu
 # the CV's out-of-fold MRR 0.331 -> 0.504 for novel's -0.055 (round 8a, LB 0.254 -> 0.276); with FPNET_LEARNED, 4 keeps
 # the PubChem-only structures validation cannot credit from rank ~13 on (round 9)
 FPNET_OFFSET = 3  # added to both ranks in _fused, as public notebooks fuse FPNet with their other rankings
+DOCUMENTED_WEIGHT = 1.0  # weight of a guess's reciprocal rank among the documented list's in _fused
 FPNET_POP = 0.15  # weight of a pool structure's documentation added to its FPNet score f.z, its authors' best for
 # natural products among 0.05-1.0 (casmi26-fold-safe-fpnet's results_prior_fold0.json)
 FPNET_SEEN_PENALTY = 0.0  # score a pool structure loses when the library holds it but it is not one of the
@@ -249,6 +250,27 @@ FPNET_LEARNED: tuple | None = (0.7788, -0.1607, 0.365, -1.2838, -0.8473, -1.8494
 # / 10; the fragment score added +0.0291 on an eleventh (no record +0.0292, p 0.0007); refit with the modified
 # similarity's support (ANALOG_SIMILARITY; L6's were 0.9477, -0.1503, 0.3488, -1.2634, -0.7293, -1.9688, -0.2287,
 # 0.9103, support 0.5227, fragment 0.7299) they beat L6 by +0.0098 test-like on fresh sets 8 and 10-14 (AS)
+POOL_DOCUMENTATION_SCALE = 1.0  # factor on FPNET_LEARNED's weight of a pool structure's documentation (its third)
+POOL_DOC_UNMATCHED_SCALE = 1.0  # a further factor on it for a molecule none of whose library matches reaches cosine
+# POOL_DOC_MATCHED_COSINE: documentation, learned on well-documented answers, then buries the poorly documented ones
+# (the harness's lowdoc split), while answers with library records (np) keep it
+POOL_DOC_MATCHED_COSINE = 0.8  # library cosine from which a molecule counts as matched for POOL_DOC_UNMATCHED_SCALE
+UNMATCHED_DOCMIX = False  # for a molecule unmatched as POOL_DOC_UNMATCHED_SCALE reads it, also no documented list in
+# the fusion and no documentation in its PubChem tier ranking (docmix's settings, for unmatched molecules only)
+UNMATCHED_DOCUMENTED_WEIGHT = 0.0  # with UNMATCHED_DOCMIX, the documented list's weight in an unmatched molecule's
+# fusion
+UNMATCHED_TIER_WEIGHT: float | None = None  # with UNMATCHED_DOCMIX, the PubChem tier's weight in the fusion for an
+# unmatched molecule in place of PUBCHEM_FPNET_WEIGHT; None keeps it
+UNMATCHED_TIER_OUTSIDE = False  # with UNMATCHED_DOCMIX, an unmatched molecule's PubChem tier list holds only structures
+# the pool lacks (the public PubChem channel's rule), so pool structures no longer take its places twice
+MATCHED_TIER_OUTSIDE = False  # a matched molecule's PubChem tier list holds only structures the pool lacks too
+MATCHED_TIER_WEIGHT: float | None = None  # the PubChem tier's weight in a matched molecule's fusion; None keeps
+# PUBCHEM_FPNET_WEIGHT
+TIER_NP_PRIOR = 0.0  # with UNMATCHED_TIER_OUTSIDE, weight of an outside tier structure's natural-product prior
+# (NP_PRIOR's linear score of its fingerprint bits, standardized over the window's outside structures) in its score
+NP_PRIOR = ("turhantas", "casmi26-np-prior", "np_prior.npy")  # the prior's weights over FPNet's bits, then its bias:
+# a logistic regression of natural-product pool structures against mass-matched PubChem structures the pool lacks,
+# the 250 panel molecules left out (scripts/np_prior.py)
 FPNET_RANKER: str | None = None  # "owner/dataset/file" of a LightGBM ranker of all _pool_features, learned by
 # scripts/learn_pool.py --gbm, scoring the pool list in place of FPNET_LEARNED; None leaves that to FPNET_LEARNED.
 # Off: turhantas/casmi26-pool-ranker/pool_ranker.txt ranked 1,200 fresh natural products +0.0143 over the linear
@@ -1309,9 +1331,16 @@ def _legacy_guesses(
                                            analogs, measured, spec2mol)
         documented = _documented(spectra, library_keys=library_keys, matched=matched, supporters=supporters)
         if fingerprinting:
-            pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched, spec2mol) if PUBCHEM_FPNET else {}
+            unmatched = {molecule_id for molecule_id, (_, scored) in made.items() if max(
+                (cosine for _, _, cosine in scored), default=0.0) < POOL_DOC_MATCHED_COSINE} if UNMATCHED_DOCMIX else set()
+            pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched, spec2mol, unmatched) \
+                if PUBCHEM_FPNET else {}
             windows = {molecule_id: _fused_scored(found, fingerprinted.get(molecule_id, []), pubchem.get(molecule_id),
-                                                  FRAGMENT_WINDOW) for molecule_id, found in documented.items()}
+                                                  FRAGMENT_WINDOW,
+                                                  UNMATCHED_DOCUMENTED_WEIGHT if molecule_id in unmatched else None,
+                                                  UNMATCHED_TIER_WEIGHT if molecule_id in unmatched
+                                                  else MATCHED_TIER_WEIGHT)
+                       for molecule_id, found in documented.items()}
             simulated = _simulated(windows, peaks) if SIMULATORS else {}
             documented = {molecule_id: _fragment_reranked(window, measured.get(molecule_id, []),
                                                           simulated.get(molecule_id))
@@ -2038,6 +2067,24 @@ _FOLDS = None  # FPNET_FOLDS' identity fold of each InChIKey14, and the panel's 
 _UNTRAINED: set = set()  # answers of registered external spectra no train structure is: no model saw them
 _POOL = None  # FPNET_POOL's masses, InChIKey14s, SMILES, documentation and packed fingerprints, read once per process
 _POOL_LOCK = threading.Lock()  # held while they are read, so a caller waits for _prefetched_pool's read
+_POOL_KEYS = None  # _pool's InChIKey14s as sorted unique bytes, for UNMATCHED_TIER_OUTSIDE, built once per process
+_NP_PRIOR = None  # NP_PRIOR's weights over FPNet's bits, read once per process
+
+
+def _np_prior() -> np.ndarray:
+    """NP_PRIOR's weights over FPNet's bits (its bias, which ranks nothing, left off), read once per process"""
+    global _NP_PRIOR
+    if _NP_PRIOR is None:
+        _NP_PRIOR = np.load(_dataset_dir(*NP_PRIOR[:2]) / NP_PRIOR[2])[:-1].astype(np.float32)
+    return _NP_PRIOR
+
+
+def _pool_keys() -> np.ndarray:
+    """_pool's InChIKey14s, sorted unique, as 14-byte strings (a tier window's keys are), made once per process"""
+    global _POOL_KEYS
+    if _POOL_KEYS is None:
+        _POOL_KEYS = np.unique(np.array([str(key).encode() for key in _pool()[1]], dtype="S14"))
+    return _POOL_KEYS
 _QUERY_PEAKS: pd.DataFrame | None = None  # FPNET_COLUMNS of the train rows _validate guesses, read before it forks
 FPNET_ADDUCTS = (  # the adducts FPNet embeds, by index: the test's ten, the others it was trained on, then unknown
     "[M+H]+", "[M+NH4]+", "[M-H2O+H]+", "[M-2H2O+H]+", "[M+Na]+", "[M+K]+", "[M-H]-", "[M-H2O-H]-", "[M+CH2O2-H]-",
@@ -2618,6 +2665,10 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
                                       (scored or {}).get(molecule_id, []), library_keys or set())
             scores = np.full(stop - start, -np.inf)
             learned, support_weight, fragment_weight = _pool_weights()
+            unmatched = max((cosine for _, _, cosine in (scored or {}).get(molecule_id, [])),
+                            default=0.0) < POOL_DOC_MATCHED_COSINE
+            if POOL_DOC_UNMATCHED_SCALE != 1.0 and learned is not None and unmatched:
+                learned = (*learned[:2], learned[2] * POOL_DOC_UNMATCHED_SCALE, *learned[3:])
             scores[rows] = _pool_ranker().predict(features) if FPNET_RANKER is not None \
                 else features[:, :len(learned)] @ np.asarray(learned, np.float64)
             if support_weight and analogs is not None and molecule_id in analogs:
@@ -2831,7 +2882,10 @@ def _no_analogs() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 def _pool_weights() -> tuple:
     """FPNET_LEARNED, FPNET_SUPPORT and FPNET_FRAGMENT, or PLAIN_WEIGHTS where the last analog search kept the plain
     cosine for want of time: the weights learned with the support the pool list is given"""
-    return PLAIN_WEIGHTS if _ANALOGS_PLAIN else (FPNET_LEARNED, FPNET_SUPPORT, FPNET_FRAGMENT)
+    learned, support, fragment = PLAIN_WEIGHTS if _ANALOGS_PLAIN else (FPNET_LEARNED, FPNET_SUPPORT, FPNET_FRAGMENT)
+    if POOL_DOCUMENTATION_SCALE != 1.0 and learned is not None:
+        learned = (*learned[:2], learned[2] * POOL_DOCUMENTATION_SCALE, *learned[3:])
+    return learned, support, fragment
 
 
 def _analog_similarities(matrix: sparse.csr_matrix, queries: sparse.csr_matrix, rows: np.ndarray,
@@ -2932,7 +2986,8 @@ def _tier_fingerprints(start: int, stop: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _pubchem_fingerprinted(spectra: pd.DataFrame, logits: dict[str, np.ndarray], library_keys: set | None = None,
-                           matched: dict[str, set] | None = None, spec2mol: dict[str, np.ndarray] | None = None
+                           matched: dict[str, set] | None = None, spec2mol: dict[str, np.ndarray] | None = None,
+                           unmatched: set | None = None
                            ) -> dict[str, list[tuple[str, str]]]:
     """Each molecule's TOP_K PubChem tier structures within PUBCHEM_PPM of its mass, ranked by FPNet and documentation.
 
@@ -2984,16 +3039,21 @@ def _pubchem_fingerprinted(spectra: pd.DataFrame, logits: dict[str, np.ndarray],
             batch = windows[first:first + 4 * PUBCHEM_FPNET_THREADS]
             for (molecule_id, start, stop), read_window in zip(batch, threads.map(read, batch)):
                 guesses[molecule_id] = _tier_guesses(molecule_id, start, stop, *read_window, tier, logits, held,
-                                                     matched, (spec2mol or {}).get(molecule_id))
+                                                     matched, (spec2mol or {}).get(molecule_id),
+                                                     0.0 if molecule_id in (unmatched or ()) else None,
+                                                     UNMATCHED_TIER_OUTSIDE and molecule_id in (unmatched or ())
+                                                     or MATCHED_TIER_OUTSIDE and molecule_id not in (unmatched or ()))
     _stage(f"Ranked PubChem structures by FPNet for {len(guesses):,} molecules")
     return guesses
 
 
 def _tier_guesses(molecule_id: str, start: int, stop: int, packed: np.ndarray, valid: np.ndarray,
                   offsets: np.ndarray, text: bytes, keys: np.ndarray, tier: dict, logits: dict, held: np.ndarray,
-                  matched: dict | None, query: np.ndarray | None = None) -> list[tuple[str, str]]:
+                  matched: dict | None, query: np.ndarray | None = None, pop: float | None = None,
+                  outside: bool = False) -> list[tuple[str, str]]:
     """_pubchem_fingerprinted's guesses for one molecule, from its tier window start to stop as read; with its SPEC2MOL
-    `query` and SPEC2MOL_TIER, its SPEC2MOL_TIER_ROWS best structures are rescored and the rest left out"""
+    `query` and SPEC2MOL_TIER, its SPEC2MOL_TIER_ROWS best structures are rescored and the rest left out; `outside`
+    leaves out the pool's structures (UNMATCHED_TIER_OUTSIDE)"""
     if not valid.any():
         return []
     fz = _byte_scores(logits[molecule_id], packed)
@@ -3010,8 +3070,20 @@ def _tier_guesses(molecule_id: str, start: int, stop: int, packed: np.ndarray, v
         seen = (held[np.minimum(np.searchsorted(held, keys), len(held) - 1)] == keys) & ~np.isin(keys, kept)
     documentation = cited + np.float32(PUBCHEM_NP_BONUS) * natural - np.float32(PUBCHEM_SEEN_PENALTY) * seen
     best = np.sort(fz[valid])[-60:]
-    scores = np.where(valid, (fz - best.mean()) / max(float(best.std()), 1e-6) + PUBCHEM_FPNET_POP * documentation,
-                      -np.inf)
+    pop = PUBCHEM_FPNET_POP if pop is None else pop
+    scores = np.where(valid, (fz - best.mean()) / max(float(best.std()), 1e-6) + pop * documentation, -np.inf)
+    if outside:
+        pooled = _pool_keys()
+        in_pool = pooled[np.minimum(np.searchsorted(pooled, keys), len(pooled) - 1)] == keys
+        if _OUTSIDE and molecule_id in _OUTSIDE:  # TEST_LIKE_OUTSIDE_SPLIT: its answer is no pool structure
+            in_pool &= keys != _OUTSIDE[molecule_id].encode()
+        scores = np.where(in_pool, -np.inf, scores)
+        kept = np.isfinite(scores)
+        if TIER_NP_PRIOR and kept.sum() > 1:
+            prior = _byte_scores(_np_prior(), packed)
+            spread = float(prior[kept].std())
+            if spread > 0:
+                scores = np.where(kept, scores + TIER_NP_PRIOR * (prior - prior[kept].mean()) / spread, scores)
     if SPEC2MOL_TIER and query is not None:
         top = np.argsort(-scores, kind="stable")[:SPEC2MOL_TIER_ROWS]
         top = top[np.isfinite(scores[top])]
@@ -3076,10 +3148,15 @@ def _fused(documented: list[tuple[str, str]], fingerprinted: list[tuple[str, str
 
 
 def _fused_scored(documented: list[tuple[str, str]], fingerprinted: list[tuple[str, str]],
-                  pubchem: list[tuple[str, str]] | None = None, depth: int = TOP_K) -> list[tuple[str, str, float]]:
+                  pubchem: list[tuple[str, str]] | None = None, depth: int = TOP_K,
+                  documented_weight: float | None = None, tier_weight: float | None = None
+                  ) -> list[tuple[str, str, float]]:
     """_fused's guesses with their fused scores, the best `depth`"""
     scores, smiles = {}, {}
-    for weight, guesses in ((1.0, documented), (FPNET_WEIGHT, fingerprinted), (PUBCHEM_FPNET_WEIGHT, pubchem or [])):
+    documented_weight = DOCUMENTED_WEIGHT if documented_weight is None else documented_weight
+    tier_weight = PUBCHEM_FPNET_WEIGHT if tier_weight is None else tier_weight
+    for weight, guesses in ((documented_weight, documented), (FPNET_WEIGHT, fingerprinted),
+                            (tier_weight, pubchem or [])):
         for rank, (text, key) in enumerate(guesses, 1):
             scores[key] = scores.get(key, 0.0) + weight / (FPNET_OFFSET + rank)
             smiles.setdefault(key, text)

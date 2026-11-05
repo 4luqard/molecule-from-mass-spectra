@@ -38,7 +38,8 @@ FPNET = ["dmitriigluzdov/casmi26-fold-safe-fpnet", "ahmedberatozer/casmi26-v2-po
          "dmitriigluzdov/casmi26-identity-disjoint-validation-folds",  # and main._fpnet_folds,
          "turhantas/casmi26-pool-ranker",  # and main._pool_ranker (the private GBM pool ranker),
          "turhantas/casmi26-analog-library",  # and main._analog_library (the private cut train spectra),
-         "dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets"]  # and main._spec2mol (the panel held out)
+         "dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets",  # and main._spec2mol (the panel held out),
+         "turhantas/casmi26-np-prior"]  # and main._np_prior (the panel held out)
 MODULES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denovo.py", "formula_from_mass.py",
            "formula_from_spectrum.py", "formula_lists.py", "formula_scoring.py")
 SETS = "verification_sets"  # the registered sets of molecules: a version of the working tree or a directory takes its own

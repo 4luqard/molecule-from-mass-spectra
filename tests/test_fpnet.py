@@ -347,6 +347,60 @@ def test_fingerprinted_guesses_rank_apigenin_among_its_isomers(fingerprinted):
     assert APIGENIN[0] in [key for _, key in fingerprinted][:5]
 
 
+def test_documentation_drops_only_where_no_library_match_reaches_its_cosine(apigenin, fingerprinted, monkeypatch):
+    """POOL_DOC_UNMATCHED_SCALE 0 ranks a molecule without a library match at POOL_DOC_MATCHED_COSINE as no
+    documentation at all would, and one with such a match as before"""
+    monkeypatch.setattr(main, "POOL_DOC_UNMATCHED_SCALE", 0.0)
+    unmatched = main._fingerprinted(*apigenin, scored={"m_0": [("CCO", "LGXQGLZGSOJRMP", 0.5)]})["m_0"]
+    matched = main._fingerprinted(*apigenin, scored={"m_0": [("CCO", "LGXQGLZGSOJRMP", 0.9)]})["m_0"]
+    monkeypatch.setattr(main, "POOL_DOC_UNMATCHED_SCALE", 1.0)
+    as_before = main._fingerprinted(*apigenin, scored={"m_0": [("CCO", "LGXQGLZGSOJRMP", 0.9)]})["m_0"]
+    monkeypatch.setattr(main, "POOL_DOCUMENTATION_SCALE", 0.0)
+    undocumented = main._fingerprinted(*apigenin, scored={"m_0": [("CCO", "LGXQGLZGSOJRMP", 0.5)]})["m_0"]
+    assert unmatched == undocumented and matched == as_before
+    assert unmatched != as_before
+
+
+def test_an_unmatched_molecule_can_rank_its_tier_without_documentation():
+    """A tier ranked with documentation weight 0 (UNMATCHED_DOCMIX's) orders equal f.z by mass alone, where the
+    default weight orders them by documentation"""
+    keys = np.array([b"ANSWERANSWERAA", b"OTHEROTHEROTHE", b"THIRDTHIRDTHIR", b"FOURTHFOURTHFO"], dtype="S14")
+    tier = {"lsid": np.array([1.0, 1.0, 4.0, 2.0], np.float16), "lpmid": np.array([1.0, 1.0, 3.5, 1.0], np.float16),
+            "np": np.array([0, 1, 0, 0], np.uint8)}
+    arguments = ("m_0", 0, 4, np.zeros((4, 1279), np.uint8), np.ones(4, bool), np.array([0, 3, 6, 9, 12]),
+                 b"CCOCCNCCCCCS", keys, tier, {"m_0": np.zeros(10226, np.float32)}, np.zeros(0, "S14"), None)
+    assert [key for _, key in main._tier_guesses(*arguments)] == [
+        "THIRDTHIRDTHIR", "OTHEROTHEROTHE", "FOURTHFOURTHFO", "ANSWERANSWERAA"]
+    assert [key for _, key in main._tier_guesses(*arguments, None, 0.0)] == [
+        "ANSWERANSWERAA", "OTHEROTHEROTHE", "THIRDTHIRDTHIR", "FOURTHFOURTHFO"]
+
+
+def test_an_outside_tier_leaves_the_pool_s_structures_out(monkeypatch):
+    """With `outside` (UNMATCHED_TIER_OUTSIDE) a tier list drops the pool's structures and keeps the rest in their
+    order; in the outside split the answer counts as no pool structure"""
+    keys = np.array([b"POOLPOOLPOOLPO", b"OTHEROTHEROTHE", b"THIRDTHIRDTHIR"], dtype="S14")
+    tier = {"lsid": np.zeros(3, np.float16), "lpmid": np.zeros(3, np.float16), "np": np.zeros(3, np.uint8)}
+    packed = np.zeros((3, 1279), np.uint8)
+    packed[0, 0], packed[1, 0] = 0b11000000, 0b10000000  # f.z 2, 1 and 0 under logits 1 on the first two bits
+    logits = {"m_0": np.r_[np.ones(2, np.float32), np.zeros(10224, np.float32)]}
+    monkeypatch.setattr(main, "_POOL_KEYS", np.array([b"POOLPOOLPOOLPO"], dtype="S14"))
+    arguments = ("m_0", 0, 3, packed, np.ones(3, bool), np.array([0, 3, 6, 9]), b"CCOCCNCCC", keys, tier, logits,
+                 np.zeros(0, "S14"), None, None, 0.0)
+    assert [key for _, key in main._tier_guesses(*arguments)] == ["POOLPOOLPOOLPO", "OTHEROTHEROTHE", "THIRDTHIRDTHIR"]
+    assert [key for _, key in main._tier_guesses(*arguments, True)] == ["OTHEROTHEROTHE", "THIRDTHIRDTHIR"]
+    monkeypatch.setattr(main, "_OUTSIDE", {"m_0": "POOLPOOLPOOLPO"})
+    assert [key for _, key in main._tier_guesses(*arguments, True)] == [
+        "POOLPOOLPOOLPO", "OTHEROTHEROTHE", "THIRDTHIRDTHIR"]
+
+
+def test_a_documented_weight_of_zero_leaves_the_documented_list_out_of_the_order():
+    """With the documented list weighed 0 for a molecule, its guesses rank by the other lists, a structure only it
+    holds last"""
+    order = main._fused_scored(DOCUMENTED[:3], FINGERPRINTED[:3], documented_weight=0.0)
+    assert [key for _, key, _ in order][:3] == [key for _, key in FINGERPRINTED[:3]]
+    assert {score for _, key, score in order if key.startswith("DOCUMENTED")} == {0.0}
+
+
 def test_an_outside_answer_is_no_pool_structure(apigenin, fingerprinted, monkeypatch):
     """In the outside split the answer is a structure only PubChem holds: the pool list never guesses it, and the
     rest keep their order"""
