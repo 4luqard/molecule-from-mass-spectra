@@ -441,5 +441,15 @@ def test_a_lowdoc_answer_keeps_its_natural_product_flag_but_not_its_citations(mo
     assert ranked() == ["THIRDTHIRDTHIR", "OTHEROTHEROTHE", "FOURTHFOURTHFO", "ANSWERANSWERAA"]
 
 
+def test_the_unfair_bracket_reads_every_molecule_with_full1_too(monkeypatch):
+    """A molecule is read by the fold model that left it out, and under VALIDATION_ALL_MODELS by every model, the
+    FPNET_EXTRA ones too: FPNET_EXTRA's are past FPNET_CHECKPOINTS in _fpnet()"""
+    monkeypatch.setattr(main, "_FOLDS", ({"KEY": 2}, set()))
+    spectra = pd.DataFrame({"molecule_id": ["m_0"], "inchikey14": ["KEY"]})
+    assert main._fpnet_folds(spectra) == {"m_0": (2,)}
+    monkeypatch.setattr(main, "VALIDATION_ALL_MODELS", True)
+    assert main._fpnet_folds(spectra)["m_0"] == tuple(range(len(main.FPNET_CHECKPOINTS) + len(main.FPNET_EXTRA)))
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

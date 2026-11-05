@@ -144,6 +144,9 @@ TEST_ADDUCTS = ("[M+H]+", "[M+NH4]+", "[M-H2O+H]+", "[M-2H2O+H]+", "[M+Na]+", "[
 KNOWN_ENERGY = ("eV", "NCE", "V")  # collision_energy_orig_units of a spectrum whose energy the simulators can read; the
 # test's are all eV, and a spectrum without one is compared with their merged prediction, which costs them half their
 # worth on the development set (docs/verification-v2.md)
+VALIDATION_ALL_MODELS = False  # validation reads every molecule with all FPNets and full1, those that saw it too: an unfair
+# upper bracket of the test's evidence, for asking whether a verdict depends on how strong the evidence is
+VALIDATION_DISTINCT = False  # validation keeps METRIC_DISTINCT, as the test does
 VALIDATION_SIMULATORS = False  # validation keeps SIMULATORS: hours of a GPU, or SIMULATOR_CACHED_ONLY's lookups
 TEST_LIKE_LOWDOC_SPLIT = "lowdoc"  # TEST_LIKE's molecules as novel guesses them, each answer read as OUTSIDE_CITED
 # documented by the pool and both PubChem lists, its natural-product flag kept (COCONUT holds it): the test's in-pool
@@ -2400,9 +2403,9 @@ def _fpnet_folds(spectra: pd.DataFrame) -> dict[str, tuple[int, ...]]:
         split = pd.read_parquet(_dataset_dir(*FPNET_MODELS) / "split.parquet", columns=["inchikey14", "fold"])
         _FOLDS = (folds, set(split.loc[split["fold"] == "np", "inchikey14"]))
     folds, panel = _FOLDS
-    every = tuple(range(len(FPNET_CHECKPOINTS)))
+    every = tuple(range(len(FPNET_CHECKPOINTS) + (len(FPNET_EXTRA) if VALIDATION_ALL_MODELS else 0)))
     answers = spectra.groupby("molecule_id", sort=False)["inchikey14"].first().astype(str)
-    return {molecule_id: every if key in panel or key in _UNTRAINED else (int(folds[key]),)
+    return {molecule_id: every if VALIDATION_ALL_MODELS or key in panel or key in _UNTRAINED else (int(folds[key]),)
             for molecule_id, key in answers.items()}
 
 
@@ -4327,8 +4330,9 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
         PUBCHEM_FPNET_UNTIL, SIMULATOR_CACHE, SIMULATORS, SPEC2MOL_POOL, SPEC2MOL_TIER, _QUERY_PEAKS, _UNTRAINED
     ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     FPNET_CACHE = data_dir.parent / "cache" / "fpnet"
-    METRIC_DISTINCT = False  # monotone by construction, and minutes of tautomer canonicalization here
-    FPNET_EXTRA = ()  # FPNET_EXTRA's FPNets were trained on every train molecule, so they would read answers they saw
+    METRIC_DISTINCT = VALIDATION_DISTINCT  # monotone by construction, and minutes of tautomer canonicalization here
+    FPNET_EXTRA = FPNET_EXTRA if VALIDATION_ALL_MODELS else ()  # they were trained on every train molecule, so they would
+    # read answers they saw
     if VALIDATION_SIMULATORS:
         SIMULATOR_CACHE = data_dir.parent / "cache" / "simulated" / SIMULATOR_CACHE_FILE
     else:
