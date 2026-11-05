@@ -132,6 +132,24 @@ def carries(rows: dict, timstof: dict, gap: tuple[float, float, float] | None) -
                    for name, (_, low, high) in timstof.items())
 
 
+def test_effect(base: str, other: str, half: str = "all", classes: dict[str, tuple] = VERDICT_CLASSES) -> tuple[float, float, float]:
+    """How much, where the verdict says whether: each class's mean weighed to the test's population, at the measured shares,
+    with the 95% range of resampling the molecules and the shares. Few molecules carry the weights, so this range is wide"""
+    ranges, rng = report.share_ranges(100), np.random.default_rng(SEED)
+    names = [name for name in classes if name in SHARES]
+    shares = np.array([SHARES[name] for name in names])
+    drawn = rng.normal(shares, [(ranges[name][1] - ranges[name][0]) / 3.92 for name in names], (DRAWS, len(names))).clip(0, 1)
+    total, point = np.zeros(DRAWS), 0.0
+    for column, name in enumerate(names):
+        frame = changes(base, other, classes[name], half)
+        values, weights = frame["change"].to_numpy(float), frame["weight"].to_numpy(float)
+        picks = rng.integers(0, len(values), (DRAWS, len(values)))
+        total += drawn[:, column] * (values[picks] * weights[picks]).sum(axis=1) / weights[picks].sum(axis=1)
+        point += shares[column] * np.average(values, weights=weights)
+    low, high = np.percentile(total, [2.5, 97.5])
+    return float(point), float(low), float(high)
+
+
 def judge(base: str, other: str, half: str = "all", shown: bool = True) -> str:
     rows, better, worse = {}, {}, {}
     for name, splits in VERDICT_CLASSES.items():
@@ -158,6 +176,8 @@ def judge(base: str, other: str, half: str = "all", shown: bool = True) -> str:
         if SHARES and set(rows) <= set(SHARES):
             plain, weighed = (sum(SHARES[name] * row[index] for name, row in rows.items()) for index in (0, 3))
             print(f"  every class at its point estimate and the measured shares: {plain:+.4f}, as the test {weighed:+.4f}")
+            point, low, high = test_effect(base, other, half)
+            print(f"  on the whole test, as its population weighs the stand-ins: {point:+.4f} [{low:+.4f}, {high:+.4f}]")
         timstof = {name: interval(changes(base, other, splits, half))[:3] for name, splits in TIMSTOF_CLASSES.items()}
         for name, (mean, low, high) in timstof.items():
             print(f"  on timsTOF {name:15s} {mean:+.4f} [{low:+.4f}, {high:+.4f}]  ({', '.join(TIMSTOF_CLASSES[name])})")
