@@ -128,6 +128,22 @@ TEST_LIKE_NOVEL_SPLIT = "novel"  # TEST_LIKE's molecules again, every source of 
 TEST_LIKE_OUTSIDE_SPLIT = "outside"  # TEST_LIKE's molecules as novel guesses them, each answer also out of the pool and
 # read by both PubChem lists as OUTSIDE_CITED documented and no natural product: the test's class 2 answers only
 # PubChem holds, about half of it by the composition fits (docs/own-beams.md), which no other split holds
+VERIFICATION_SETS = "verification_sets"  # beside main.py: registry.json, which names the sets of molecules validation
+# guesses beyond TEST_LIKE's and each split of them, and their molecules' files. A set is an entry of it, so adding or
+# removing one touches no code and no other set's results (docs/verification-v2.md)
+VERIFICATION_CONDITIONS = {  # what a registered split withholds: (out of every library as far as, outside, lowdoc)
+    "novel": ("molecule", False, False),  # as a test molecule of class 2 the pool holds: its every source, in any library
+    "outside": ("molecule", True, False),  # and out of the pool too, as one only PubChem holds (_OUTSIDE)
+    "lowdoc": ("molecule", False, True),  # as novel, its answer poorly documented (_LOWDOC)
+    "record": ("source", False, False),  # its other sources in the library, as a rare test molecule of class 1
+    "recordlow": ("source", False, True),  # and its answer poorly documented (_LOWDOC)
+}
+TEST_ADDUCTS = ("[M+H]+", "[M+NH4]+", "[M-H2O+H]+", "[M-2H2O+H]+", "[M+Na]+", "[M+K]+", "[M-H]-", "[M-H2O-H]-",
+                "[M+CH2O2-H]-", "[M+Cl]-")  # the data page's adducts of the test's spectra, the ones a registered
+# molecule's spectra are drawn from
+KNOWN_ENERGY = ("eV", "NCE", "V")  # collision_energy_orig_units of a spectrum whose energy the simulators can read; the
+# test's are all eV, and a spectrum without one is compared with their merged prediction, which costs them half their
+# worth on the development set (docs/verification-v2.md)
 VALIDATION_SIMULATORS = False  # validation keeps SIMULATORS: hours of a GPU, or SIMULATOR_CACHED_ONLY's lookups
 TEST_LIKE_LOWDOC_SPLIT = "lowdoc"  # TEST_LIKE's molecules as novel guesses them, each answer read as OUTSIDE_CITED
 # documented by the pool and both PubChem lists, its natural-product flag kept (COCONUT holds it): the test's in-pool
@@ -3724,6 +3740,53 @@ def _test_like(sources: np.ndarray, libraries: np.ndarray) -> np.ndarray:
     return np.unique(sources[np.asarray(libraries) == TEST_LIKE])
 
 
+def _registry() -> dict:
+    """VERIFICATION_SETS' registry.json"""
+    return json.loads((Path(__file__).with_name(VERIFICATION_SETS) / "registry.json").read_text())
+
+
+def _set_molecules(name: str, panel: set) -> set:
+    """A registered `molecules` entry's InChIKey14s: `panel` for "@panel", else its file's, one a line"""
+    return panel if name == "@panel" else set((Path(__file__).with_name(VERIFICATION_SETS) / name).read_text().split())
+
+
+def _set_sources(keys: np.ndarray, sources: np.ndarray, adducts: np.ndarray, wanted: set, passed: np.ndarray | None = None,
+                 limit: int = 16, allowed: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """The source each molecule of a set is guessed from, and which train rows of them it may be guessed from.
+
+    A molecule's source is the one with the most spectra of TEST_ADDUCTS (the first by number on a tie), one lab's
+    measurements as the test's are one lab's; a molecule with none is left out. At most `limit` of a source's spectra
+    stay, drawn by SEED and the source alone, so that what a molecule is guessed from does not depend on which other
+    molecules the set holds: results and caches stay valid as sets grow or shrink.
+
+    Args:
+        keys: InChIKey14 of every train spectrum's answer.
+        sources: _sources of every train spectrum.
+        adducts: Adduct of every train spectrum.
+        wanted: The molecules' InChIKey14s.
+        passed: Sources not to choose.
+        limit: Most spectra of a molecule.
+        allowed: Which train rows may be read at all, a mask; None allows all.
+
+    Returns:
+        The chosen sources, sorted, and a mask over train's rows.
+    """
+    frame = pd.DataFrame({"key": np.asarray(keys).astype(str), "source": sources})
+    frame = frame[frame["key"].isin(wanted) & np.isin(np.asarray(adducts).astype(str), TEST_ADDUCTS)
+                  & (True if allowed is None else allowed)]
+    if passed is not None:
+        frame = frame[~frame["source"].isin(passed)]
+    counted = frame.groupby(["key", "source"]).size().rename("spectra").reset_index().sort_values(
+        ["key", "spectra", "source"], ascending=[True, False, True]).drop_duplicates("key")
+    chosen = np.sort(counted["source"].to_numpy())
+    only = np.zeros(len(sources), bool)
+    for source, rows in frame[frame["source"].isin(chosen)].groupby("source").groups.items():
+        rows = np.asarray(rows)
+        only[np.random.default_rng([SEED, int(source)]).choice(rows, limit, replace=False)
+             if len(rows) > limit else rows] = True
+    return chosen, only
+
+
 def _identities(keys: pd.Series) -> np.ndarray:
     """Each train spectrum's identity: FPNET_FOLDS' identity group of its InChIKey14, which the metric's tautomer
     canonicalization reads as one structure. Withholding only a molecule's InChIKey14 leaves such a twin in the library,
@@ -3860,6 +3923,7 @@ def _validation_ranks(
     label: str | None = None,
     outside: bool = False,
     lowdoc: bool = False,
+    only: np.ndarray | None = None,
 ) -> pd.Series:
     """The reciprocal rank of each `scored` source, guessed from the spectra of sources not `held_out`.
 
@@ -3877,6 +3941,7 @@ def _validation_ranks(
         label: The split's name, labelling its rows of the CANDIDATES dump.
         outside: Whether each answer is guessed as one only PubChem holds, as TEST_LIKE_OUTSIDE_SPLIT (_OUTSIDE).
         lowdoc: Whether each answer is guessed as a poorly documented one, as TEST_LIKE_LOWDOC_SPLIT (_LOWDOC).
+        only: Which train rows may be guessed from, a mask; None lets every row of the scored sources.
 
     Returns:
         _reciprocal_ranks of the scored sources, by source.
@@ -3888,6 +3953,8 @@ def _validation_ranks(
     _CANDIDATE_SPLIT = label
     library = train[~np.isin(sources, held_out)]
     rows = np.flatnonzero(np.isin(sources, scored))
+    if only is not None:
+        rows = rows[only[rows]]
     spectra = train.iloc[rows].assign(molecule_id=sources[rows])
     answer_keys = spectra.groupby("molecule_id", sort=False)["inchikey14"].first().astype(str).to_dict()
     _OUTSIDE, _LOWDOC = (answer_keys if outside else None), (answer_keys if lowdoc else None)
@@ -3910,6 +3977,17 @@ def _validation_ranks(
     if not np.isclose(ranks.mean(), score, rtol=0, atol=1e-12):
         raise RuntimeError(f"Reciprocal ranks average {ranks.mean()}, but the metric scores them {score}")
     return ranks
+
+
+def _set_ranks(settings: dict, *arguments, **options) -> pd.Series:
+    """_validation_ranks under a registered set's `settings`, restored after: a set no spec2mol is fair to, say, turns
+    it off for its own splits alone."""
+    kept = {name: globals()[name] for name in settings}
+    globals().update(settings)
+    try:
+        return _validation_ranks(*arguments, **options)
+    finally:
+        globals().update(kept)
 
 
 _FORKED: tuple[dict[str, Callable], dict[str, dict]] | None = None  # _run_jobs' jobs and memos, inherited by forks
@@ -4117,8 +4195,11 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
         SIMULATOR_CACHE = data_dir.parent / "cache" / "simulated" / SIMULATOR_CACHE_FILE
     else:
         SIMULATORS = ()  # hours of a GPU for every split
-    if not VALIDATION_SPLITS or not set(VALIDATION_SPLITS.split("|")) <= {
-            TEST_LIKE_SPLIT, TEST_LIKE_NOVEL_SPLIT, TEST_LIKE_OUTSIDE_SPLIT, TEST_LIKE_LOWDOC_SPLIT}:
+    requested = set(VALIDATION_SPLITS.split("|"))
+    registered = {name: spec for name, spec in _registry()["sets"].items() if not spec.get("built_in")}
+    set_splits = {split for spec in registered.values() for split in spec["splits"]}
+    if not VALIDATION_SPLITS or not requested <= {
+            TEST_LIKE_SPLIT, TEST_LIKE_NOVEL_SPLIT, TEST_LIKE_OUTSIDE_SPLIT, TEST_LIKE_LOWDOC_SPLIT, *set_splits}:
         SPEC2MOL_POOL = SPEC2MOL_TIER = 0.0  # SPEC2MOL was trained on 95% of train's structures, the panel's held out
     PUBCHEM_FPNET_UNTIL = None  # every split's molecules get the tier's list, however long validation runs
     FPNET_FRAGMENT_UNTIL = None  # and their pool lists' fragment scores
@@ -4141,6 +4222,23 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
         natural = _natural_sources(train["inchikey14"].to_numpy(), sources, folds,
                                    set(meta.loc[meta["src"].isin([2, 3]), "key"]), VALIDATION_MOLECULES,
                                    NATURAL_MOLECULES, NATURAL_SKIP)
+    chosen_sets = {}  # each registered set a requested split reads: its sources and the rows they are guessed from
+    if requested & set_splits:
+        adducts = pd.read_parquet(data_dir / "train.parquet", columns=["adduct"])["adduct"].to_numpy()
+        units = pd.read_parquet(data_dir / "train.parquet", columns=["collision_energy_orig_units"])[
+            "collision_energy_orig_units"].astype(str).to_numpy()
+        answers = train["inchikey14"].to_numpy()
+        panel_keys = set(np.asarray(answers).astype(str)[np.isin(sources, test_like)])
+        for name, spec in registered.items():
+            if set(spec["splits"]) & requested:
+                own = np.setdiff1d(sources, test_like) if spec.get("from") == "@panel" else None  # only those are read
+                chosen_sets[name] = _set_sources(answers, sources, adducts, _set_molecules(spec["molecules"], panel_keys),
+                                                 own if own is not None else
+                                                 test_like if spec.get("skip") == "@panel" else None,
+                                                 spec.get("spectra", 16),
+                                                 np.isin(units, KNOWN_ENERGY) if spec.get("energy_known") else None)
+                console.log(f"Set {name}: {len(chosen_sets[name][0]):,} molecules, "
+                            f"{int(chosen_sets[name][1].sum()):,} spectra")
     policy, model = _ranking_policy(data_dir) if FITTED_RANKER else ({}, None)
     if ANALOGS and ANALOG_TIES == "prior":
         _train_morgan(train)  # once, before the splits fork
@@ -4148,7 +4246,7 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
         _pubchem_parts(_pubchem_dir())  # once, before the splits fork
     if FPNET:  # the guessed spectra's peaks in one pass over train, before the splits fork
         guessed = np.concatenate([holdout, test_like, *(fold_sources[:VALIDATION_MOLECULES] for fold_sources in folds),
-                                  *natural])
+                                  *natural, *(picked for picked, _ in chosen_sets.values())])
         _QUERY_PEAKS = _query_peaks(data_dir / "train.parquet", np.flatnonzero(np.isin(sources, guessed)),
                                     [*FPNET_COLUMNS, *SIMULATOR_COLUMNS] if VALIDATION_SIMULATORS else None)
         _pool()
@@ -4194,6 +4292,17 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
                                                test_like, row_vectors, memos, policy=policy, model=model,
                                                chemistry_cache=chemistry_cache, novel_of=_novel_of(learned_withheld, -1),
                                                label=TEST_LIKE_LOWDOC_SPLIT, lowdoc=True)
+        molecule_of = pd.Series(identities).groupby(sources).first() if chosen_sets else None
+        for name, (picked, rows_of_set) in chosen_sets.items():
+            everything = _sources_of_molecules(sources, identities, picked)
+            for split, condition in registered[name]["splits"].items():
+                reach, as_outside, as_lowdoc = VERIFICATION_CONDITIONS[condition]
+                scored = picked if reach == "molecule" else \
+                    picked[molecule_of.map(molecule_of.value_counts()).loc[picked].to_numpy() > 1]  # with another source
+                jobs[split] = partial(_set_ranks, registered[name].get("settings", {}), train, sources,
+                                      np.concatenate([apart, everything if reach == "molecule" else picked]), scored,
+                                      row_vectors, memos, chemistry_cache=chemistry_cache, label=split,
+                                      outside=as_outside, lowdoc=as_lowdoc, only=rows_of_set)
         if VALIDATION_SPLITS:
             jobs = {split: job for split, job in jobs.items() if split in VALIDATION_SPLITS.split("|")}
         # A forked process cannot share the chemistry cache's SQLite connection.
@@ -4206,7 +4315,9 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     for split, label in (("holdout", "Holdout"), (TEST_LIKE_SPLIT, TEST_LIKE),
                          (TEST_LIKE_NOVEL_SPLIT, f"{TEST_LIKE}, none in train"),
                          (TEST_LIKE_OUTSIDE_SPLIT, f"{TEST_LIKE}, none in train or the pool, poorly documented"),
-                         (TEST_LIKE_LOWDOC_SPLIT, f"{TEST_LIKE}, none in train, poorly documented")):
+                         (TEST_LIKE_LOWDOC_SPLIT, f"{TEST_LIKE}, none in train, poorly documented"),
+                         *((split, f"Set {name}, {split}") for name in chosen_sets
+                           for split in registered[name]["splits"])):
         if split in ranks:
             console.log(f"{label} MRR@25: {ranks[split].mean():.4f}")
     fresh = [split_ranks for split, split_ranks in ranks.items() if split.startswith("natural")]
