@@ -96,8 +96,8 @@ def judge(base: str, other: str, half: str = "all", shown: bool = True) -> str:
             for down, loss in worse.items():
                 print(f"  of these two classes alone: better only if share({up}) / share({down}) > {-loss / gain:.2f}")
         if SHARES and set(rows) <= set(SHARES):
-            total = sum(SHARES[name] * row[0] for name, row in rows.items())
-            print(f"  every class at its point estimate and the measured shares: {total:+.4f}")
+            plain, weighed = (sum(SHARES[name] * row[index] for name, row in rows.items()) for index in (0, 3))
+            print(f"  every class at its point estimate and the measured shares: {plain:+.4f}, as the test {weighed:+.4f}")
     return word
 
 
