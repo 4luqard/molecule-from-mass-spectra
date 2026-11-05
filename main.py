@@ -124,6 +124,13 @@ TEST_LIKE = "enveda-np-examples"  # "the closest library to the test set": commo
 # test set's instruments and processed by its pipeline (the competition's data page)
 TEST_LIKE_SPLIT = "np"  # the validation split of TEST_LIKE's molecules, held out of every library as the holdout is
 TEST_LIKE_NOVEL_SPLIT = "novel"  # TEST_LIKE's molecules again, every source of theirs out of every library and de novo
+TEST_LIKE_OUTSIDE_SPLIT = "outside"  # TEST_LIKE's molecules as novel guesses them, each answer also out of the pool and
+# read by both PubChem lists as OUTSIDE_CITED documented and no natural product: the test's class 2 answers only
+# PubChem holds, about half of it by the composition fits (docs/own-beams.md), which no other split holds
+TEST_LIKE_LOWDOC_SPLIT = "lowdoc"  # TEST_LIKE's molecules as novel guesses them, each answer read as OUTSIDE_CITED
+# documented by the pool and both PubChem lists, its natural-product flag kept (COCONUT holds it): the test's in-pool
+# class 2 answers, far less documented than the panel's, on which documentation alone scored 0.193 on the board
+OUTSIDE_CITED = 0.0  # ln(1 + substance records) + ln(1 + PubMed articles) of an outside or lowdoc split's answer
 VALIDATION_SPLITS = ""  # the splits _validate scores, joined by "|" ("fold1|fold2"), so one validation can be shared
 # between kernels; empty scores every split
 NATURAL_MOLECULES = 0  # natural products (answers among FPNET_POOL's COCONUT structures) of each CV fold scored beyond
@@ -1927,6 +1934,11 @@ def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_ke
             for index, start, stop in windows] or [np.empty(0, np.float32)])
         natural = np.concatenate([parts[index]["np"][start:stop] > 0 for index, start, stop in windows]
                                  or [np.empty(0, bool)])
+        if _OUTSIDE and molecule_id in _OUTSIDE:  # TEST_LIKE_OUTSIDE_SPLIT: its answer poorly documented, no NP
+            answer = keys == _OUTSIDE[molecule_id].encode()
+            cited[answer], natural[answer] = OUTSIDE_CITED, False
+        if _LOWDOC and molecule_id in _LOWDOC:  # TEST_LIKE_LOWDOC_SPLIT: its answer poorly documented
+            cited[keys == _LOWDOC[molecule_id].encode()] = OUTSIDE_CITED
         documentation = cited + np.float32(PUBCHEM_NP_BONUS) * natural
         seen = np.zeros(len(keys), bool)
         if PUBCHEM_SEEN_PENALTY and len(held):
@@ -1995,6 +2007,8 @@ def _documented_placed(guesses: list[str], scored: list[tuple[str, str, float]],
 # ---- FPNet ----
 
 _FPNET = None  # (the checkpoints read, FPNET_CHECKPOINTS' and FPNET_EXTRA's FPNets), loaded once per process
+_OUTSIDE: dict[str, str] | None = None  # each molecule's answer InChIKey14 while TEST_LIKE_OUTSIDE_SPLIT is guessed
+_LOWDOC: dict[str, str] | None = None  # and while TEST_LIKE_LOWDOC_SPLIT is
 _FOLDS = None  # FPNET_FOLDS' identity fold of each InChIKey14, and the panel's InChIKey14s, read once per process
 _POOL = None  # FPNET_POOL's masses, InChIKey14s, SMILES, documentation and packed fingerprints, read once per process
 _POOL_LOCK = threading.Lock()  # held while they are read, so a caller waits for _prefetched_pool's read
@@ -2556,7 +2570,11 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
         if FPNET_STANDARDIZED and len(scores) > 1:
             best = np.sort(scores)[-FPNET_STANDARDIZED:]
             scores = (scores - best.mean()) / max(float(best.std()), 1e-6)
-        scores = scores + np.float32(FPNET_POP) * documentation[start:stop]
+        window_documentation = documentation[start:stop]
+        if _LOWDOC and molecule_id in _LOWDOC:  # TEST_LIKE_LOWDOC_SPLIT: its answer poorly documented
+            window_documentation = np.where(keys[start:stop].astype(str) == _LOWDOC[molecule_id],
+                                            np.float32(OUTSIDE_CITED), window_documentation)
+        scores = scores + np.float32(FPNET_POP) * window_documentation
         seen = np.zeros(stop - start, bool)
         if len(held):
             window = keys[start:stop].astype(object)
@@ -2564,10 +2582,12 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
                 & ~np.isin(window, list((matched or {}).get(molecule_id, ())))
             scores = scores - np.float32(FPNET_SEEN_PENALTY) * seen
         if CANDIDATES is not None:
-            _dump_pooled(molecule_id, keys[start:stop], fz, scores, documentation[start:stop], seen, start, stop)
+            _dump_pooled(molecule_id, keys[start:stop], fz, scores, window_documentation, seen, start, stop)
         if FPNET_RANKER is not None or FPNET_LEARNED is not None:
-            rows = _pool_rows(keys[start:stop], fz, scores, documentation[start:stop])
-            features = _pool_features(keys[start:stop][rows], fz[rows], documentation[start:stop][rows], seen[rows],
+            rows = _pool_rows(keys[start:stop], fz, scores, window_documentation)
+            if _OUTSIDE and molecule_id in _OUTSIDE:  # TEST_LIKE_OUTSIDE_SPLIT: its answer is no pool structure
+                rows = rows[keys[start:stop][rows].astype(str) != _OUTSIDE[molecule_id]]
+            features = _pool_features(keys[start:stop][rows], fz[rows], window_documentation[rows], seen[rows],
                                       (scored or {}).get(molecule_id, []), library_keys or set())
             scores = np.full(stop - start, -np.inf)
             learned, support_weight, fragment_weight = _pool_weights()
@@ -2952,6 +2972,11 @@ def _tier_guesses(molecule_id: str, start: int, stop: int, packed: np.ndarray, v
     fz = _byte_scores(logits[molecule_id], packed)
     cited = tier["lsid"][start:stop].astype(np.float32) + tier["lpmid"][start:stop].astype(np.float32)
     natural = tier["np"][start:stop] > 0
+    if _OUTSIDE and molecule_id in _OUTSIDE:  # TEST_LIKE_OUTSIDE_SPLIT: its answer poorly documented, no NP
+        answer = keys == _OUTSIDE[molecule_id].encode()
+        cited[answer], natural[answer] = OUTSIDE_CITED, False
+    if _LOWDOC and molecule_id in _LOWDOC:  # TEST_LIKE_LOWDOC_SPLIT: its answer poorly documented
+        cited[keys == _LOWDOC[molecule_id].encode()] = OUTSIDE_CITED
     seen = np.zeros(len(keys), bool)
     if PUBCHEM_SEEN_PENALTY and len(held):
         kept = np.array([key.encode() for key in (matched or {}).get(molecule_id, ())], dtype="S14")
@@ -3756,6 +3781,8 @@ def _validation_ranks(
     chemistry_cache: ChemistryCache | None = None,
     novel_of: Callable | None = None,
     label: str | None = None,
+    outside: bool = False,
+    lowdoc: bool = False,
 ) -> pd.Series:
     """The reciprocal rank of each `scored` source, guessed from the spectra of sources not `held_out`.
 
@@ -3771,6 +3798,8 @@ def _validation_ranks(
         memos: _score's memos of the metric's RDKit calls.
         novel_of: _novel_of's de novo guesses of the scored molecules; None guesses none.
         label: The split's name, labelling its rows of the CANDIDATES dump.
+        outside: Whether each answer is guessed as one only PubChem holds, as TEST_LIKE_OUTSIDE_SPLIT (_OUTSIDE).
+        lowdoc: Whether each answer is guessed as a poorly documented one, as TEST_LIKE_LOWDOC_SPLIT (_LOWDOC).
 
     Returns:
         _reciprocal_ranks of the scored sources, by source.
@@ -3778,11 +3807,13 @@ def _validation_ranks(
     Raises:
         RuntimeError: If their mean is not the competition's score of them.
     """
-    global _CANDIDATE_SPLIT
+    global _CANDIDATE_SPLIT, _LOWDOC, _OUTSIDE
     _CANDIDATE_SPLIT = label
     library = train[~np.isin(sources, held_out)]
     rows = np.flatnonzero(np.isin(sources, scored))
     spectra = train.iloc[rows].assign(molecule_id=sources[rows])
+    answer_keys = spectra.groupby("molecule_id", sort=False)["inchikey14"].first().astype(str).to_dict()
+    _OUTSIDE, _LOWDOC = (answer_keys if outside else None), (answer_keys if lowdoc else None)
     console.log(f"Guessing {len(scored):,} molecules ({len(rows):,} spectra) from {len(library):,} train spectra")
     if chemistry_cache is None:
         queries = row_vectors(rows)
@@ -3795,6 +3826,7 @@ def _validation_ranks(
     else:
         guesses = _configured_guesses(train, library, spectra, row_vectors(rows), row_vectors,
                                      policy or {}, model, chemistry_cache)
+    _OUTSIDE = _LOWDOC = None
     answers = spectra.groupby("molecule_id", sort=False)["normalized_smiles"].first().to_dict()
     score = _score(guesses, answers, memos, chemistry_cache)
     ranks = _reciprocal_ranks(guesses, answers, memos)
@@ -4005,7 +4037,8 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     METRIC_DISTINCT = False  # monotone by construction, and minutes of tautomer canonicalization here
     FPNET_EXTRA = ()  # FPNET_EXTRA's FPNets were trained on every train molecule, so they would read answers they saw
     SIMULATORS = ()  # hours of a GPU for every split
-    if not VALIDATION_SPLITS or not set(VALIDATION_SPLITS.split("|")) <= {TEST_LIKE_SPLIT, TEST_LIKE_NOVEL_SPLIT}:
+    if not VALIDATION_SPLITS or not set(VALIDATION_SPLITS.split("|")) <= {
+            TEST_LIKE_SPLIT, TEST_LIKE_NOVEL_SPLIT, TEST_LIKE_OUTSIDE_SPLIT, TEST_LIKE_LOWDOC_SPLIT}:
         SPEC2MOL_POOL = SPEC2MOL_TIER = 0.0  # SPEC2MOL was trained on 95% of train's structures, the panel's held out
     PUBCHEM_FPNET_UNTIL = None  # every split's molecules get the tier's list, however long validation runs
     FPNET_FRAGMENT_UNTIL = None  # and their pool lists' fragment scores
@@ -4070,6 +4103,15 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
                                               test_like, row_vectors, memos, policy=policy, model=model,
                                               chemistry_cache=chemistry_cache,
                                               novel_of=_novel_of(learned_withheld, -1), label=TEST_LIKE_NOVEL_SPLIT)
+        jobs[TEST_LIKE_OUTSIDE_SPLIT] = partial(_validation_ranks, train, sources, np.concatenate([apart, withheld]),
+                                                test_like, row_vectors, memos, policy=policy, model=model,
+                                                chemistry_cache=chemistry_cache,
+                                                novel_of=_novel_of(learned_withheld, -1),
+                                                label=TEST_LIKE_OUTSIDE_SPLIT, outside=True)
+        jobs[TEST_LIKE_LOWDOC_SPLIT] = partial(_validation_ranks, train, sources, np.concatenate([apart, withheld]),
+                                               test_like, row_vectors, memos, policy=policy, model=model,
+                                               chemistry_cache=chemistry_cache, novel_of=_novel_of(learned_withheld, -1),
+                                               label=TEST_LIKE_LOWDOC_SPLIT, lowdoc=True)
         if VALIDATION_SPLITS:
             jobs = {split: job for split, job in jobs.items() if split in VALIDATION_SPLITS.split("|")}
         # A forked process cannot share the chemistry cache's SQLite connection.
@@ -4080,7 +4122,9 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     if scores:
         console.log(f"CV MRR@25: {np.mean(scores):.4f} ± {np.std(scores):.4f}")
     for split, label in (("holdout", "Holdout"), (TEST_LIKE_SPLIT, TEST_LIKE),
-                         (TEST_LIKE_NOVEL_SPLIT, f"{TEST_LIKE}, none in train")):
+                         (TEST_LIKE_NOVEL_SPLIT, f"{TEST_LIKE}, none in train"),
+                         (TEST_LIKE_OUTSIDE_SPLIT, f"{TEST_LIKE}, none in train or the pool, poorly documented"),
+                         (TEST_LIKE_LOWDOC_SPLIT, f"{TEST_LIKE}, none in train, poorly documented")):
         if split in ranks:
             console.log(f"{label} MRR@25: {ranks[split].mean():.4f}")
     fresh = [split_ranks for split, split_ranks in ranks.items() if split.startswith("natural")]
