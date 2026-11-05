@@ -16,10 +16,12 @@ The stand-ins of two classes are the test's kind of molecule read from other ins
 panel's splits, real timsTOF spectra of common molecules the simulators saw: the right instrument and the wrong molecules,
 the opposite flaws, so a change that holds on both rests on neither. The instrument line compares the same molecules read
 from timsTOF and from other instruments: a range off 0 says the change does not carry between them, as a change resting on
-library matches does not, and the verdict then needs the timsTOF reading beside it.
+library matches does not, and the verdict then needs the timsTOF reading beside it. The reading line says where a board
+reading of the change may fall on 125 molecules if the verdict is right: a status check that decides nothing.
 
 Usage: python3 scripts/verify_change.py [--half develop|confirm|all] BASE OTHER [BASE OTHER ...]
        python3 scripts/verify_change.py --controls
+       python3 scripts/verify_change.py --readings
 """
 import argparse
 import hashlib
@@ -30,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import board_ledger as ledger  # noqa: E402
 import verify_report as report  # noqa: E402
 
 VERDICT_CLASSES = {name: tuple(spec["verdict"]) for name, spec in report.REGISTRY["classes"].items()}  # a molecule in two
@@ -44,6 +47,9 @@ SEED = 13
 ALPHA = 0.01  # a class's range: calibrated on sign-flipped real changes, with no effect in them, it falsely proves 1.15% of
 # the time, inside the 1.67% that three classes allow; the 0.05 / 3 percentile range ran narrow, 2.2%, on these skewed changes
 LEAST_MOVED = 10  # molecules that must have moved for a class to count as proven
+BOARD_MOLECULES = 125  # the public board's, the sample a reading of a change is
+READING_DRAWS = 20000
+READING_RANGE = (5, 95)  # percentiles of a reading a verdict allows
 CONTROLS = [  # (base, other, verdicts it may reach, why); each answer holds by construction, not by belief about a change
     ("w80", "sim1w60", ("NOT PROVEN",), "no-op: window 60 and 80 rank alike on nearly every molecule"),
     ("sim1w60", "w80", ("NOT PROVEN",), "the same pair reversed"),
@@ -95,6 +101,29 @@ def instrument_gap(base: str, other: str, half: str = "all") -> tuple[float, flo
     return interval(pd.DataFrame({"change": values, "weight": 1.0}))[:3]
 
 
+def _reading(frames: dict[str, pd.DataFrame], shares: np.ndarray, spreads: np.ndarray) -> np.ndarray:
+    """Simulated board readings of a change: the public molecules of each class drawn from its stand-ins as the test's
+    population weighs them, the classes' sizes from the measured shares and their ranges; class 3 moves nothing"""
+    rng = np.random.default_rng(SEED)
+    drawn = rng.normal(shares, spreads, (READING_DRAWS, len(shares))).clip(0, 1)
+    readings = np.zeros(READING_DRAWS)
+    for column, frame in enumerate(frames.values()):
+        values, weights = frame["change"].to_numpy(float), frame["weight"].to_numpy(float)
+        counts = rng.binomial(BOARD_MOLECULES, drawn[:, column])
+        picks = rng.choice(len(values), (READING_DRAWS, int(counts.max())), p=weights / weights.sum())
+        readings += (values[picks] * (np.arange(picks.shape[1]) < counts[:, None])).sum(axis=1) / BOARD_MOLECULES
+    return readings
+
+
+def reading(base: str, other: str, classes: dict[str, tuple] = VERDICT_CLASSES) -> np.ndarray:
+    """Simulated board readings of a change on `classes`' stand-ins, at the shares the probes measured"""
+    ranges = report.share_ranges(100)
+    names = [name for name in classes if name in SHARES]
+    frames = {name: changes(base, other, classes[name], "all") for name in names}
+    return _reading(frames, np.array([SHARES[name] for name in names]),
+                    np.array([(ranges[name][1] - ranges[name][0]) / 3.92 for name in names]))
+
+
 def carries(rows: dict, timstof: dict, gap: tuple[float, float, float] | None) -> bool:
     """False when the same molecules move differently by instrument, or timsTOF proves a class the opposite way"""
     if gap is not None and (gap[1] > 0 or gap[2] < 0):
@@ -139,13 +168,33 @@ def judge(base: str, other: str, half: str = "all", shown: bool = True) -> str:
             print(f"  other instruments less timsTOF on the same molecules: {gap[0]:+.4f} [{gap[1]:+.4f}, {gap[2]:+.4f}]")
         if timstof:
             print(f"  instrument: {'carries' if carries(rows, timstof, gap) else 'DOES NOT CARRY, read it on timsTOF'}")
+        if SHARES:
+            for name, classes in (("the stand-ins", VERDICT_CLASSES), ("timsTOF", TIMSTOF_CLASSES)):
+                low, high = np.percentile(reading(base, other, classes), READING_RANGE)
+                print(f"  a board reading if {name} are right: {low:+.4f} to {high:+.4f} (status, decides nothing)")
     return word
+
+
+def readings_table() -> None:
+    """Status only: every board change against the range the molecules' own changes allow it, on each set of stand-ins"""
+    for name, classes in (("the stand-ins", VERDICT_CLASSES), ("timsTOF", TIMSTOF_CLASSES)):
+        print(f"{name}:\n  {'change':32s} {'board':>7s} {'mean':>8s} {'sd':>7s} {'z':>6s}  range")
+        scores, inside = [], 0
+        for candidate, base, board, note in ledger.CHANGES:
+            simulated = reading(base, candidate, classes)
+            low, high = np.percentile(simulated, READING_RANGE)
+            scores.append((board - simulated.mean()) / simulated.std())
+            inside += low <= board <= high
+            print(f"  {base + ' to ' + candidate:32s} {board:+7.3f} {simulated.mean():+8.4f} {simulated.std():7.4f} "
+                  f"{scores[-1]:+6.2f}  {low:+.4f} to {high:+.4f}")
+        print(f"  rms z {np.sqrt(np.mean(np.square(scores))):.2f}; inside the range {inside} of {len(scores)}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--half", choices=("develop", "confirm", "all"), default="develop")
     parser.add_argument("--controls", action="store_true")
+    parser.add_argument("--readings", action="store_true")
     parser.add_argument("labels", nargs="*")
     args = parser.parse_args()
     if args.controls:
@@ -155,6 +204,9 @@ def main() -> int:
             failed += word not in expected
             print(f"{'ok  ' if word in expected else 'FAIL'} {other} against {base}: {word}, expected {expected}: {why}")
         return 1 if failed else 0
+    if args.readings:
+        readings_table()
+        return 0
     for base, other in zip(args.labels[::2], args.labels[1::2]):
         judge(base, other, args.half)
     return 0
