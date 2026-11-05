@@ -347,5 +347,45 @@ def test_fingerprinted_guesses_rank_apigenin_among_its_isomers(fingerprinted):
     assert APIGENIN[0] in [key for _, key in fingerprinted][:5]
 
 
+def test_an_outside_answer_is_no_pool_structure(apigenin, fingerprinted, monkeypatch):
+    """In the outside split the answer is a structure only PubChem holds: the pool list never guesses it, and the
+    rest keep their order"""
+    monkeypatch.setattr(main, "_OUTSIDE", {"m_0": APIGENIN[0]})
+    outside = main._fingerprinted(*apigenin)["m_0"]
+    assert APIGENIN[0] not in [key for _, key in outside] and len(outside) == len(fingerprinted)
+    assert [key for _, key in outside][:4] == [key for _, key in fingerprinted if key != APIGENIN[0]][:4]
+
+
+def test_an_outside_answer_loses_its_documentation_in_the_tier(monkeypatch):
+    """In the outside split the tier reads the answer as undocumented and not a natural product: the best documented
+    structure of three equal ones by FPNet falls to last"""
+    keys = np.array([b"ANSWERANSWERAA", b"OTHEROTHEROTHE", b"THIRDTHIRDTHIR"], dtype="S14")
+    tier = {"lsid": np.array([5.0, 1.0, 0.5], np.float16), "lpmid": np.array([3.0, 0.5, 0.2], np.float16),
+            "np": np.array([1, 0, 0], np.uint8)}
+    text = b"CCOCCNCCC"
+    arguments = ("m_0", 0, 3, np.zeros((3, 1279), np.uint8), np.ones(3, bool), np.array([0, 3, 6, 9]), text, keys,
+                 tier, {"m_0": np.zeros(10226, np.float32)}, np.zeros(0, "S14"), None)
+    assert [key for _, key in main._tier_guesses(*arguments)][0] == "ANSWERANSWERAA"
+    monkeypatch.setattr(main, "_OUTSIDE", {"m_0": "ANSWERANSWERAA"})
+    assert [key for _, key in main._tier_guesses(*arguments)] == ["OTHEROTHEROTHE", "THIRDTHIRDTHIR", "ANSWERANSWERAA"]
+
+
+def test_a_lowdoc_answer_keeps_its_natural_product_flag_but_not_its_citations(monkeypatch):
+    """In the lowdoc split the tier reads the answer as uncited but still a natural product, so it falls below cited
+    structures yet stays above an uncited one without the flag; in the outside split it falls below that one too"""
+    keys = np.array([b"ANSWERANSWERAA", b"OTHEROTHEROTHE", b"THIRDTHIRDTHIR", b"FOURTHFOURTHFO"], dtype="S14")
+    tier = {"lsid": np.array([5.0, 1.0, 4.0, 2.0], np.float16), "lpmid": np.array([3.0, 1.0, 3.5, 1.0], np.float16),
+            "np": np.array([1, 1, 0, 0], np.uint8)}
+    arguments = ("m_0", 0, 4, np.zeros((4, 1279), np.uint8), np.ones(4, bool), np.array([0, 3, 6, 9, 12]),
+                 b"CCOCCNCCCCCS", keys, tier, {"m_0": np.zeros(10226, np.float32)}, np.zeros(0, "S14"), None)
+    ranked = lambda: [key for _, key in main._tier_guesses(*arguments)]
+    assert ranked() == ["ANSWERANSWERAA", "THIRDTHIRDTHIR", "OTHEROTHEROTHE", "FOURTHFOURTHFO"]
+    monkeypatch.setattr(main, "_LOWDOC", {"m_0": "ANSWERANSWERAA"})
+    assert ranked() == ["THIRDTHIRDTHIR", "OTHEROTHEROTHE", "ANSWERANSWERAA", "FOURTHFOURTHFO"]
+    monkeypatch.setattr(main, "_LOWDOC", None)
+    monkeypatch.setattr(main, "_OUTSIDE", {"m_0": "ANSWERANSWERAA"})
+    assert ranked() == ["THIRDTHIRDTHIR", "OTHEROTHEROTHE", "FOURTHFOURTHFO", "ANSWERANSWERAA"]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -151,7 +151,8 @@ def test_validate_saves_every_split(tmp_path, monkeypatch, processes):
     main._validate(tmp_path, train, tmp_path / "run")
     records = pd.read_parquet(tmp_path / "run" / "molecules.parquet")
     holdout, folds = _splits(sources, np.random.default_rng(SEED), apart=test_like)
-    expected = {"holdout": holdout, main.TEST_LIKE_SPLIT: test_like, main.TEST_LIKE_NOVEL_SPLIT: test_like} | {
+    expected = {"holdout": holdout, main.TEST_LIKE_SPLIT: test_like, main.TEST_LIKE_NOVEL_SPLIT: test_like,
+                main.TEST_LIKE_OUTSIDE_SPLIT: test_like, main.TEST_LIKE_LOWDOC_SPLIT: test_like} | {
         f"fold{k}": fold[:VALIDATION_MOLECULES] for k, fold in enumerate(folds, 1)}
     assert {split: sorted(group.molecule) for split, group in records.groupby("split")} == {
         split: sorted(molecules) for split, molecules in expected.items()}
@@ -161,7 +162,8 @@ def test_validate_saves_every_split(tmp_path, monkeypatch, processes):
     assert (records.inchikey14 == [f"K{molecule - (molecule % 25 == 1):013d}" for molecule in records.molecule]).all()
     if processes == 1:  # forked jobs' calls stay in their processes
         withheld = [np.isin(others, held_out).all() for scored, held_out in calls if np.array_equal(scored, test_like)]
-        assert sorted(withheld) == [False, True]  # np's library keeps its molecules' other sources, novel's does not
+        assert sorted(withheld) == [False, True, True, True]  # np's library keeps its molecules' other sources,
+        # novel's, outside's and lowdoc's do not
 
 
 if __name__ == "__main__":
