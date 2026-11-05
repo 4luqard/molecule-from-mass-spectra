@@ -2268,9 +2268,9 @@ def _spec2mol_queries(peaks: pd.DataFrame) -> dict[str, np.ndarray]:
             embedded.append(network.encode_spectra(columns[0].float(), columns[1].long(), columns[2].float(),
                                                    columns[3].long()).float().cpu().numpy())
     embedded = np.concatenate(embedded) if embedded else np.zeros((0, 0), np.float32)
-    queries = {}
+    queries = {}  # keyed as `peaks` names its molecules: strings on Kaggle, train sources in validation
     for (molecule_id, _), row in zip(read, embedded):
-        queries.setdefault(str(molecule_id), []).append(row)
+        queries.setdefault(molecule_id, []).append(row)
     return {molecule_id: np.mean(rows, axis=0) for molecule_id, rows in queries.items()}
 
 
