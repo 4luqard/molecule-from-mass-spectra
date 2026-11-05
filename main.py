@@ -2035,6 +2035,7 @@ _FPNET = None  # (the checkpoints read, FPNET_CHECKPOINTS' and FPNET_EXTRA's FPN
 _OUTSIDE: dict[str, str] | None = None  # each molecule's answer InChIKey14 while TEST_LIKE_OUTSIDE_SPLIT is guessed
 _LOWDOC: dict[str, str] | None = None  # and while TEST_LIKE_LOWDOC_SPLIT is
 _FOLDS = None  # FPNET_FOLDS' identity fold of each InChIKey14, and the panel's InChIKey14s, read once per process
+_UNTRAINED: set = set()  # answers of registered external spectra no train structure is: no model saw them
 _POOL = None  # FPNET_POOL's masses, InChIKey14s, SMILES, documentation and packed fingerprints, read once per process
 _POOL_LOCK = threading.Lock()  # held while they are read, so a caller waits for _prefetched_pool's read
 _QUERY_PEAKS: pd.DataFrame | None = None  # FPNET_COLUMNS of the train rows _validate guesses, read before it forks
@@ -2348,7 +2349,8 @@ def _fpnet_folds(spectra: pd.DataFrame) -> dict[str, tuple[int, ...]]:
     folds, panel = _FOLDS
     every = tuple(range(len(FPNET_CHECKPOINTS)))
     answers = spectra.groupby("molecule_id", sort=False)["inchikey14"].first().astype(str)
-    return {molecule_id: every if key in panel else (int(folds[key]),) for molecule_id, key in answers.items()}
+    return {molecule_id: every if key in panel or key in _UNTRAINED else (int(folds[key]),)
+            for molecule_id, key in answers.items()}
 
 
 def _fpnet_logits(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None = None) -> dict[str, np.ndarray]:
@@ -3750,6 +3752,13 @@ def _set_molecules(name: str, panel: set) -> set:
     return panel if name == "@panel" else set((Path(__file__).with_name(VERIFICATION_SETS) / name).read_text().split())
 
 
+def _set_file(spec: dict) -> Path:
+    """A registered set's own spectra: `file` in the private dataset `dataset` names, or beside the registry"""
+    directory = _dataset_dir(*spec["dataset"].split("/")) if spec.get("dataset") \
+        else Path(__file__).with_name(VERIFICATION_SETS)
+    return directory / spec["file"]
+
+
 def _set_sources(keys: np.ndarray, sources: np.ndarray, adducts: np.ndarray, wanted: set, passed: np.ndarray | None = None,
                  limit: int = 16, allowed: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """The source each molecule of a set is guessed from, and which train rows of them it may be guessed from.
@@ -3785,6 +3794,45 @@ def _set_sources(keys: np.ndarray, sources: np.ndarray, adducts: np.ndarray, wan
         only[np.random.default_rng([SEED, int(source)]).choice(rows, limit, replace=False)
              if len(rows) > limit else rows] = True
     return chosen, only
+
+
+def _with_external(train: pd.DataFrame, sources: np.ndarray, libraries: np.ndarray, row_vectors: RowVectors,
+                   adducts: np.ndarray, frames: list[pd.DataFrame]) -> tuple:
+    """Train with registered sets' own spectra after its rows, for a set of data train does not hold.
+
+    An external file has test.parquet's columns, the columns TRAIN_COLUMNS adds (its answers) and "ingest_lib". Its
+    molecules number their sources by a hash of their InChIKey14, so a molecule's number and its caches stay as files
+    come and go. Train's own rows, which everything already computed is keyed by, stay as they are; _validate keeps
+    these rows out of every library.
+
+    Returns:
+        train, sources, libraries, row_vectors and adducts with those spectra after train's, then the spectra's peaks
+        indexed by their new rows.
+    """
+    base, joined = len(train), pd.concat(frames, ignore_index=True)
+    numbers = np.array([int(hashlib.sha256(str(key).encode()).hexdigest()[:12], 16) for key in joined["inchikey14"]],
+                       np.int64) + int(sources.max()) + 1
+    columns = {}
+    for column in train.columns:
+        if isinstance(train[column].dtype, pd.CategoricalDtype):
+            columns[column] = pd.api.types.union_categoricals(
+                [train[column].array, pd.Categorical(joined[column].astype(str))])
+        else:
+            columns[column] = np.concatenate([train[column].to_numpy(), joined[column].to_numpy()])
+    vectors = _vectors(pa.Table.from_pandas(joined[PEAK_COLUMNS], preserve_index=False))
+
+    def extended(rows: np.ndarray) -> sparse.csr_matrix:
+        rows = np.asarray(rows)
+        inside = rows < base
+        return sparse.vstack(([row_vectors(rows[inside])] if inside.any() else [])
+                             + ([vectors[rows[~inside] - base]] if (~inside).any() else []), format="csr")
+
+    peaks = joined[[*FPNET_COLUMNS, *(column for column in SIMULATOR_COLUMNS if column in joined)]].copy()
+    peaks.index = np.arange(base, base + len(joined))
+    return (pd.DataFrame(columns), np.concatenate([sources.astype(np.int64), numbers]),
+            np.concatenate([np.asarray(libraries, dtype=object), joined["ingest_lib"].astype(str).to_numpy(dtype=object)]),
+            extended, np.concatenate([np.asarray(adducts, dtype=object), joined["adduct"].astype(str).to_numpy(dtype=object)]),
+            peaks)
 
 
 def _identities(keys: pd.Series) -> np.ndarray:
@@ -4186,7 +4234,7 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
     global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, FPNET_EXTRA, FPNET_FRAGMENT_UNTIL, METRIC_DISTINCT, \
-        PUBCHEM_FPNET_UNTIL, SIMULATOR_CACHE, SIMULATORS, SPEC2MOL_POOL, SPEC2MOL_TIER, _QUERY_PEAKS
+        PUBCHEM_FPNET_UNTIL, SIMULATOR_CACHE, SIMULATORS, SPEC2MOL_POOL, SPEC2MOL_TIER, _QUERY_PEAKS, _UNTRAINED
     ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     FPNET_CACHE = data_dir.parent / "cache" / "fpnet"
     METRIC_DISTINCT = False  # monotone by construction, and minutes of tautomer canonicalization here
@@ -4223,17 +4271,29 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
                                    set(meta.loc[meta["src"].isin([2, 3]), "key"]), VALIDATION_MOLECULES,
                                    NATURAL_MOLECULES, NATURAL_SKIP)
     chosen_sets = {}  # each registered set a requested split reads: its sources and the rows they are guessed from
+    external_peaks, external = None, np.empty(0, np.int64)  # a set's own spectra, past train's rows
+    train_rows = len(train)
     if requested & set_splits:
         adducts = pd.read_parquet(data_dir / "train.parquet", columns=["adduct"])["adduct"].to_numpy()
         units = pd.read_parquet(data_dir / "train.parquet", columns=["collision_energy_orig_units"])[
             "collision_energy_orig_units"].astype(str).to_numpy()
+        frames = {name: pd.read_parquet(_set_file(spec)) for name, spec in registered.items()
+                  if spec.get("file") and set(spec["splits"]) & requested}
+        if frames:
+            train, sources, libraries, row_vectors, adducts, external_peaks = _with_external(
+                train, sources, libraries, row_vectors, adducts, list(frames.values()))
+            external = np.unique(sources[train_rows:])
+            _UNTRAINED = set(np.asarray(train["inchikey14"][train_rows:]).astype(str)) \
+                - set(pd.read_parquet(_dataset_dir(*FPNET_FOLDS[:2]) / FPNET_FOLDS[2], columns=["inchikey14"])["inchikey14"])
         answers = train["inchikey14"].to_numpy()
         panel_keys = set(np.asarray(answers).astype(str)[np.isin(sources, test_like)])
         for name, spec in registered.items():
             if set(spec["splits"]) & requested:
-                own = np.setdiff1d(sources, test_like) if spec.get("from") == "@panel" else None  # only those are read
-                chosen_sets[name] = _set_sources(answers, sources, adducts, _set_molecules(spec["molecules"], panel_keys),
-                                                 own if own is not None else
+                own = np.setdiff1d(sources, external) if spec.get("file") else \
+                    np.setdiff1d(sources, test_like) if spec.get("from") == "@panel" else None  # only those are read
+                molecules = set(frames[name]["inchikey14"].astype(str)) if spec.get("file") \
+                    else _set_molecules(spec["molecules"], panel_keys)
+                chosen_sets[name] = _set_sources(answers, sources, adducts, molecules, own if own is not None else
                                                  test_like if spec.get("skip") == "@panel" else None,
                                                  spec.get("spectra", 16),
                                                  np.isin(units, KNOWN_ENERGY) if spec.get("energy_known") else None)
@@ -4247,8 +4307,10 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     if FPNET:  # the guessed spectra's peaks in one pass over train, before the splits fork
         guessed = np.concatenate([holdout, test_like, *(fold_sources[:VALIDATION_MOLECULES] for fold_sources in folds),
                                   *natural, *(picked for picked, _ in chosen_sets.values())])
-        _QUERY_PEAKS = _query_peaks(data_dir / "train.parquet", np.flatnonzero(np.isin(sources, guessed)),
+        _QUERY_PEAKS = _query_peaks(data_dir / "train.parquet", np.flatnonzero(np.isin(sources[:train_rows], guessed)),
                                     [*FPNET_COLUMNS, *SIMULATOR_COLUMNS] if VALIDATION_SIMULATORS else None)
+        if external_peaks is not None:
+            _QUERY_PEAKS = pd.concat([_QUERY_PEAKS, external_peaks])
         _pool()
         if VALIDATION_LOGITS_ONLY:
             _cache_logits(train, sources, holdout, test_like, folds, natural)
@@ -4257,7 +4319,7 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     identities = _identities(train["inchikey14"])
     withheld = _sources_of_molecules(sources, identities, test_like)
     learned_withheld = _withheld_rules(data_dir, sources, withheld, learned) if learned is not None else None
-    apart = np.concatenate([holdout, test_like])  # in no split's library
+    apart = np.concatenate([holdout, test_like, external])  # in no split's library
     policy_path = Path(os.environ.get("RERANKER_POLICY", data_dir.parent / "cache/reranker/policy.json"))
     jobs = {}
     with ChemistryCache(policy_path.parent / "chemistry.sqlite") if FITTED_RANKER else nullcontext() as chemistry_cache:
