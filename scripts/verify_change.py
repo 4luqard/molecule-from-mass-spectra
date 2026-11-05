@@ -22,6 +22,10 @@ reading of the change may fall on 125 molecules if the verdict is right: a statu
 Usage: python3 scripts/verify_change.py [--half develop|confirm|all] BASE OTHER [BASE OTHER ...]
        python3 scripts/verify_change.py --controls
        python3 scripts/verify_change.py --readings
+       python3 scripts/verify_change.py --fresh BASE OTHER [BASE OTHER ...]
+
+--fresh reads the classes' `fresh` splits alone, molecules no run had read when they were drawn: a confirmation nothing has shaped,
+judged only once a change is chosen and its prediction is written down.
 """
 import argparse
 import hashlib
@@ -37,6 +41,7 @@ import verify_report as report  # noqa: E402
 
 VERDICT_CLASSES = {name: tuple(spec["verdict"]) for name, spec in report.REGISTRY["classes"].items()}  # a molecule in two
 # splits of a class counts once, as the first split reads it: dnovel over enovel, spec2mol on
+FRESH_CLASSES = {name: tuple(spec["fresh"]) for name, spec in report.REGISTRY["classes"].items() if spec.get("fresh")}
 TIMSTOF_CLASSES = {name: tuple(spec["timstof"]) for name, spec in report.REGISTRY["classes"].items() if spec.get("timstof")}
 TRANSFERS = [tuple(pair) for pair in report.REGISTRY.get("transfers", ())]  # (a split read from other instruments, the
 # same molecules read from timsTOF)
@@ -132,10 +137,11 @@ def carries(rows: dict, timstof: dict, gap: tuple[float, float, float] | None) -
                    for name, (_, low, high) in timstof.items())
 
 
-def test_effect(base: str, other: str, half: str = "all", classes: dict[str, tuple] = VERDICT_CLASSES) -> tuple[float, float, float]:
+def test_effect(base: str, other: str, half: str = "all", classes: dict[str, tuple] | None = None) -> tuple[float, float, float]:
     """How much, where the verdict says whether: each class's mean weighed to the test's population, at the measured shares,
     with the 95% range of resampling the molecules and the shares. Few molecules carry the weights, so this range is wide"""
     ranges, rng = report.share_ranges(100), np.random.default_rng(SEED)
+    classes = classes if classes is not None else VERDICT_CLASSES
     names = [name for name in classes if name in SHARES]
     shares = np.array([SHARES[name] for name in names])
     drawn = rng.normal(shares, [(ranges[name][1] - ranges[name][0]) / 3.92 for name in names], (DRAWS, len(names))).clip(0, 1)
@@ -150,9 +156,11 @@ def test_effect(base: str, other: str, half: str = "all", classes: dict[str, tup
     return float(point), float(low), float(high)
 
 
-def judge(base: str, other: str, half: str = "all", shown: bool = True) -> str:
+def judge(base: str, other: str, half: str = "all", shown: bool = True, classes: dict[str, tuple] | None = None) -> str:
     rows, better, worse = {}, {}, {}
-    for name, splits in VERDICT_CLASSES.items():
+    fresh = classes is not None
+    classes = classes if fresh else VERDICT_CLASSES
+    for name, splits in classes.items():
         frame = changes(base, other, splits, half)
         if not len(frame):
             continue
@@ -166,7 +174,7 @@ def judge(base: str, other: str, half: str = "all", shown: bool = True) -> str:
             worse[name] = mean
     word = "TRADE" if better and worse else "IMPROVES" if better else "WORSENS" if worse else "NOT PROVEN"
     if shown:
-        print(f"{other} against {base} ({half}): {word}")
+        print(f"{other} against {base} ({'fresh molecules' if fresh else half}): {word}")
         for name, (mean, low, high, weighed, up, down, count) in rows.items():
             print(f"  {name:15s} {mean:+.4f} [{low:+.4f}, {high:+.4f}]  as the test {weighed:+.4f}  "
                   f"{up} up, {down} down of {count}")
@@ -176,8 +184,10 @@ def judge(base: str, other: str, half: str = "all", shown: bool = True) -> str:
         if SHARES and set(rows) <= set(SHARES):
             plain, weighed = (sum(SHARES[name] * row[index] for name, row in rows.items()) for index in (0, 3))
             print(f"  every class at its point estimate and the measured shares: {plain:+.4f}, as the test {weighed:+.4f}")
-            point, low, high = test_effect(base, other, half)
+            point, low, high = test_effect(base, other, half, classes)
             print(f"  on the whole test, as its population weighs the stand-ins: {point:+.4f} [{low:+.4f}, {high:+.4f}]")
+        if fresh:
+            return word
         timstof = {name: interval(changes(base, other, splits, half))[:3] for name, splits in TIMSTOF_CLASSES.items()}
         for name, (mean, low, high) in timstof.items():
             print(f"  on timsTOF {name:15s} {mean:+.4f} [{low:+.4f}, {high:+.4f}]  ({', '.join(TIMSTOF_CLASSES[name])})")
@@ -215,6 +225,7 @@ def main() -> int:
     parser.add_argument("--half", choices=("develop", "confirm", "all"), default="develop")
     parser.add_argument("--controls", action="store_true")
     parser.add_argument("--readings", action="store_true")
+    parser.add_argument("--fresh", action="store_true")
     parser.add_argument("labels", nargs="*")
     args = parser.parse_args()
     if args.controls:
@@ -228,7 +239,7 @@ def main() -> int:
         readings_table()
         return 0
     for base, other in zip(args.labels[::2], args.labels[1::2]):
-        judge(base, other, args.half)
+        judge(base, other, args.half, classes=FRESH_CLASSES if args.fresh else None)
     return 0
 
 

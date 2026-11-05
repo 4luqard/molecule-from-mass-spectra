@@ -27,6 +27,9 @@ LOW_DOCUMENTATION = 4.0  # documentation (ln(1 + substances) + ln(1 + articles))
 LOW_MOLECULES = 400  # poorly documented seen molecules drawn
 ENERGY_LIBRARIES = {"massbank", "mona", "pluskal_ms2", "riken", "msdial"}  # those recording a usable collision energy
 ENERGY_MOLECULES = 700  # unseen molecules drawn from them
+FRESH_MOLECULES = 400  # the next of that draw, read by no version until a change is chosen: a confirmation nothing has shaped
+FRESH_RECORDS = 300  # and rare molecules the simulators saw, with a second library's record, as public-spectra molecules are
+READ_BEFORE = SETS / "archive" / "read_before_20261105.txt"  # every molecule any validation run had read when they were drawn
 
 
 def massspecgym(path: str, _) -> set:
@@ -75,12 +78,20 @@ def build(arguments: list[str]) -> int:
     libraries = folds_libs(EXTERNAL)
     low = [key for key in natural_kept if group_of.get(key) in seen_groups["massspecgym"]
            and documentation.get(key, 99.0) <= LOW_DOCUMENTATION and ";" in libraries.get(key, "")]
-    write("seenlow.txt", set(sorted(low, key=lambda key: hashlib.sha256(key.encode()).hexdigest())[:LOW_MOLECULES]))
+    drawn = lambda keys: sorted(keys, key=lambda key: hashlib.sha256(key.encode()).hexdigest())
+    read = set(READ_BEFORE.read_text().split())  # by any run up to its date: fixed, or the fresh sets would leave once read
+    write("seenlow.txt", set(drawn(low)[:LOW_MOLECULES]))
     # Unseen by the simulators, from the libraries that record a collision energy, as every test spectrum has: spec2mol
     # saw most of them, so the set turns it off for itself
     with_energy = [key for key in natural_kept if group_of.get(key) not in seen_groups["massspecgym"]
                    and set(libraries.get(key, "").split(";")) & ENERGY_LIBRARIES]
-    write("devce.txt", set(sorted(with_energy, key=lambda key: hashlib.sha256(key.encode()).hexdigest())[:ENERGY_MOLECULES]))
+    write("devce.txt", set(drawn(with_energy)[:ENERGY_MOLECULES]))
+    # Molecules no version has been read on, drawn past the sets above, so those stay as they are: spec2mol saw them too
+    write("fresh.txt", set([key for key in drawn(with_energy)[ENERGY_MOLECULES:] if key not in chosen | read][:FRESH_MOLECULES]))
+    records = [key for key in natural_kept if group_of.get(key) in seen_groups["massspecgym"] and ";" in libraries.get(key, "")
+               and group_of.get(key) in seen_groups["spec2mol"] and key not in set(drawn(low)[:LOW_MOLECULES])]
+    write("freshrec.txt", set([key for key in drawn(records) if key not in read][:FRESH_RECORDS]))
+    print(f"drawn from {len(with_energy):,} unseen molecules with energies, {len(records):,} with records")
     return 0
 
 

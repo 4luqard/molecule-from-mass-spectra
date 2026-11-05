@@ -105,3 +105,25 @@ def test_the_range_of_the_effect_holds_its_point(monkeypatch):
     monkeypatch.setattr(verdict.report, "share_ranges", lambda draws: {"a": (0.4, 0.6)})
     point, low, high = verdict.test_effect("a", "b", classes={"a": ("split",)})
     assert low < point < high and abs(point) < 1e-12
+
+
+def test_no_ordinary_verdict_reads_the_fresh_molecules():
+    """Their worth is that nothing was chosen on them, so they stay out of every class's verdict and timsTOF reading"""
+    fresh = {split for splits in verdict.FRESH_CLASSES.values() for split in splits}
+    assert fresh
+    assert not fresh & {split for splits in verdict.VERDICT_CLASSES.values() for split in splits}
+    assert not fresh & {split for splits in verdict.TIMSTOF_CLASSES.values() for split in splits}
+
+
+def test_the_fresh_reading_judges_only_the_splits_it_is_given(monkeypatch, capsys):
+    read = []
+
+    def changes(base, other, splits, half):
+        read.extend(splits)
+        return pd.DataFrame({"key": [str(index) for index in range(40)], "change": [0.5] * 40, "weight": 1.0})
+
+    monkeypatch.setattr(verdict, "changes", changes)
+    monkeypatch.setattr(verdict, "SHARES", {})
+    assert verdict.judge("a", "b", classes={"pool": ("fnovel",)}) == "IMPROVES"
+    assert set(read) == {"fnovel"} and "fresh molecules" in capsys.readouterr().out
+

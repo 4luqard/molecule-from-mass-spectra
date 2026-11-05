@@ -1,7 +1,9 @@
 {
   "classes": {
     "library": {
-      "timstof": ["np"],
+      "timstof": [
+        "np"
+      ],
       "splits": [
         "np",
         "srecord"
@@ -10,10 +12,15 @@
       "verdict": [
         "np",
         "srecord"
+      ],
+      "fresh": [
+        "frecord"
       ]
     },
     "pool": {
-      "timstof": ["novel"],
+      "timstof": [
+        "novel"
+      ],
       "splits": [
         "enovel"
       ],
@@ -21,10 +28,15 @@
       "verdict": [
         "dnovel",
         "enovel"
+      ],
+      "fresh": [
+        "fnovel"
       ]
     },
     "pubchem": {
-      "timstof": ["outside"],
+      "timstof": [
+        "outside"
+      ],
       "splits": [
         "eoutside"
       ],
@@ -32,6 +44,9 @@
       "verdict": [
         "doutside",
         "eoutside"
+      ],
+      "fresh": [
+        "foutside"
       ]
     }
   },
@@ -129,6 +144,42 @@
         "mass",
         "covered"
       ]
+    },
+    "fresh": {
+      "molecules": "fresh.txt",
+      "spectra": 16,
+      "energy_known": true,
+      "settings": {
+        "SPEC2MOL_POOL": 0.0,
+        "SPEC2MOL_TIER": 0.0
+      },
+      "splits": {
+        "fnovel": "novel",
+        "foutside": "outside"
+      },
+      "about": "the draw after devce: natural products the simulators never saw, with a known collision energy, read by no version until a change is chosen; spec2mol saw most of them, so it is off for this set",
+      "weigh": [
+        "relative",
+        "documentation",
+        "mass",
+        "covered"
+      ]
+    },
+    "freshrec": {
+      "molecules": "freshrec.txt",
+      "spectra": 16,
+      "settings": {
+        "SPEC2MOL_POOL": 0.0,
+        "SPEC2MOL_TIER": 0.0
+      },
+      "splits": {
+        "frecord": "record"
+      },
+      "about": "rare natural products the simulators saw, with a second library's record, read by no version until a change is chosen; spec2mol saw them too, so it is off for this set",
+      "weigh": [
+        "mass",
+        "covered"
+      ]
     }
   },
   "revisions": [
@@ -199,7 +250,12 @@
       }
     }
   },
-  "transfers": [["pother", "novel"]],
+  "transfers": [
+    [
+      "pother",
+      "novel"
+    ]
+  ],
   "split_salt": "",
   "shares": {
     "library": 0.193,
