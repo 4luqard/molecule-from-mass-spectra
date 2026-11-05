@@ -3724,6 +3724,19 @@ def _test_like(sources: np.ndarray, libraries: np.ndarray) -> np.ndarray:
     return np.unique(sources[np.asarray(libraries) == TEST_LIKE])
 
 
+def _identities(keys: pd.Series) -> np.ndarray:
+    """Each train spectrum's identity: FPNET_FOLDS' identity group of its InChIKey14, which the metric's tautomer
+    canonicalization reads as one structure. Withholding only a molecule's InChIKey14 leaves such a twin in the library,
+    where the metric counts it as the answer: 58 of 474 development molecules read 0.93 by library matches alone, the
+    other 416 read 0.00. An InChIKey14 no group names (a registered set's own spectra) is its own identity."""
+    structures = pd.read_parquet(_dataset_dir(*FPNET_FOLDS[:2]) / FPNET_FOLDS[2], columns=["inchikey14", "identity_group"])
+    groups = dict(zip(structures["inchikey14"].astype(str), structures["identity_group"]))
+    categories = pd.Categorical(keys)
+    named = pd.Series(categories.categories.astype(str)).map(groups)
+    named[named.isna()] = -1 - np.arange(int(named.isna().sum()))
+    return named.to_numpy(np.int64)[categories.codes]
+
+
 def _sources_of_molecules(sources: np.ndarray, molecules: np.ndarray, of: np.ndarray) -> np.ndarray:
     """Every source, in any library, of a molecule of the `of` sources: what TEST_LIKE_NOVEL_SPLIT keeps apart.
 
@@ -4143,7 +4156,8 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
             _cache_logits(train, sources, holdout, test_like, folds, natural)
             return
     learned = _denovo_rules(data_dir, sources, holdout, folds, test_like) if DENOVO and not FITTED_RANKER else None
-    withheld = _sources_of_molecules(sources, pd.Categorical(train["inchikey14"]).codes, test_like)
+    identities = _identities(train["inchikey14"])
+    withheld = _sources_of_molecules(sources, identities, test_like)
     learned_withheld = _withheld_rules(data_dir, sources, withheld, learned) if learned is not None else None
     apart = np.concatenate([holdout, test_like])  # in no split's library
     policy_path = Path(os.environ.get("RERANKER_POLICY", data_dir.parent / "cache/reranker/policy.json"))
