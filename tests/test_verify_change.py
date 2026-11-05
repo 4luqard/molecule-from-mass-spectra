@@ -84,3 +84,24 @@ def test_a_reading_spreads_as_125_molecules_do():
     frames = {"a": pd.DataFrame({"change": [1.0, -1.0], "weight": [1.0, 1.0]})}
     readings = verdict._reading(frames, np.array([1.0]), np.array([0.0]))
     assert abs(readings.std() - 1 / np.sqrt(verdict.BOARD_MOLECULES)) < 0.002
+
+
+def _weighed_reader(values: list[float], weights: list[float]):
+    return lambda base, other, splits, half: pd.DataFrame({"key": [str(index) for index in range(len(values))],
+                                                           "change": values, "weight": weights})
+
+
+def test_the_effect_on_the_test_is_the_share_times_the_weighed_mean(monkeypatch):
+    monkeypatch.setattr(verdict, "changes", _weighed_reader([1.0, 0.0], [3.0, 1.0]))
+    monkeypatch.setattr(verdict, "SHARES", {"a": 0.4})
+    monkeypatch.setattr(verdict.report, "share_ranges", lambda draws: {"a": (0.4, 0.4)})
+    assert abs(verdict.test_effect("a", "b", classes={"a": ("split",)})[0] - 0.3) < 1e-9
+
+
+def test_the_range_of_the_effect_holds_its_point(monkeypatch):
+    values = list(np.linspace(-1, 1, 41))
+    monkeypatch.setattr(verdict, "changes", _weighed_reader(values, [1.0] * 41))
+    monkeypatch.setattr(verdict, "SHARES", {"a": 0.5})
+    monkeypatch.setattr(verdict.report, "share_ranges", lambda draws: {"a": (0.4, 0.6)})
+    point, low, high = verdict.test_effect("a", "b", classes={"a": ("split",)})
+    assert low < point < high and abs(point) < 1e-12
