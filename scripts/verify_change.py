@@ -12,6 +12,12 @@ Molecules are split by a hash of their InChIKey14 into a development half, which
 half, which a chosen change is judged on once: --half confirm. So the verification sets cannot be overfitted as the public
 board can.
 
+The stand-ins of two classes are the test's kind of molecule read from other instruments. Under each verdict stand the
+panel's splits, real timsTOF spectra of common molecules the simulators saw: the right instrument and the wrong molecules,
+the opposite flaws, so a change that holds on both rests on neither. The instrument line compares the same molecules read
+from timsTOF and from other instruments: a range off 0 says the change does not carry between them, as a change resting on
+library matches does not, and the verdict then needs the timsTOF reading beside it.
+
 Usage: python3 scripts/verify_change.py [--half develop|confirm|all] BASE OTHER [BASE OTHER ...]
        python3 scripts/verify_change.py --controls
 """
@@ -28,6 +34,9 @@ import verify_report as report  # noqa: E402
 
 VERDICT_CLASSES = {name: tuple(spec["verdict"]) for name, spec in report.REGISTRY["classes"].items()}  # a molecule in two
 # splits of a class counts once, as the first split reads it: dnovel over enovel, spec2mol on
+TIMSTOF_CLASSES = {name: tuple(spec["timstof"]) for name, spec in report.REGISTRY["classes"].items() if spec.get("timstof")}
+TRANSFERS = [tuple(pair) for pair in report.REGISTRY.get("transfers", ())]  # (a split read from other instruments, the
+# same molecules read from timsTOF)
 SPLIT_SALT = report.REGISTRY.get("split_salt", "")  # a new value redraws the two halves: note why in the docs
 SHARES = report.REGISTRY.get("shares", {})  # the probes' measured shares, for a trade's sum: public board, so a guide only
 DRAWS = 10000
@@ -72,6 +81,28 @@ def interval(frame: pd.DataFrame) -> tuple[float, float, float, float]:
     return float(values.mean()), float(low), float(high), float(np.average(values, weights=weights))
 
 
+def instrument_gap(base: str, other: str, half: str = "all") -> tuple[float, float, float] | None:
+    """Other instruments' change less timsTOF's on the same molecules, with its paired range: 0 when a change carries
+    between them, whatever it does. Sign-flipped real gaps leave 0 in 1.4% of these ranges (docs/verification-v2.md)"""
+    gaps = []
+    for elsewhere, timstof in TRANSFERS:
+        there, here = (changes(base, other, (split,), half).set_index("key")["change"] for split in (elsewhere, timstof))
+        shared = there.index.intersection(here.index)
+        gaps.append((there[shared] - here[shared]).to_numpy(float))
+    values = np.concatenate(gaps) if gaps else np.empty(0)
+    if not len(values):
+        return None
+    return interval(pd.DataFrame({"change": values, "weight": 1.0}))[:3]
+
+
+def carries(rows: dict, timstof: dict, gap: tuple[float, float, float] | None) -> bool:
+    """False when the same molecules move differently by instrument, or timsTOF proves a class the opposite way"""
+    if gap is not None and (gap[1] > 0 or gap[2] < 0):
+        return False
+    return not any(name in rows and ((rows[name][1] > 0 and high < 0) or (rows[name][2] < 0 and low > 0))
+                   for name, (_, low, high) in timstof.items())
+
+
 def judge(base: str, other: str, half: str = "all", shown: bool = True) -> str:
     rows, better, worse = {}, {}, {}
     for name, splits in VERDICT_CLASSES.items():
@@ -98,6 +129,16 @@ def judge(base: str, other: str, half: str = "all", shown: bool = True) -> str:
         if SHARES and set(rows) <= set(SHARES):
             plain, weighed = (sum(SHARES[name] * row[index] for name, row in rows.items()) for index in (0, 3))
             print(f"  every class at its point estimate and the measured shares: {plain:+.4f}, as the test {weighed:+.4f}")
+        timstof = {name: interval(changes(base, other, splits, half))[:3] for name, splits in TIMSTOF_CLASSES.items()}
+        for name, (mean, low, high) in timstof.items():
+            print(f"  on timsTOF {name:15s} {mean:+.4f} [{low:+.4f}, {high:+.4f}]  ({', '.join(TIMSTOF_CLASSES[name])})")
+        if SHARES and timstof and set(timstof) <= set(SHARES):
+            print(f"  on timsTOF at the measured shares: {sum(SHARES[name] * row[0] for name, row in timstof.items()):+.4f}")
+        gap = instrument_gap(base, other, half)
+        if gap is not None:
+            print(f"  other instruments less timsTOF on the same molecules: {gap[0]:+.4f} [{gap[1]:+.4f}, {gap[2]:+.4f}]")
+        if timstof:
+            print(f"  instrument: {'carries' if carries(rows, timstof, gap) else 'DOES NOT CARRY, read it on timsTOF'}")
     return word
 
 
