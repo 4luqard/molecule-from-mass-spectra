@@ -1,6 +1,7 @@
 {
   "classes": {
     "library": {
+      "timstof": ["np"],
       "splits": [
         "np",
         "srecord"
@@ -12,6 +13,7 @@
       ]
     },
     "pool": {
+      "timstof": ["novel"],
       "splits": [
         "enovel"
       ],
@@ -22,6 +24,7 @@
       ]
     },
     "pubchem": {
+      "timstof": ["outside"],
       "splits": [
         "eoutside"
       ],
@@ -196,6 +199,7 @@
       }
     }
   },
+  "transfers": [["pother", "novel"]],
   "split_salt": "",
   "shares": {
     "library": 0.193,
