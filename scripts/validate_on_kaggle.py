@@ -161,6 +161,13 @@ def train_sources() -> Path:
     return cached[-1]
 
 
+def registered_datasets() -> list[str]:
+    """The datasets the registered sets' own spectra live in"""
+    path = REPO_ROOT / SETS / "registry.json"
+    sets = json.loads(path.read_text())["sets"] if path.is_file() else {}
+    return sorted({spec["dataset"] for spec in sets.values() if spec.get("dataset")})
+
+
 def _cell(source: str) -> dict:
     return {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": source}
 
@@ -239,7 +246,8 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
     metadata = {"id": kernel, "title": kernel.split("/")[-1], "code_file": "validation.ipynb", "language": "python",
                 "kernel_type": "notebook", "is_private": True, "enable_gpu": gpu, "enable_tpu": False,
                 "enable_internet": False, "dataset_sources": [RDKIT_WHEELS, PUBCHEM, *FPNET,
-                                                              *(SIMULATORS if simulators else [])],
+                                                              *(SIMULATORS if simulators else []),
+                                                              *registered_datasets()],
                 "competition_sources": [COMPETITION], "model_sources": [],
                 "kernel_sources": caches_from.split(",") if caches_from else [kernel] if reuse else []}
     if simulators or image:

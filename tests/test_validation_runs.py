@@ -215,6 +215,23 @@ def test_the_registry_is_whole():
         assert set(spec["splits"]) <= set(splits)
 
 
+def test_external_spectra_follow_train_s_rows_and_leave_train_s_own_as_they_are():
+    """A set of data train does not hold is appended, so everything keyed by train's rows stays valid"""
+    train = pd.DataFrame({"inchikey14": pd.Categorical(["AAAAAAAAAAAAAA"] * 2), "precursor_mz": [100.0, 101.0]})
+    sources = np.array([0, 1])
+    frame = pd.DataFrame({"inchikey14": ["BBBBBBBBBBBBBB"], "precursor_mz": [200.0], "ingest_lib": ["new"],
+                          "adduct": ["[M+H]+"], "ionization_mode": ["positive"], "collision_energy_ev": [[20.0]],
+                          "ms2_mzs": [[105.0]], "ms2_normalized_intensities": [[1.0]]})
+    extended, numbers, libraries, vectors, adducts, peaks = main._with_external(
+        train, sources, np.array(["a", "b"]), lambda rows: main.sparse.csr_matrix((len(rows), main.N_BINS)), np.array(["x", "y"]),
+        [frame])
+    assert len(extended) == 3 and extended["inchikey14"].astype(str).tolist()[-1] == "BBBBBBBBBBBBBB"
+    assert numbers[:2].tolist() == [0, 1] and numbers[2] > 1
+    assert libraries.tolist() == ["a", "b", "new"] and adducts.tolist() == ["x", "y", "[M+H]+"]
+    assert peaks.index.tolist() == [2]
+    assert vectors(np.array([1])).shape[0] == 1 and vectors(np.array([1, 2])).shape[0] == 2
+
+
 def test_a_set_s_settings_hold_for_its_own_splits_alone(monkeypatch):
     """A set no spec2mol is fair to turns it off for itself; the next split reads it as before"""
     seen = []
