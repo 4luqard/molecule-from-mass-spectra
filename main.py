@@ -59,6 +59,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -127,6 +128,7 @@ TEST_LIKE_NOVEL_SPLIT = "novel"  # TEST_LIKE's molecules again, every source of 
 TEST_LIKE_OUTSIDE_SPLIT = "outside"  # TEST_LIKE's molecules as novel guesses them, each answer also out of the pool and
 # read by both PubChem lists as OUTSIDE_CITED documented and no natural product: the test's class 2 answers only
 # PubChem holds, about half of it by the composition fits (docs/own-beams.md), which no other split holds
+VALIDATION_SIMULATORS = False  # validation keeps SIMULATORS: hours of a GPU, or SIMULATOR_CACHED_ONLY's lookups
 TEST_LIKE_LOWDOC_SPLIT = "lowdoc"  # TEST_LIKE's molecules as novel guesses them, each answer read as OUTSIDE_CITED
 # documented by the pool and both PubChem lists, its natural-product flag kept (COCONUT holds it): the test's in-pool
 # class 2 answers, far less documented than the panel's, on which documentation alone scored 0.193 on the board
@@ -335,6 +337,13 @@ SIMULATOR_SITE = Path("/tmp/simulators")  # where the runners install their whee
 SIMULATOR_SMOKE = 16  # molecules simulated when the test is the visible placeholder, so that a commit run ends in
 # minutes; the scoring rerun on the hidden test simulates every molecule
 SIMULATED_MOLECULES: int | None = None  # molecules _simulated sends, in window order; None sends all (_submit sets it)
+SIMULATOR_SCALE = 1.0  # times each SIMULATORS weight, for validation runs of other weights
+SIMULATOR_BUDGET_SCALE = 1.0  # times each SIMULATORS budget, as validation simulates more molecules than the test has
+SIMULATOR_CACHE: Path | None = None  # validation's scores of (molecule, SMILES) by each SIMULATORS model (a pickle):
+# they depend on the spectra and the SMILES alone, so runs of other weights, windows or fusions share them; None (the
+# test) keeps none
+SIMULATOR_CACHE_FILE = "scores.pickle"  # its name, for runs filling it side by side; _simulated_cache reads every such file
+SIMULATOR_CACHED_ONLY = False  # validation: simulate nothing, a candidate SIMULATOR_CACHE lacks goes unscored and is counted
 PLACEHOLDER = "654e030e4173780e945252b4a5adf70b"  # md5 of the visible placeholder test's sorted spectrum ids
 FRAGMENT_SPECTRA = 8  # most spectra of a molecule its fragment scores are the mean over
 FRAGMENT_TOLERANCE = 0.005  # Da a peak's m/z, less its carrier and hydrogen shift, may be from a fragment's mass
@@ -3059,16 +3068,16 @@ def _fused_scored(documented: list[tuple[str, str]], fingerprinted: list[tuple[s
     return [(smiles[key], key, scores[key]) for key in sorted(scores, key=lambda key: -scores[key])][:depth]
 
 
-def _query_peaks(path: Path, rows: np.ndarray) -> pd.DataFrame:
-    """FPNET_COLUMNS of the given rows (ascending) of the parquet file at `path`, indexed by row, read a row group
-    at a time."""
+def _query_peaks(path: Path, rows: np.ndarray, columns: list[str] | None = None) -> pd.DataFrame:
+    """`columns` (FPNET_COLUMNS by default) of the given rows (ascending) of the parquet file at `path`, indexed by
+    row, read a row group at a time."""
     file = pq.ParquetFile(path)
     tables, start = [], 0
     for group in range(file.num_row_groups):
         stop = start + file.metadata.row_group(group).num_rows
         wanted = rows[np.searchsorted(rows, start):np.searchsorted(rows, stop)] - start
         if len(wanted):
-            tables.append(file.read_row_group(group, columns=FPNET_COLUMNS).take(wanted))
+            tables.append(file.read_row_group(group, columns=columns or FPNET_COLUMNS).take(wanted))
         start = stop
     frame = pa.concat_tables(tables).to_pandas()
     frame.index = rows
@@ -3323,8 +3332,8 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
         simulated: Each SIMULATORS model's scores of the molecule's candidates by SMILES; None or empty dicts
             reorder by the fragment score alone.
     """
-    simulated = [scores for scores in simulated or [] if scores]
-    if not (FRAGMENT_RERANK or simulated) or len(scored) < 2:
+    scorers = [(scores, model[3] * SIMULATOR_SCALE) for scores, model in zip(simulated or [], SIMULATORS) if scores]
+    if not (FRAGMENT_RERANK or scorers) or len(scored) < 2:
         return [(smiles, key) for smiles, key, _ in scored]
     fused = np.array([score for _, _, score in scored], dtype=float)
     standard = lambda values: (values - values.mean()) / max(float(values.std()), 1e-9)
@@ -3340,9 +3349,9 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
     for formula in set(formulas) - {None}:
         slots = [index for index, found in enumerate(formulas) if found == formula]
         rank = dict(zip(slots, weight[slots]))
-        columns = [np.array([scores.get(scored[index][0], np.nan) for index in slots], dtype=float)
-                   for scores in simulated]
-        columns = [(column, model[3]) for column, model in zip(columns, SIMULATORS) if np.isfinite(column).sum() > 1]
+        columns = [(np.array([scores.get(scored[index][0], np.nan) for index in slots], dtype=float), weight)
+                   for scores, weight in scorers]
+        columns = [(column, weight) for column, weight in columns if np.isfinite(column).sum() > 1]
         if len(slots) > 1 and columns:
             final = _formula_z(weight[slots]) + sum(model_weight * _formula_z(column) for column, model_weight in columns)
             rank = dict(zip(slots, np.round(final / 1e-9)))  # float noise must not break a tie two terms make
@@ -3387,7 +3396,7 @@ def _simulator_items(peaks: pd.DataFrame, candidates: dict[str, list[str]]) -> l
             instrument=text(getattr(row, "instrument_type", None)), ce_ev=floats(row.collision_energy_ev),
             ce_orig=text(getattr(row, "collision_energy_orig", None)),
             ce_units=text(getattr(row, "collision_energy_orig_units", None))))
-    return [dict(mid=molecule_id, spectra=spectra.get(molecule_id, []), cands=list(found))
+    return [dict(mid=str(molecule_id), spectra=spectra.get(str(molecule_id), []), cands=list(found))
             for molecule_id, found in candidates.items()]
 
 
@@ -3403,10 +3412,20 @@ def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataF
     logged, so that a run's log shows whether the simulators scored.
     """
     candidates = {molecule_id: _isomers(window) for molecule_id, window in windows.items()}
-    items = [item for item in _simulator_items(peaks, {key: found for key, found in candidates.items() if found})
+    cached = _simulated_cache() if SIMULATOR_CACHE else {}
+    keys = _simulator_keys(peaks) if SIMULATOR_CACHE else {}
+    wanted = {molecule_id: [smiles for smiles in found if smiles not in cached.get(keys.get(molecule_id), {})]
+              for molecule_id, found in candidates.items()}
+    items = [item for item in _simulator_items(peaks, {key: found for key, found in wanted.items() if found})
              if item["spectra"]][:SIMULATED_MOLECULES]
-    if not items or not SIMULATORS:
-        return {}
+    if SIMULATOR_CACHE:
+        known = sum(len(found) for found in candidates.values()) - sum(len(found) for found in wanted.values())
+        _stage(f"Simulator cache: {known:,} isomers known, {sum(len(item['cands']) for item in items):,} missing")
+    ids = {str(molecule_id): molecule_id for molecule_id in candidates}
+    if not SIMULATORS or (not items and not SIMULATOR_CACHE) or SIMULATOR_CACHED_ONLY:
+        return _simulator_scores(cached, candidates, keys) if SIMULATORS else {}
+    if not items:
+        return _simulator_scores(cached, candidates, keys)
     import torch
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":
@@ -3419,14 +3438,15 @@ def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataF
         output.unlink(missing_ok=True)
         directory = _dataset_dir(owner, slug)
         command = [sys.executable, str(directory / runner), str(directory), str(SIMULATOR_SITE / "items.json"),
-                   str(output), "--device", device, "--budget", str(budget), "--site", str(SIMULATOR_SITE / "site")]
+                   str(output), "--device", device, "--budget", str(budget * SIMULATOR_BUDGET_SCALE), "--site",
+                   str(SIMULATOR_SITE / "site")]
         if wheels:
             command += ["--wheels", str(_dataset_dir(*SIMULATORS[0][:2]) / "wheels")]
         _stage(f"Simulating {sum(len(item['cands']) for item in items):,} isomers of {len(items):,} molecules by "
-               f"{slug}, within {budget:.0f} s")
+               f"{slug}, within {budget * SIMULATOR_BUDGET_SCALE:.0f} s")
         try:
             run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                 timeout=budget + 600)
+                                 timeout=budget * SIMULATOR_BUDGET_SCALE + 600)
             print(run.stdout[-3000:], flush=True)
         except subprocess.TimeoutExpired:
             _stage(f"{runner} outlived its budget by 600 s and was stopped")
@@ -3438,8 +3458,52 @@ def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataF
                 "status", "n_mols", "n_mols_covered", "n_mols_scored", "n_cands", "n_scored", "seconds", "device",
                 "rdkit")) + (f"; errors {meta['errors'][:3]}" if meta.get("errors") else ""))
         for molecule_id, by_smiles in found.items():
-            scores.setdefault(molecule_id, [{} for _ in SIMULATORS])[number] = {
+            scores.setdefault(ids[molecule_id], [{} for _ in SIMULATORS])[number] = {
                 smiles: float(value) for smiles, value in by_smiles.items() if value is not None}
+    if not SIMULATOR_CACHE:
+        return scores
+    for molecule_id, models in scores.items():  # only what was scored: a molecule not reached is simulated again
+        known = cached.setdefault(keys[molecule_id], {})
+        for number, by_smiles in enumerate(models):
+            for smiles, value in by_smiles.items():
+                known.setdefault(smiles, [None] * len(SIMULATORS))[number] = value
+    SIMULATOR_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    with open(f"{SIMULATOR_CACHE}.partial", "wb") as file:
+        pickle.dump(cached, file)
+    os.replace(f"{SIMULATOR_CACHE}.partial", SIMULATOR_CACHE)
+    return _simulator_scores(cached, candidates, keys)
+
+
+def _simulator_keys(peaks: pd.DataFrame) -> dict:
+    """Each molecule's key in SIMULATOR_CACHE: its id and which train rows it is guessed from, for scores depend on the
+    spectra and the SMILES alone, whichever set or split asks, and on nothing else any run changes."""
+    return {molecule_id: f"{molecule_id}:{zlib.crc32(np.sort(np.asarray(rows, np.int64)).tobytes()):08x}"
+            for molecule_id, rows in peaks.groupby("molecule_id", sort=False).groups.items()}
+
+
+def _simulated_cache() -> dict[str, dict[str, list]]:
+    """The scores of every file beside SIMULATOR_CACHE, each SIMULATORS model's by molecule then SMILES, empty before a
+    first run."""
+    scores = {}
+    for path in sorted(SIMULATOR_CACHE.parent.glob("*.pickle")):
+        with open(path, "rb") as file:
+            for molecule_id, by_smiles in pickle.load(file).items():
+                known = scores.setdefault(molecule_id, {})
+                for smiles, values in by_smiles.items():
+                    known[smiles] = [new if new is not None else old for new, old in
+                                     zip(values, known.get(smiles, [None] * len(values)))]
+    return scores
+
+
+def _simulator_scores(cached: dict[str, dict[str, list]], candidates: dict, keys: dict) -> dict[str, list[dict[str, float]]]:
+    """_simulated's result from `cached`, for the molecules and SMILES of `candidates`, `keys` naming their entries."""
+    scores = {}
+    for molecule_id, found in candidates.items():
+        known = cached.get(keys.get(molecule_id))
+        if known:
+            scores[molecule_id] = [{smiles: known[smiles][number] for smiles in found
+                                    if smiles in known and known[smiles][number] is not None}
+                                   for number in range(len(SIMULATORS))]
     return scores
 
 
@@ -4031,12 +4095,15 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
     global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, FPNET_EXTRA, FPNET_FRAGMENT_UNTIL, METRIC_DISTINCT, \
-        PUBCHEM_FPNET_UNTIL, SIMULATORS, SPEC2MOL_POOL, SPEC2MOL_TIER, _QUERY_PEAKS
+        PUBCHEM_FPNET_UNTIL, SIMULATOR_CACHE, SIMULATORS, SPEC2MOL_POOL, SPEC2MOL_TIER, _QUERY_PEAKS
     ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     FPNET_CACHE = data_dir.parent / "cache" / "fpnet"
     METRIC_DISTINCT = False  # monotone by construction, and minutes of tautomer canonicalization here
     FPNET_EXTRA = ()  # FPNET_EXTRA's FPNets were trained on every train molecule, so they would read answers they saw
-    SIMULATORS = ()  # hours of a GPU for every split
+    if VALIDATION_SIMULATORS:
+        SIMULATOR_CACHE = data_dir.parent / "cache" / "simulated" / SIMULATOR_CACHE_FILE
+    else:
+        SIMULATORS = ()  # hours of a GPU for every split
     if not VALIDATION_SPLITS or not set(VALIDATION_SPLITS.split("|")) <= {
             TEST_LIKE_SPLIT, TEST_LIKE_NOVEL_SPLIT, TEST_LIKE_OUTSIDE_SPLIT, TEST_LIKE_LOWDOC_SPLIT}:
         SPEC2MOL_POOL = SPEC2MOL_TIER = 0.0  # SPEC2MOL was trained on 95% of train's structures, the panel's held out
@@ -4069,7 +4136,8 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     if FPNET:  # the guessed spectra's peaks in one pass over train, before the splits fork
         guessed = np.concatenate([holdout, test_like, *(fold_sources[:VALIDATION_MOLECULES] for fold_sources in folds),
                                   *natural])
-        _QUERY_PEAKS = _query_peaks(data_dir / "train.parquet", np.flatnonzero(np.isin(sources, guessed)))
+        _QUERY_PEAKS = _query_peaks(data_dir / "train.parquet", np.flatnonzero(np.isin(sources, guessed)),
+                                    [*FPNET_COLUMNS, *SIMULATOR_COLUMNS] if VALIDATION_SIMULATORS else None)
         _pool()
         if VALIDATION_LOGITS_ONLY:
             _cache_logits(train, sources, holdout, test_like, folds, natural)

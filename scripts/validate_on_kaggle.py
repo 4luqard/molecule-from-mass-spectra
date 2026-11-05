@@ -46,14 +46,17 @@ KERNEL_DIR = REPO_ROOT / "build" / "validation"
 RUNS_DIR = REPO_ROOT / "runs"
 INPUT_DIR = Path("/kaggle/input")  # where Kaggle mounts the kernel's last output, holding its warm caches
 CACHE_ROOT = Path("/tmp/cache")  # main's data/cache/, data/raw/ being /tmp/raw/ on Kaggle
-KEPT_CACHES = {"halves": 3, "peaks": 3, "analogs": 18, "learned": 2, "fpnet": 2}  # CACHE_ROOT's directories carried to the next run, the newest files of each:
+KEPT_CACHES = {"halves": 3, "peaks": 3, "analogs": 30, "learned": 2, "fpnet": 2, "simulated": 6}  # CACHE_ROOT's directories carried to the next run, the newest files of each:
 # denovo.halves' splits of train molecules, denovo.learn's peaks of the rows it reads and its rules, and main's analog
 # parent rankings of each split, one per version of their code and data
 CACHE_DIR = "validation-cache"  # the output directory keeping warm caches for the next run
+SIMULATORS = ["ahmedberatozer/casmi26-iceberg", "ahmedberatozer/casmi26-glacier"]  # main.SIMULATORS' runners
+DOCKER_IMAGE = "gcr.io/kaggle-private-byod/python@sha256:37c64f7dd9c54116ecd1bcc88817c5469b88387388fade02bfa8bf3fc647d461"
+# scripts/submit.sh's image, the Python 3.12 the runners' RDKit needs
 OUTPUT_FILES = r"^runs/|\.log$"  # the output a run's records need, leaving the caches on Kaggle
 POLL_SECONDS = 10
 STATUS_FAILURES = 10  # consecutive failed status checks after which the wait gives up
-MAX_WAIT_SECONDS = 2 * 3600  # a run still going after this long is left to finish on its own
+MAX_WAIT_SECONDS = 12 * 3600  # a run still going after this long is left to finish on its own
 DOWNLOAD_ATTEMPTS = 6  # tries at downloading a finished run's output, which Kaggle may serve a 502 for at first
 DOWNLOAD_PAUSE_SECONDS = 15
 LABEL = re.compile(r"[A-Za-z0-9_.-]+")
@@ -160,7 +163,7 @@ def _cell(source: str) -> dict:
 
 
 def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL, reuse: bool = False,
-          gpu: bool = False, caches_from: str | None = None) -> None:
+          gpu: bool = False, caches_from: str | None = None, simulators: bool = False, image: bool = False) -> None:
     """Writes the notebook validating `runs` and its Kaggle metadata to kernel_dir.
 
     Its first cell restores each run's modules into code/<label>/, the
@@ -232,9 +235,12 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
     (kernel_dir / "validation.ipynb").write_text(json.dumps(notebook))
     metadata = {"id": kernel, "title": kernel.split("/")[-1], "code_file": "validation.ipynb", "language": "python",
                 "kernel_type": "notebook", "is_private": True, "enable_gpu": gpu, "enable_tpu": False,
-                "enable_internet": False, "dataset_sources": [RDKIT_WHEELS, PUBCHEM, *FPNET],
+                "enable_internet": False, "dataset_sources": [RDKIT_WHEELS, PUBCHEM, *FPNET,
+                                                              *(SIMULATORS if simulators else [])],
                 "competition_sources": [COMPETITION], "model_sources": [],
-                "kernel_sources": [caches_from] if caches_from else [kernel] if reuse else []}
+                "kernel_sources": caches_from.split(",") if caches_from else [kernel] if reuse else []}
+    if simulators or image:
+        metadata |= {"docker_image": DOCKER_IMAGE, "docker_image_pinning_type": "original"}
     (kernel_dir / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
@@ -323,13 +329,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage-only", action="store_true", help="write the notebook without pushing it")
     parser.add_argument("--gpu", action="store_true", help="run on a GPU, where main._fpnet runs FPNet")
     parser.add_argument("--caches-from", help="another validation kernel whose last output's warm caches to read")
+    parser.add_argument("--simulators", action="store_true", help="on the GPU, with the simulators' datasets and image")
+    parser.add_argument("--image", action="store_true", help="on the simulators' image, as the caches were written")
     args = parser.parse_args(argv)
     kernel_dir = KERNEL_DIR if args.kernel == KERNEL else KERNEL_DIR.with_name(f"validation-{args.kernel.split('/')[-1]}")
     if len({run.label for run in args.runs}) != len(args.runs):
         parser.error("every run needs its own label")
     notes = {run.label: provenance(run) for run in args.runs}
     reuse = subprocess.run(["kaggle", "kernels", "status", args.kernel], capture_output=True).returncode == 0
-    stage(args.runs, kernel_dir, train_sources(), args.kernel, reuse, args.gpu, args.caches_from)
+    stage(args.runs, kernel_dir, train_sources(), args.kernel, reuse, args.gpu or args.simulators, args.caches_from,
+          args.simulators, args.image)
     log(f"Staged {', '.join(notes)} in {kernel_dir}" + (f", reading the warm caches of {args.caches_from}"
                                                         if args.caches_from else
                                                         ", reading the warm caches of its last run" if reuse else ""))
