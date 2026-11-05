@@ -325,6 +325,9 @@ SPEC2MOL_BITS = 10226  # fingerprint bits it reads, FPNet's
 SPEC2MOL_PEAKS = 64  # most intense peaks of a spectrum it reads; fewer than 3 and the spectrum is not read
 SPEC2MOL_ADDUCTS = ("[M+H]+", "[M-H]-", "[M+Na]+", "[M+K]+", "[M+NH4]+", "[M+Cl]-", "[M+FA-H]-", "[M+H-H2O]+",
                     "[M+2H]2+", "[M-2H]2-")  # the adducts it embeds, from 1; any other is 0
+POOL_ONLY: str | None = None  # a composition probe: the pool list keeps only structures the library holds ("library") or
+# only those it lacks ("unlisted"), so that the board reads the share of the test whose answers are of that kind times
+# the list's MRR on them; None keeps all
 SPEC2MOL_POOL = 0.7  # weight of a pool structure's _spec2mol_scores standardized over the structures FPNET_LEARNED
 # scores, added to their learned score as FPNET_SUPPORT's and FPNET_FRAGMENT's terms are; 0 adds none
 SPEC2MOL_TIER = 1.0  # weight of a PubChem tier structure's _spec2mol_scores standardized over its window's
@@ -1351,9 +1354,12 @@ def _legacy_guesses(
                           for molecule_id, found in documented.items()}
             if METRIC_DISTINCT:
                 _stage(f"Kept {len(documented):,} molecules' guesses of distinct metric identities")
-        guesses = {molecule_id: _documented_placed(smiles, made[molecule_id][1], documented.get(molecule_id, []),
-                                                   library_keys)
+        guesses = {molecule_id: _documented_placed([] if POOL_ONLY == "unlisted" else smiles,
+                                                   [] if POOL_ONLY == "unlisted" else made[molecule_id][1],
+                                                   documented.get(molecule_id, []), library_keys)
                    for molecule_id, smiles in guesses.items()}
+        if POOL_ONLY:  # the metric refuses an empty list, and ethanol is no test molecule's answer
+            guesses = {molecule_id: found or ["CCO"] for molecule_id, found in guesses.items()}
         led = sum(bool(found) and guesses[molecule_id][0] == found[0][0] for molecule_id, found in documented.items())
         console.log(f"A PubChem structure leads the guesses of {led:,} molecules")
     fallbacks = sum(not scored for _, scored in made.values())
@@ -2687,6 +2693,11 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
                 found = _spec2mol_scores(spec2mol[molecule_id], bits[rows])
                 if found.std() > 0:
                     scores[rows] = scores[rows] + SPEC2MOL_POOL * (found - found.mean()) / found.std()
+        if POOL_ONLY:
+            window = keys[start:stop].astype(object)
+            listed = held[np.minimum(np.searchsorted(held, window), len(held) - 1)] == window if len(held) \
+                else np.zeros(stop - start, bool)
+            scores = np.where(listed if POOL_ONLY == "library" else ~listed, scores, -np.inf)
         guessed = {}
         for best in np.argsort(-scores, kind="stable"):
             if not np.isfinite(scores[best]):
@@ -3157,6 +3168,8 @@ def _fused_scored(documented: list[tuple[str, str]], fingerprinted: list[tuple[s
     tier_weight = PUBCHEM_FPNET_WEIGHT if tier_weight is None else tier_weight
     for weight, guesses in ((documented_weight, documented), (FPNET_WEIGHT, fingerprinted),
                             (tier_weight, pubchem or [])):
+        if POOL_ONLY and not weight:  # a composition probe's list holds its one kind of structure, nothing to fill it
+            continue
         for rank, (text, key) in enumerate(guesses, 1):
             scores[key] = scores.get(key, 0.0) + weight / (FPNET_OFFSET + rank)
             smiles.setdefault(key, text)
