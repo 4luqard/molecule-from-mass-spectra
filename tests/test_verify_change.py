@@ -60,3 +60,27 @@ def test_timstof_proving_a_class_the_other_way_does_not_carry():
     assert not verdict.carries(proven_down, {"pool": (0.02, 0.01, 0.03)}, None)
     assert verdict.carries(proven_up, {"pool": (0.02, 0.01, 0.03)}, None)
     assert verdict.carries(proven_up, {"pool": (-0.01, -0.02, 0.01)}, None)
+
+
+def test_a_change_that_moves_nothing_reads_zero_on_the_board():
+    frames = {"a": pd.DataFrame({"change": [0.0, 0.0], "weight": [1.0, 1.0]})}
+    assert not verdict._reading(frames, np.array([0.5]), np.array([0.0])).any()
+
+
+def test_a_reading_is_the_class_share_times_its_change():
+    frames = {"a": pd.DataFrame({"change": [1.0, 1.0], "weight": [1.0, 3.0]}),
+              "b": pd.DataFrame({"change": [0.0, 0.0], "weight": [1.0, 1.0]})}
+    readings = verdict._reading(frames, np.array([0.2, 0.4]), np.array([0.0, 0.0]))
+    assert abs(readings.mean() - 0.2) < 0.002  # class 3, the 0.4 left, and class b move nothing
+
+
+def test_a_reading_draws_molecules_as_the_population_weighs_them():
+    frames = {"a": pd.DataFrame({"change": [1.0, 0.0], "weight": [3.0, 1.0]})}
+    readings = verdict._reading(frames, np.array([1.0]), np.array([0.0]))
+    assert abs(readings.mean() - 0.75) < 0.002
+
+
+def test_a_reading_spreads_as_125_molecules_do():
+    frames = {"a": pd.DataFrame({"change": [1.0, -1.0], "weight": [1.0, 1.0]})}
+    readings = verdict._reading(frames, np.array([1.0]), np.array([0.0]))
+    assert abs(readings.std() - 1 / np.sqrt(verdict.BOARD_MOLECULES)) < 0.002
