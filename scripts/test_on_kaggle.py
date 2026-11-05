@@ -70,7 +70,7 @@ print("pytest exit", code)
 def payload() -> dict[str, str]:
     """The working tree's files PACKED names, lzma-packed and base64-encoded, by path."""
     files = sorted({path for pattern in PACKED for path in REPO_ROOT.glob(pattern) if path.is_file()})
-    return {str(path.relative_to(REPO_ROOT)): base64.b64encode(lzma.compress(path.read_bytes())).decode("ascii")
+    return {str(path.relative_to(REPO_ROOT)): base64.b64encode(lzma.compress(path.read_bytes(), preset=9 | lzma.PRESET_EXTREME)).decode("ascii")
             for path in files}
 
 
@@ -79,7 +79,7 @@ def train_sources() -> str:
     cached = sorted((REPO_ROOT / "data" / "cache" / "train_sources").glob("*.npy"), key=lambda path: path.stat().st_mtime)
     if not cached:
         raise SystemExit("No cached train sources to pack: data/cache/train_sources/ is empty")
-    return base64.b64encode(lzma.compress(cached[-1].read_bytes())).decode("ascii")
+    return base64.b64encode(lzma.compress(cached[-1].read_bytes(), preset=9 | lzma.PRESET_EXTREME)).decode("ascii")
 
 
 def stage(kernel: str, arguments: list[str]) -> None:
