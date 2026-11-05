@@ -73,3 +73,57 @@ def test_the_visible_placeholder_test_is_told_from_the_hidden_one(tmp_path):
     test = pd.read_parquet(ROOT / "data" / "raw" / "test.parquet", columns=["molecule_id", "spectrum_id"])
     test.iloc[1:].to_parquet(tmp_path / "test.parquet")
     assert not main._placeholder(tmp_path)
+
+
+def _peaks(molecule_id=7):
+    """One covered spectrum of a molecule whose id is validation's, a number"""
+    return pd.DataFrame({"molecule_id": [molecule_id], "ms2_mzs": [[105.0335]], "ms2_normalized_intensities": [[1.0]],
+                         "adduct": ["[M+H]+"], "ionization_mode": ["positive"], "precursor_mz": [123.0441],
+                         "collision_energy_ev": [[20.0]]})
+
+
+def test_the_runners_read_a_numbered_molecule_s_spectra_as_they_read_a_named_one():
+    """Validation numbers molecules by source: their spectra must reach the runners all the same"""
+    items = main._simulator_items(_peaks(), {7: [BENZOIC, SALICYLALDEHYDE]})
+    assert [item["mid"] for item in items] == ["7"] and len(items[0]["spectra"]) == 1
+
+
+def test_a_cached_score_is_read_and_a_missing_one_goes_unscored_when_nothing_may_be_simulated(tmp_path, monkeypatch):
+    """A weight or window run on the CPU reads what the GPU run simulated, and leaves the rest unscored"""
+    cache = tmp_path / "scores.pickle"
+    with open(cache, "wb") as file:
+        main.pickle.dump({main._simulator_keys(_peaks())[7]: {BENZOIC: [0.5, 0.25], SALICYLALDEHYDE: [None, 0.75]}}, file)
+    monkeypatch.setattr(main, "SIMULATOR_CACHE", cache)
+    monkeypatch.setattr(main, "SIMULATOR_CACHED_ONLY", True)
+    window = [(BENZOIC, "KEY1", 3.0), (SALICYLALDEHYDE, "KEY2", 2.0), (HYDROXYBENZALDEHYDE, "KEY3", 1.0)]
+    scores = main._simulated({7: window}, _peaks())
+    assert scores == {7: [{BENZOIC: 0.5}, {BENZOIC: 0.25, SALICYLALDEHYDE: 0.75}]}
+
+
+def test_a_molecule_s_cached_scores_belong_to_the_spectra_it_was_guessed_from():
+    """Scores are reused between sets and splits only for the same molecule read from the same spectra"""
+    first, second = _peaks(), _peaks()
+    second.index = [5]
+    assert main._simulator_keys(first) != main._simulator_keys(second)
+    assert main._simulator_keys(first) == main._simulator_keys(_peaks())
+
+
+def test_simulator_cache_files_filled_side_by_side_are_read_as_one(tmp_path, monkeypatch):
+    """Kernels filling the cache in parallel each leave a file; a later run reads them all"""
+    for name, scores in (("a.pickle", {"7:x": {BENZOIC: [0.5, None]}}), ("b.pickle", {"7:x": {BENZOIC: [None, 0.25]},
+                                                                                     "8:y": {ETHANOL: [0.1, 0.2]}})):
+        with open(tmp_path / name, "wb") as file:
+            main.pickle.dump(scores, file)
+    monkeypatch.setattr(main, "SIMULATOR_CACHE", tmp_path / "scores.pickle")
+    assert main._simulated_cache() == {"7:x": {BENZOIC: [0.5, 0.25]}, "8:y": {ETHANOL: [0.1, 0.2]}}
+
+
+def test_a_simulator_scale_weighs_the_simulators_as_their_weights_times_it(monkeypatch):
+    """SIMULATOR_SCALE is how validation runs read other weights from one set of scores"""
+    window = [(HYDROXYBENZALDEHYDE, "KEY1", 3.0), (BENZOIC, "KEY2", 2.9)]
+    scores = [{HYDROXYBENZALDEHYDE: 0.1, BENZOIC: 0.9}, {HYDROXYBENZALDEHYDE: 0.1, BENZOIC: 0.9}]
+    monkeypatch.setattr(main, "FRAGMENT_RERANK", 0.0)
+    monkeypatch.setattr(main, "SIMULATOR_SCALE", 0.0)
+    assert main._fragment_reranked(window, [], scores)[0][0] == HYDROXYBENZALDEHYDE
+    monkeypatch.setattr(main, "SIMULATOR_SCALE", 1.0)
+    assert main._fragment_reranked(window, [], scores)[0][0] == BENZOIC
