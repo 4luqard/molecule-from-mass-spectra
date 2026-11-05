@@ -344,6 +344,7 @@ def main(argv: list[str] | None = None, runs: list[Run] | None = None) -> int:
     parser.add_argument("--caches-from", help="another validation kernel whose last output's warm caches to read")
     parser.add_argument("--simulators", action="store_true", help="on the GPU, with the simulators' datasets and image")
     parser.add_argument("--image", action="store_true", help="on the simulators' image, as the caches were written")
+    parser.add_argument("--cpu", action="store_true", help="with --simulators, on the CPU: about 1.3 s an isomer")
     args = parser.parse_args(argv)
     args.runs = runs if runs is not None else args.runs
     kernel_dir = KERNEL_DIR if args.kernel == KERNEL else KERNEL_DIR.with_name(f"validation-{args.kernel.split('/')[-1]}")
@@ -351,7 +352,7 @@ def main(argv: list[str] | None = None, runs: list[Run] | None = None) -> int:
         parser.error("every run needs its own label")
     notes = {run.label: provenance(run) for run in args.runs}
     reuse = subprocess.run(["kaggle", "kernels", "status", args.kernel], capture_output=True).returncode == 0
-    stage(args.runs, kernel_dir, train_sources(), args.kernel, reuse, args.gpu or args.simulators, args.caches_from,
+    stage(args.runs, kernel_dir, train_sources(), args.kernel, reuse, args.gpu or (args.simulators and not args.cpu), args.caches_from,
           args.simulators, args.image)
     log(f"Staged {', '.join(notes)} in {kernel_dir}" + (f", reading the warm caches of {args.caches_from}"
                                                         if args.caches_from else
