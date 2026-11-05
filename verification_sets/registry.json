@@ -1,0 +1,205 @@
+{
+  "classes": {
+    "library": {
+      "splits": [
+        "np",
+        "srecord"
+      ],
+      "stands_for": "test molecules with public spectra: the panel, as the data page says",
+      "verdict": [
+        "np",
+        "srecord"
+      ]
+    },
+    "pool": {
+      "splits": [
+        "enovel"
+      ],
+      "stands_for": "test molecules with no public spectra that the pool (COCONUT) holds",
+      "verdict": [
+        "dnovel",
+        "enovel"
+      ]
+    },
+    "pubchem": {
+      "splits": [
+        "eoutside"
+      ],
+      "stands_for": "test molecules with no public spectra that only PubChem holds",
+      "verdict": [
+        "doutside",
+        "eoutside"
+      ]
+    }
+  },
+  "sets": {
+    "panel": {
+      "molecules": "@panel",
+      "built_in": true,
+      "splits": {
+        "np": "built in",
+        "novel": "built in",
+        "lowdoc": "built in",
+        "outside": "built in"
+      },
+      "about": "enveda-np-examples: timsTOF natural products, common by design"
+    },
+    "dev": {
+      "molecules": "dev.txt",
+      "spectra": 16,
+      "splits": {
+        "dnovel": "novel",
+        "doutside": "outside",
+        "drecord": "record"
+      },
+      "about": "natural products no model but full1 saw (scripts/verification_sets.py), from other instruments",
+      "weigh": [
+        "relative",
+        "documentation",
+        "mass",
+        "covered"
+      ]
+    },
+    "panel-other": {
+      "molecules": "@panel",
+      "skip": "@panel",
+      "spectra": 16,
+      "splits": {
+        "pother": "novel"
+      },
+      "about": "the panel's molecules from other instruments' spectra: how far another instrument's reading carries to timsTOF"
+    },
+    "seen": {
+      "molecules": "seen.txt",
+      "spectra": 16,
+      "splits": {
+        "srecord": "record",
+        "snovel": "novel"
+      },
+      "about": "rare natural products the simulators saw, as a rare test molecule of class 1: FPNet and spec2mol read them blind, which understates class 1",
+      "weigh": [
+        "mass",
+        "covered"
+      ]
+    },
+    "panel-lowdoc": {
+      "molecules": "@panel",
+      "from": "@panel",
+      "spectra": 1000,
+      "splits": {
+        "nplow": "recordlow"
+      },
+      "about": "the panel as np reads it, its answers poorly documented: class 1 where a molecule is not common"
+    },
+    "seenlow": {
+      "molecules": "seenlow.txt",
+      "spectra": 16,
+      "settings": {
+        "SPEC2MOL_POOL": 0.0,
+        "SPEC2MOL_TIER": 0.0
+      },
+      "splits": {
+        "lrecord": "record"
+      },
+      "about": "poorly documented natural products the simulators saw, with a record in a second library: the rare class 1 at the test's documentation; spec2mol saw them too, so it is off for this set",
+      "weigh": [
+        "mass",
+        "covered"
+      ]
+    },
+    "devce": {
+      "molecules": "devce.txt",
+      "spectra": 16,
+      "energy_known": true,
+      "settings": {
+        "SPEC2MOL_POOL": 0.0,
+        "SPEC2MOL_TIER": 0.0
+      },
+      "splits": {
+        "enovel": "novel",
+        "eoutside": "outside"
+      },
+      "about": "natural products the simulators never saw, read from spectra with a known collision energy, as the test's all are; spec2mol saw most of them, so it is off for this set",
+      "weigh": [
+        "relative",
+        "documentation",
+        "mass",
+        "covered"
+      ]
+    }
+  },
+  "revisions": [
+    {
+      "at": "20261104T191000Z",
+      "splits": [
+        "novel",
+        "lowdoc",
+        "outside",
+        "pother",
+        "dnovel",
+        "doutside",
+        "drecord"
+      ],
+      "why": "withheld by the metric's identity, not by InChIKey14: a tautomer twin left in the library read as the answer"
+    }
+  ],
+  "population": {
+    "table": "profile.csv",
+    "columns": {
+      "relative": {
+        "edges": [
+          0.5,
+          0.7
+        ],
+        "reference": [
+          0.48,
+          0.329,
+          0.191
+        ]
+      },
+      "documentation": {
+        "edges": [
+          2.5,
+          4,
+          7
+        ],
+        "reference": [
+          0.552,
+          0.323,
+          0.107,
+          0.018
+        ]
+      },
+      "mass": {
+        "edges": [
+          300,
+          400,
+          500,
+          700
+        ],
+        "reference": [
+          0.352,
+          0.264,
+          0.152,
+          0.116,
+          0.116
+        ]
+      },
+      "covered": {
+        "edges": [
+          0.5
+        ],
+        "reference": [
+          0.136,
+          0.864
+        ]
+      }
+    }
+  },
+  "split_salt": "",
+  "shares": {
+    "library": 0.193,
+    "pool": 0.404,
+    "pubchem": 0.257
+  }
+}

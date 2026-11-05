@@ -5,6 +5,7 @@ import os
 import sys
 import types
 from functools import partial
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -164,6 +165,63 @@ def test_validate_saves_every_split(tmp_path, monkeypatch, processes):
         withheld = [np.isin(others, held_out).all() for scored, held_out in calls if np.array_equal(scored, test_like)]
         assert sorted(withheld) == [False, True, True, True]  # np's library keeps its molecules' other sources,
         # novel's, outside's and lowdoc's do not
+
+
+
+def test_a_set_s_molecules_are_read_from_their_largest_source_on_test_adducts_at_most_its_limit():
+    """One lab's measurements of a molecule, of the test's adducts, no more spectra than a test molecule's"""
+    keys = np.array(["AAAAAAAAAAAAAA"] * 6 + ["BBBBBBBBBBBBBB"] * 2 + ["CCCCCCCCCCCCCC"])
+    sources = np.array([1, 1, 1, 1, 2, 2, 3, 3, 4])
+    adducts = np.array(["[M+H]+"] * 4 + ["[M-H]-"] * 2 + ["[M]+", "[M+Na]+", "[M+H]+"])
+    chosen, only = main._set_sources(keys, sources, adducts, {"AAAAAAAAAAAAAA", "BBBBBBBBBBBBBB"}, None, 3)
+    assert chosen.tolist() == [1, 3]  # A's larger source; C is not in the set
+    assert only[:4].sum() == 3 and not only[4:6].any()  # capped, and the other source not read
+    assert only.tolist()[6:] == [False, True, False]  # B's [M]+ is no test adduct
+
+
+def test_what_a_molecule_is_guessed_from_does_not_depend_on_the_other_molecules_of_its_set():
+    """Adding or removing molecules leaves the others' spectra, so their results and caches stay valid"""
+    keys = np.array(["AAAAAAAAAAAAAA"] * 40 + ["BBBBBBBBBBBBBB"] * 40)
+    sources = np.array([1] * 40 + [2] * 40)
+    adducts = np.array(["[M+H]+"] * 80)
+    alone = main._set_sources(keys, sources, adducts, {"AAAAAAAAAAAAAA"}, None, 16)[1]
+    together = main._set_sources(keys, sources, adducts, {"AAAAAAAAAAAAAA", "BBBBBBBBBBBBBB"}, None, 16)[1]
+    assert (alone[:40] == together[:40]).all() and alone.sum() == 16
+
+
+def test_a_panel_molecule_s_other_instruments_source_leaves_its_panel_source_out():
+    """pother reads the same answers from another instrument's spectra, never the panel's own"""
+    keys = np.array(["AAAAAAAAAAAAAA"] * 4 + ["BBBBBBBBBBBBBB"])
+    sources = np.array([1, 1, 1, 2, 3])
+    adducts = np.array(["[M+H]+"] * 5)
+    chosen, only = main._set_sources(keys, sources, adducts, {"AAAAAAAAAAAAAA", "BBBBBBBBBBBBBB"}, np.array([1, 3]))
+    assert chosen.tolist() == [2] and only.tolist() == [False, False, False, True, False]
+
+
+def test_the_registry_is_whole():
+    """Every set's file holds keys, every split is unique and its condition known, every class reads registered splits"""
+    registry = main._registry()
+    directory = Path(main.__file__).with_name(main.VERIFICATION_SETS)
+    splits = []
+    for name, spec in registry["sets"].items():
+        splits += list(spec["splits"])
+        if not spec.get("built_in"):
+            assert set(spec["splits"].values()) <= set(main.VERIFICATION_CONDITIONS)
+        if spec.get("molecules", "@panel") != "@panel":
+            keys = (directory / spec["molecules"]).read_text().split()
+            assert len(keys) == len(set(keys)) and all(len(key) == 14 and key.isupper() for key in keys)
+    assert len(splits) == len(set(splits))
+    for spec in registry["classes"].values():
+        assert set(spec["splits"]) <= set(splits)
+
+
+def test_a_set_s_settings_hold_for_its_own_splits_alone(monkeypatch):
+    """A set no spec2mol is fair to turns it off for itself; the next split reads it as before"""
+    seen = []
+    monkeypatch.setattr(main, "_validation_ranks", lambda *arguments, **options: seen.append(main.SPEC2MOL_POOL))
+    before = main.SPEC2MOL_POOL
+    main._set_ranks({"SPEC2MOL_POOL": 0.0})
+    assert seen == [0.0] and main.SPEC2MOL_POOL == before
 
 
 if __name__ == "__main__":

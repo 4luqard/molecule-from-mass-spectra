@@ -41,6 +41,7 @@ FPNET = ["dmitriigluzdov/casmi26-fold-safe-fpnet", "ahmedberatozer/casmi26-v2-po
          "dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets"]  # and main._spec2mol (the panel held out)
 MODULES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denovo.py", "formula_from_mass.py",
            "formula_from_spectrum.py", "formula_lists.py", "formula_scoring.py")
+SETS = "verification_sets"  # the registered sets of molecules: a version of the working tree or a directory takes its own
 RECORDS = b"def _save_run("  # what a main.py saving per-molecule records defines
 KERNEL_DIR = REPO_ROOT / "build" / "validation"
 RUNS_DIR = REPO_ROOT / "runs"
@@ -124,6 +125,8 @@ def module_files(source: str | None) -> dict[str, bytes]:
     if source is None or Path(source).is_dir():
         directory = REPO_ROOT if source is None else Path(source)
         files = {name: (directory / name).read_bytes() for name in MODULES if (directory / name).is_file()}
+        registered = directory / SETS if (directory / SETS).is_dir() else REPO_ROOT / SETS
+        files |= {f"{SETS}/{path.name}": path.read_bytes() for path in sorted(registered.glob("*")) if path.is_file()}
     else:
         files = {}
         for name in MODULES:
@@ -188,7 +191,7 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
         f"_blobs = {blobs!r}\n_layouts = {layouts!r}\n_files = {files!r}\n"
         "for _label, _layout in _layouts.items():\n"
         "    for _name, _key in _layout.items():\n"
-        "        Path('code', _label).mkdir(parents=True, exist_ok=True)\n"
+        "        Path('code', _label, _name).parent.mkdir(parents=True, exist_ok=True)\n"
         "        Path('code', _label, _name).write_bytes(lzma.decompress(base64.b64decode(_blobs[_key])))\n"
         "for _name, _key in _files.items():\n"
         "    Path(_name).write_bytes(lzma.decompress(base64.b64decode(_blobs[_key])))\n"
