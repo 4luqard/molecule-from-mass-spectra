@@ -5,10 +5,11 @@ A set is one entry of verification_sets/registry.json, so adding or removing a d
 the fairness rule to the development set: a molecule is in when it is a natural product of train (pool_meta's src 2 or
 3), not in the panel, and seen by no model named in SEEN. A new model or training set is one more line of SEEN: the
 molecules it saw leave, the others stay, and nothing already computed for them is lost (a molecule's spectra and cache
-keys do not depend on the rest of its set).
+keys do not depend on the rest of its set). `status` prints each set and, per ledger version, the splits it still lacks.
 
 Usage: python3 scripts/verification_sets.py build MASSSPECGYM_TSV TRAIN_STRUCTS_PARQUET
        python3 scripts/verification_sets.py profile DEV_COVERAGE_PARQUET DEV_PROFILE_PARQUET
+       python3 scripts/verification_sets.py status
 """
 import hashlib
 import json
@@ -120,6 +121,23 @@ def profile(arguments: list[str]) -> int:
     return 0
 
 
+def status() -> int:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import board_ledger as ledger
+    import verify_report as report
+    registry = json.loads((SETS / "registry.json").read_text())
+    for name, spec in registry["sets"].items():
+        size = spec.get("file") or ("panel" if spec["molecules"] == "@panel" else
+                                    len((SETS / spec["molecules"]).read_text().split()))
+        print(f"{name}: {size} molecules; splits {', '.join(spec['splits'])}; {spec.get('about', '')}")
+    every = [split for spec in registry["sets"].values() for split in spec["splits"]]
+    for label in ledger.SETTINGS:
+        lacking = report.missing_splits(label, every)
+        if lacking:
+            print(f"  {label} lacks {', '.join(lacking)}")
+    return 0
+
+
 if __name__ == "__main__":
     raise SystemExit(build(sys.argv[2:]) if sys.argv[1:2] == ["build"] else
-                     profile(sys.argv[2:]))
+                     profile(sys.argv[2:]) if sys.argv[1:2] == ["profile"] else status())

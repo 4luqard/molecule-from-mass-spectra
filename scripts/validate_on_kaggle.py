@@ -334,9 +334,9 @@ def collect(output: Path, runs_dir: Path, stamp: str, notes: dict[str, dict]) ->
     return collected, missing
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, runs: list[Run] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("runs", nargs="+", type=parse_run, metavar="RUN",
+    parser.add_argument("runs", nargs="+" if runs is None else "*", type=parse_run, metavar="RUN",
                         help="LABEL[@SOURCE][:NAME=VALUE,...], SOURCE a git ref or directory (default: working tree)")
     parser.add_argument("--kernel", default=KERNEL, help="private Kaggle notebook to run them in")
     parser.add_argument("--stage-only", action="store_true", help="write the notebook without pushing it")
@@ -345,6 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--simulators", action="store_true", help="on the GPU, with the simulators' datasets and image")
     parser.add_argument("--image", action="store_true", help="on the simulators' image, as the caches were written")
     args = parser.parse_args(argv)
+    args.runs = runs if runs is not None else args.runs
     kernel_dir = KERNEL_DIR if args.kernel == KERNEL else KERNEL_DIR.with_name(f"validation-{args.kernel.split('/')[-1]}")
     if len({run.label for run in args.runs}) != len(args.runs):
         parser.error("every run needs its own label")
