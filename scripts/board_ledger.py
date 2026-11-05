@@ -56,6 +56,7 @@ SIMULATED_VERSIONS = {  # rankings without full1 of the versions read with full1
     "a2unmt": {**SIMULATED, **OLD, **UNMATCHED, "UNMATCHED_TIER_WEIGHT": 4.0},
 }
 CANDIDATES = {  # never read on the board; verdicts, not tests
+    "sim05w60": {**SIMULATED, "SIMULATOR_SCALE": 0.5},  # simulator weight re-judged on the baseline, sim1w60
     "sim2w60": {**SIMULATED, "SIMULATOR_SCALE": 2.0},
     "w80": {**SIMULATED, "FRAGMENT_WINDOW": 80},
     "pd05w60": {**SIMULATED, "POOL_DOCUMENTATION_SCALE": 0.5},
