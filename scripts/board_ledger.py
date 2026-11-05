@@ -70,7 +70,8 @@ COMPOSITION = {  # the lists a composition probe submits: the board reads a clas
 }
 STRONG = {"VALIDATION_ALL_MODELS": True}  # the same rankings with the unfair upper bracket of FPNet's evidence
 BRACKET = {"b4s": {"FRAGMENT_WINDOW": 40, **STRONG}, "b2on4s": {**SIMULATED_VERSIONS["b2on4"], **STRONG},
-           "sim1w40s": {**SIMULATED_VERSIONS["sim1w40"], **STRONG}}
+           "sim1w40s": {**SIMULATED_VERSIONS["sim1w40"], **STRONG}, "sim1w60s": {**SIMULATED, **STRONG},
+           "ilv3s": {**CANDIDATES["ilv3"], **STRONG}}
 COMPOSITION_READINGS = {"probeT": 0.152, "probeC": 0.242, "probe1": 0.093}  # 58007076, 58008259, 57966469
 SETTINGS = {**{label: settings for label, _, _, _, settings in VERSIONS + PROBES}, **SIMULATED_VERSIONS, **CANDIDATES,
             **COMPOSITION, **BRACKET}
