@@ -27,7 +27,8 @@ DATASETS = ["metric/rdkit-2026-3-3-wheel", "dmitriigluzdov/casmi26-pubchem-popul
             "dmitriigluzdov/casmi26-identity-disjoint-validation-folds", "turhantas/casmi26-pool-ranker",
             "turhantas/casmi26-analog-library", "sanpier/casmi-spectrum-model-v1", "ahmedberatozer/casmi26-fpnet-full1",
             "ahmedberatozer/casmi26-iceberg", "ahmedberatozer/casmi26-glacier",
-            "dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets"]  # what the tests read, as main reads them
+            "dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets",
+            "turhantas/casmi26-np-prior"]  # what the tests read, as main reads them
 PACKED = ("*.py", "tests/*.py", "scripts/*.py", "scripts/*.sh", "requirements.txt", "verification_sets/*")  # the tree the tests run on
 KERNEL_DIR = REPO_ROOT / "build" / "tests"
 POLL_SECONDS = 15
