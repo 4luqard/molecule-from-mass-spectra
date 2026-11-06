@@ -116,6 +116,7 @@ def profile(arguments: list[str]) -> int:
     relative = relatives[relatives["group"] == "dev"].drop_duplicates("key").set_index("key")["relative"]
     coverage["relative"] = coverage["key"].map(relative)
     coverage["covered"] = coverage["covered"].astype(int)
+    coverage = coverage.round({"mass": 3, "documentation": 4, "relative": 4})  # far finer than the population's bins: a smaller notebook
     coverage.to_csv(SETS / "profile.csv", index=False)
     panel = coverage[coverage["set"] == "panel"]
     masses, edges = panel["mass"].to_numpy(), [300, 400, 500, 700]
