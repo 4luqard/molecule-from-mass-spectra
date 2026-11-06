@@ -388,6 +388,8 @@ SIMULATOR_CACHE: Path | None = None  # validation's scores of (molecule, SMILES)
 # test) keeps none
 SIMULATOR_CACHE_FILE = "scores.pickle"  # its name, for runs filling it side by side; _simulated_cache reads every such file
 SIMULATOR_CACHED_ONLY = False  # validation: simulate nothing, a candidate SIMULATOR_CACHE lacks goes unscored and is counted
+SIMULATOR_SHARDS = 1  # validation: kernels filling the cache side by side, each simulating every SIMULATOR_SHARDS-th molecule
+SIMULATOR_SHARD = 0  # from this one, the file each leaves being read with the others
 PLACEHOLDER = "654e030e4173780e945252b4a5adf70b"  # md5 of the visible placeholder test's sorted spectrum ids
 FRAGMENT_SPECTRA = 8  # most spectra of a molecule its fragment scores are the mean over
 FRAGMENT_TOLERANCE = 0.005  # Da a peak's m/z, less its carrier and hydrogen shift, may be from a fragment's mass
@@ -3529,7 +3531,7 @@ def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataF
                             if None in cached.get(keys.get(molecule_id), {}).get(smiles, [None])]
               for molecule_id, found in candidates.items()}  # one model's budget leaves an isomer with the other's score
     items = [item for item in _simulator_items(peaks, {key: found for key, found in wanted.items() if found})
-             if item["spectra"]][:SIMULATED_MOLECULES]
+             if item["spectra"]][:SIMULATED_MOLECULES][SIMULATOR_SHARD::SIMULATOR_SHARDS]
     if SIMULATOR_CACHE:
         known = sum(len(found) for found in candidates.values()) - sum(len(found) for found in wanted.values())
         _stage(f"Simulator cache: {known:,} isomers known, {sum(len(item['cands']) for item in items):,} missing")
