@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import main
-from scripts.validate_on_kaggle import Run, collect, module_files, parse_run, stage
+from scripts.validate_on_kaggle import Run, budget_stops, collect, module_files, parse_run, stage
 from scripts.validation_driver import apply_settings
 
 
@@ -169,3 +169,11 @@ def test_collect_moves_records_and_notes_their_provenance(tmp_path):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_a_simulator_stopped_by_its_budget_is_named_once_however_often_the_log_prints_it():
+    stopped = ("[16670.9 s] ice_runner.py: status budget, n_mols 174, n_mols_covered 174, n_mols_scored 119, "
+               "n_cands 7920, n_scored 6092, seconds 16205.01, device cpu")
+    finished = "[ 900.0 s] gl_runner.py: status ok, n_mols 174, n_cands 7920, n_scored 7920"
+    assert budget_stops(f"{stopped}\n{stopped}\n{finished}\n") == [
+        "ice_runner.py stopped on its budget: 6,092 of 7,920 isomers scored, the rest need another fill"]
