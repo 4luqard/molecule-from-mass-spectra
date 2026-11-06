@@ -58,6 +58,8 @@ DOCKER_IMAGE = "gcr.io/kaggle-private-byod/python@sha256:37c64f7dd9c54116ecd1bcc
 # scripts/submit.sh's image, the Python 3.12 the runners' RDKit needs
 OUTPUT_FILES = r"^runs/|\.log$"  # the output a run's records need, leaving the caches on Kaggle
 POLL_SECONDS = 10
+STATUS_SECONDS = 120  # a status check with no answer by then counts as failed: left alone it stops the wait for good
+DOWNLOAD_SECONDS = 1800  # and so does a download
 STATUS_FAILURES = 720  # consecutive failed status checks after which the wait gives up: two hours, the kernel runs on
 BUDGET_STOP = re.compile(r"(\w+\.py): status budget, .*?n_cands (\d+), n_scored (\d+)")
 MAX_WAIT_SECONDS = 12 * 3600  # a run still going after this long is left to finish on its own
@@ -267,6 +269,14 @@ def push(kernel_dir: Path) -> int:
     return int(pushed.group(1))
 
 
+def kaggle_call(arguments: list[str], seconds: int) -> subprocess.CompletedProcess:
+    """The Kaggle CLI's reply, a call with none in `seconds` counting as failed rather than hanging its caller"""
+    try:
+        return subprocess.run(["kaggle", *arguments], capture_output=True, text=True, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(arguments, 1, "", f"No answer from Kaggle in {seconds} s")
+
+
 def wait(kernel: str) -> str:
     """Polls the kernel's latest version until its run ends, logging its status; returns the last one.
 
@@ -278,7 +288,7 @@ def wait(kernel: str) -> str:
         if time.time() > deadline:
             raise TimeoutError(f"{kernel} still runs after {MAX_WAIT_SECONDS} s; collect its output once it ends")
         time.sleep(POLL_SECONDS)
-        status = subprocess.run(["kaggle", "kernels", "status", kernel], capture_output=True, text=True)
+        status = kaggle_call(["kernels", "status", kernel], STATUS_SECONDS)
         if status.returncode:
             failures += 1
             if failures == STATUS_FAILURES:
@@ -297,8 +307,8 @@ def download(kernel: str, output: Path) -> None:
         RuntimeError: If every one of DOWNLOAD_ATTEMPTS fails.
     """
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
-        fetched = subprocess.run(["kaggle", "kernels", "output", kernel, "-p", str(output), "--file-pattern",
-                                  OUTPUT_FILES, "--page-size", "200"], capture_output=True, text=True)
+        fetched = kaggle_call(["kernels", "output", kernel, "-p", str(output), "--file-pattern", OUTPUT_FILES,
+                               "--page-size", "200"], DOWNLOAD_SECONDS)
         if not fetched.returncode:
             return
         log(f"Downloading {kernel}'s output failed ({attempt}/{DOWNLOAD_ATTEMPTS}): {fetched.stderr.strip()[-200:]}")
