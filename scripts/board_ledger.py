@@ -55,6 +55,12 @@ SIMULATED_VERSIONS = {  # rankings without full1 of the versions read with full1
     "sim1w60": {**SIMULATED},
     "a2unmt": {**SIMULATED, **OLD, **UNMATCHED, "UNMATCHED_TIER_WEIGHT": 4.0},
 }
+FOUR = tuple(f"fpnet_fold{fold}.pt" for fold in range(4))
+EXTRA_FOLD = {**SIMULATED, "VALIDATION_ALL_MODELS": True, "FPNET_CHECKPOINTS": FOUR,
+              "FPNET_EXTRA": (("dmitriigluzdov", "casmi26-fold-safe-fpnet", "fpnet_fold4.pt"),)}  # on the panel, which all five held out
+EXTRA_WEIGHTS = {f"xw{round(weight * 100):03d}": {**EXTRA_FOLD, "FPNET_EXTRA_WEIGHT": weight} for weight in (0.0, 0.2, 0.5, 1.0)}  # fold 4
+# in full1's place: a fair reading of how far to weigh an extra FPNet, not of full1's extra data. xw020 is the five's equal mean, a control
+EXTRA_SPLITS = "np|novel|lowdoc|nplow|outside|pother"
 CANDIDATES = {  # never read on the board; verdicts, not tests
     "sim05w60": {**SIMULATED, "SIMULATOR_SCALE": 0.5},  # simulator weight re-judged on the baseline, sim1w60
     "sim2w60": {**SIMULATED, "SIMULATOR_SCALE": 2.0},
@@ -74,7 +80,7 @@ BRACKET = {"b4s": {"FRAGMENT_WINDOW": 40, **STRONG}, "b2on4s": {**SIMULATED_VERS
            "ilv3s": {**CANDIDATES["ilv3"], **STRONG}}
 COMPOSITION_READINGS = {"probeT": 0.152, "probeC": 0.242, "probe1": 0.093}  # 58007076, 58008259, 57966469
 SETTINGS = {**{label: settings for label, _, _, _, settings in VERSIONS + PROBES}, **SIMULATED_VERSIONS, **CANDIDATES,
-            **COMPOSITION, **BRACKET}
+            **EXTRA_WEIGHTS, **COMPOSITION, **BRACKET}
 
 CHANGES = [  # (candidate, base, board change, its readings), the same full1 lineage on each side, in submission order
     ("b4", "as", +0.014, "57911163 0.332 on 57909048 0.318, no full1"),
