@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """The verdict's instrument check, scripts/verify_change.py."""
+import json
 import os
 import sys
 
@@ -127,3 +128,50 @@ def test_the_fresh_reading_judges_only_the_splits_it_is_given(monkeypatch, capsy
     assert verdict.judge("a", "b", classes={"pool": ("fnovel",)}) == "IMPROVES"
     assert set(read) == {"fnovel"} and "fresh molecules" in capsys.readouterr().out
 
+
+def _kernel_log(path, printed: list[str]) -> None:
+    """A kernel's saved log: one JSON object a line, in an array"""
+    path.write_text("[" + "\n,".join(json.dumps({"stream_name": "stdout", "time": 1.0, "data": text}) for text in printed)
+                    + "\n]\n")
+
+
+def test_a_version_s_coverage_is_read_from_its_own_part_of_the_kernel_log(tmp_path, monkeypatch):
+    (tmp_path / "run.json").write_text(json.dumps({"overrides": {"VALIDATION_SPLITS": "one|two"}}))
+    twice = "[  10.0 s] Simulator cache: 1,000 isomers known, 5 missing\n"
+    _kernel_log(tmp_path / "kaggle.log", [
+        twice, twice, "[  90.0 s] Simulator cache: 100 isomers known, 2 missing\n",
+        "Saved every scored molecule's reciprocal rank to\nruns/first\n", "Saved every scored molecule's reciprocal rank to\n",
+        "runs/first\n", "[   4.0 s] Simulator cache: 200 isomers known, 0 missing\n",
+        "[2026-11-05 06:38:28] Saved every scored molecule's reciprocal rank to\nruns/second\n"])
+    monkeypatch.setattr(verdict.report, "runs_of", lambda label: [tmp_path])
+    assert verdict.report.simulator_coverage("first", ["one"]) == (7, 1107)
+    assert verdict.report.simulator_coverage("second", ["two"]) == (0, 200)
+    assert verdict.report.simulator_coverage("second", ["three"]) == (0, 0)
+
+
+def test_a_fresh_reading_with_holes_in_the_simulators_opens_nothing(monkeypatch, capsys):
+    def opened(*_):
+        raise AssertionError("a fresh record was opened")
+    monkeypatch.setattr(verdict, "changes", opened)
+    monkeypatch.setattr(verdict.report, "simulator_coverage", lambda label, splits: (50 if label == "b" else 0, 1000))
+    assert verdict.judge("a", "b", classes={"library": ("fresh",)}) == "NOT READ"
+    assert "b 50 of 1,000" in capsys.readouterr().out
+
+
+def test_a_fresh_reading_opens_past_what_a_simulator_cannot_score(monkeypatch, capsys):
+    monkeypatch.setattr(verdict, "changes", _reader({"fresh": [0.5] * 40}))
+    monkeypatch.setattr(verdict.report, "simulator_coverage", lambda label, splits: (10, 1000))
+    monkeypatch.setattr(verdict, "SHARES", {})
+    assert verdict.judge("a", "b", classes={"library": ("fresh",)}) == "IMPROVES"
+    assert "isomers unscored by the simulators: a 10 of 1,000; b 10 of 1,000" in capsys.readouterr().out
+
+
+def test_a_verdict_with_holes_in_the_simulators_says_it_is_provisional(monkeypatch, capsys):
+    monkeypatch.setattr(verdict, "changes", _reader({"a_split": [0.5] * 40}))
+    monkeypatch.setattr(verdict, "VERDICT_CLASSES", {"library": ("a_split",)})
+    monkeypatch.setattr(verdict, "TIMSTOF_CLASSES", {})
+    monkeypatch.setattr(verdict, "TRANSFERS", [])
+    monkeypatch.setattr(verdict, "SHARES", {})
+    monkeypatch.setattr(verdict.report, "simulator_coverage", lambda label, splits: (20 if label == "b" else 0, 1000))
+    assert verdict.judge("a", "b") == "IMPROVES"
+    assert "a 0 of 1,000; b 20 of 1,000, so this is provisional" in capsys.readouterr().out

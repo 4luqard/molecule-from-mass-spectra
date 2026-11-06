@@ -47,6 +47,8 @@ TRANSFERS = [tuple(pair) for pair in report.REGISTRY.get("transfers", ())]  # (a
 # same molecules read from timsTOF)
 SPLIT_SALT = report.REGISTRY.get("split_salt", "")  # a new value redraws the two halves: note why in the docs
 SHARES = report.REGISTRY.get("shares", {})  # the probes' measured shares, for a trade's sum: public board, so a guide only
+MOST_UNSCORED = 0.01  # the share of its isomers a version may leave without simulator scores: past it a fresh reading stays
+# shut and any other verdict is provisional, those isomers keeping the fragment order
 DRAWS = 10000
 SEED = 13
 ALPHA = 0.01  # a class's range: calibrated on sign-flipped real changes, with no effect in them, it falsely proves 1.15% of
@@ -160,6 +162,12 @@ def judge(base: str, other: str, half: str = "all", shown: bool = True, classes:
     rows, better, worse = {}, {}, {}
     fresh = classes is not None
     classes = classes if fresh else VERDICT_CLASSES
+    every = [split for splits in classes.values() for split in splits]
+    covered = {label: report.simulator_coverage(label, every) for label in (base, other)} if shown else {}
+    unscored = "; ".join(f"{label} {lacked:,} of {asked:,}" for label, (lacked, asked) in covered.items() if asked)
+    if fresh and any(lacked > MOST_UNSCORED * asked for lacked, asked in covered.values()):
+        print(f"{other} against {base} (fresh molecules): NOT READ, isomers unscored by the simulators: {unscored}")
+        return "NOT READ"
     for name, splits in classes.items():
         frame = changes(base, other, splits, half)
         if not len(frame):
@@ -175,6 +183,9 @@ def judge(base: str, other: str, half: str = "all", shown: bool = True, classes:
     word = "TRADE" if better and worse else "IMPROVES" if better else "WORSENS" if worse else "NOT PROVEN"
     if shown:
         print(f"{other} against {base} ({'fresh molecules' if fresh else half}): {word}")
+        if unscored:
+            partial = any(lacked > MOST_UNSCORED * asked for lacked, asked in covered.values())
+            print(f"  isomers unscored by the simulators: {unscored}" + (", so this is provisional" if partial else ""))
         for name, (mean, low, high, weighed, up, down, count) in rows.items():
             print(f"  {name:15s} {mean:+.4f} [{low:+.4f}, {high:+.4f}]  as the test {weighed:+.4f}  "
                   f"{up} up, {down} down of {count}")

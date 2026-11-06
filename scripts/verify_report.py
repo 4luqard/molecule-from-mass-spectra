@@ -17,6 +17,7 @@ Usage: python3 scripts/verify_report.py [--grade] [--base LABEL] [--classes A,B,
 """
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -42,6 +43,8 @@ SEED = 13
 TRADE_MARGIN = 0.005  # a class's change from which it counts as moved
 BOARD_SD = 0.009  # one reading's change against the population: SD of a typical change over 125 molecules
 CHANGE_WEIGHT = 2.0  # a change is read about twice as finely as a level, its 125 molecules' composition cancelling
+CACHE_LINE = re.compile(r"(\[[^\]]*\] Simulator cache: ([\d,]+) isomers known, ([\d,]+) missing)")
+SAVED_RUN = re.compile(r"reciprocal rank to\s+runs/(\S+)")
 _RECORDS: dict[str, pd.DataFrame] = {}
 
 
@@ -131,6 +134,32 @@ def records(label: str) -> pd.DataFrame:
                 table.loc[mine, "weight"] = table.loc[mine, "inchikey14"].map(weights).fillna(1.0).to_numpy()
         _RECORDS[label] = table
     return _RECORDS[label]
+
+
+def _printed(log: Path) -> str:
+    """What a kernel printed, from its saved log, one JSON object a line"""
+    entries = (line.strip().lstrip("[,").rstrip("]") for line in log.read_text(errors="ignore").splitlines())
+    return "".join(json.loads(entry).get("data", "") for entry in entries if entry.startswith("{"))
+
+
+def simulator_coverage(label: str, splits) -> tuple[int, int]:
+    """Of the isomers a version's runs on `splits` asked the simulators for, how many went unscored, and how many it
+    asked for. A kernel's log holds every label it ran, in turn, each closed by the line saving its record, and prints
+    a stage line twice."""
+    lacked = asked = 0
+    for run in runs_of(label):
+        ran = (json.loads((run / "run.json").read_text()).get("overrides") or {}).get("VALIDATION_SPLITS")
+        if not (run / "kaggle.log").is_file() or (ran and not set(ran.split("|")) & set(splits)):
+            continue
+        printed = _printed(run / "kaggle.log")
+        start = 0
+        for saved in SAVED_RUN.finditer(printed):
+            if saved[1] == label:
+                for _, known, missing in dict.fromkeys(CACHE_LINE.findall(printed[start:saved.start()])):
+                    lacked += int(missing.replace(",", ""))
+                    asked += int(known.replace(",", "")) + int(missing.replace(",", ""))
+            start = saved.end()
+    return lacked, asked
 
 
 def missing_splits(label: str, splits: list[str]) -> list[str]:
