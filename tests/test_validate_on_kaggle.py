@@ -177,3 +177,14 @@ def test_a_simulator_stopped_by_its_budget_is_named_once_however_often_the_log_p
     finished = "[ 900.0 s] gl_runner.py: status ok, n_mols 174, n_cands 7920, n_scored 7920"
     assert budget_stops(f"{stopped}\n{stopped}\n{finished}\n") == [
         "ice_runner.py stopped on its budget: 6,092 of 7,920 isomers scored, the rest need another fill"]
+
+
+def test_a_kaggle_call_that_hangs_counts_as_failed_instead_of_stopping_the_wait(monkeypatch):
+    import scripts.validate_on_kaggle as runner
+
+    def hangs(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(runner.subprocess, "run", hangs)
+    reply = runner.kaggle_call(["kernels", "status", "owner/slug"], 5)
+    assert reply.returncode == 1 and "5 s" in reply.stderr
