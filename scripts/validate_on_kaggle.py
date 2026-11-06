@@ -59,6 +59,7 @@ DOCKER_IMAGE = "gcr.io/kaggle-private-byod/python@sha256:37c64f7dd9c54116ecd1bcc
 OUTPUT_FILES = r"^runs/|\.log$"  # the output a run's records need, leaving the caches on Kaggle
 POLL_SECONDS = 10
 STATUS_FAILURES = 10  # consecutive failed status checks after which the wait gives up
+BUDGET_STOP = re.compile(r"(\w+\.py): status budget, .*?n_cands (\d+), n_scored (\d+)")
 MAX_WAIT_SECONDS = 12 * 3600  # a run still going after this long is left to finish on its own
 DOWNLOAD_ATTEMPTS = 6  # tries at downloading a finished run's output, which Kaggle may serve a 502 for at first
 DOWNLOAD_PAUSE_SECONDS = 15
@@ -334,6 +335,12 @@ def collect(output: Path, runs_dir: Path, stamp: str, notes: dict[str, dict]) ->
     return collected, missing
 
 
+def budget_stops(printed: str) -> list[str]:
+    """What a kernel's log says its simulators left out by stopping at their budget, a line for each stop"""
+    return [f"{runner} stopped on its budget: {int(scored):,} of {int(asked):,} isomers scored, the rest need another fill"
+            for runner, asked, scored in dict.fromkeys(BUDGET_STOP.findall(printed))]
+
+
 def main(argv: list[str] | None = None, runs: list[Run] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("runs", nargs="+" if runs is None else "*", type=parse_run, metavar="RUN",
@@ -366,12 +373,16 @@ def main(argv: list[str] | None = None, runs: list[Run] | None = None) -> int:
     with tempfile.TemporaryDirectory() as output:
         download(args.kernel, Path(output))
         collected, missing = collect(Path(output), RUNS_DIR, stamp, notes)
+        stops = [stop for kernel_log in Path(output).glob("*.log")
+                 for stop in budget_stops(kernel_log.read_text(errors="ignore"))]
         if missing:
             RUNS_DIR.mkdir(exist_ok=True)
             for kernel_log in Path(output).glob("*.log"):
                 shutil.copyfile(kernel_log, RUNS_DIR / f"{stamp}-kaggle.log")
     for directory in collected:
         log(f"Saved {directory}")
+    for stop in stops:
+        log(stop)
     if missing:
         log(f"No record of {', '.join(missing)} ({status}); see {RUNS_DIR / f'{stamp}-kaggle.log'}")
     return 1 if missing else 0
