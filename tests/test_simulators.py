@@ -125,6 +125,30 @@ def test_a_fill_simulates_again_what_one_simulator_s_budget_left_out(tmp_path, m
     assert scores == {7: [{BENZOIC: 0.5, SALICYLALDEHYDE: 0.125}, {BENZOIC: 0.25, SALICYLALDEHYDE: 0.125}]}
 
 
+def test_kernels_filling_side_by_side_simulate_each_its_part_of_the_molecules(tmp_path, monkeypatch):
+    """Each shard asks for its molecules and between them they ask for all, as _simulated_cache reads their files as one"""
+    second = _peaks()
+    second["molecule_id"] = 8
+    peaks = pd.concat([_peaks(), second])
+    monkeypatch.setattr(main, "SIMULATOR_SITE", tmp_path / "site")
+    monkeypatch.setattr(main, "SIMULATORS", (("o", "a", "a.py", 1.0, 1, None),))
+    monkeypatch.setattr(main, "_dataset_dir", lambda *_: tmp_path)
+    monkeypatch.setattr(main, "SIMULATOR_SHARDS", 2)
+    asked = []
+
+    def runner(command, **_):
+        asked.extend(item["mid"] for item in json.loads(Path(command[3]).read_text()))
+        Path(command[4]).write_text("{}")
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(main.subprocess, "run", runner)
+    window = [(BENZOIC, "KEY1", 3.0), (SALICYLALDEHYDE, "KEY2", 2.0)]
+    for shard in (0, 1):
+        monkeypatch.setattr(main, "SIMULATOR_SHARD", shard)
+        main._simulated({7: window, 8: window}, peaks)
+    assert asked == ["7", "8"]
+
+
 def test_a_molecule_s_cached_scores_belong_to_the_spectra_it_was_guessed_from():
     """Scores are reused between sets and splits only for the same molecule read from the same spectra"""
     first, second = _peaks(), _peaks()
