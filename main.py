@@ -3525,8 +3525,9 @@ def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataF
     candidates = {molecule_id: _isomers(window) for molecule_id, window in windows.items()}
     cached = _simulated_cache() if SIMULATOR_CACHE else {}
     keys = _simulator_keys(peaks) if SIMULATOR_CACHE else {}
-    wanted = {molecule_id: [smiles for smiles in found if smiles not in cached.get(keys.get(molecule_id), {})]
-              for molecule_id, found in candidates.items()}
+    wanted = {molecule_id: [smiles for smiles in found
+                            if None in cached.get(keys.get(molecule_id), {}).get(smiles, [None])]
+              for molecule_id, found in candidates.items()}  # one model's budget leaves an isomer with the other's score
     items = [item for item in _simulator_items(peaks, {key: found for key, found in wanted.items() if found})
              if item["spectra"]][:SIMULATED_MOLECULES]
     if SIMULATOR_CACHE:

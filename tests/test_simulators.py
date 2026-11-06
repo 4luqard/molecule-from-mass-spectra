@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """main's forward-model evidence (SIMULATORS): which candidates are simulated, the runners' input, the re-rank of a
 formula's members by their scores within its own slots, and the commit run's smoke switch."""
+import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -98,6 +100,29 @@ def test_a_cached_score_is_read_and_a_missing_one_goes_unscored_when_nothing_may
     window = [(BENZOIC, "KEY1", 3.0), (SALICYLALDEHYDE, "KEY2", 2.0), (HYDROXYBENZALDEHYDE, "KEY3", 1.0)]
     scores = main._simulated({7: window}, _peaks())
     assert scores == {7: [{BENZOIC: 0.5}, {BENZOIC: 0.25, SALICYLALDEHYDE: 0.75}]}
+
+
+def test_a_fill_simulates_again_what_one_simulator_s_budget_left_out(tmp_path, monkeypatch):
+    """ICEBERG stops at its budget and GLACIER does not, so an isomer holds GLACIER's score alone: that is not known,
+    or no later fill would reach it and the runs reading the cache would count it as covered"""
+    cache = tmp_path / "scores.pickle"
+    with open(cache, "wb") as file:
+        main.pickle.dump({main._simulator_keys(_peaks())[7]: {BENZOIC: [0.5, 0.25], SALICYLALDEHYDE: [None, 0.75]}}, file)
+    monkeypatch.setattr(main, "SIMULATOR_CACHE", cache)
+    monkeypatch.setattr(main, "SIMULATOR_SITE", tmp_path / "site")
+    monkeypatch.setattr(main, "SIMULATORS", (("o", "a", "a.py", 1.0, 1, None), ("o", "b", "b.py", 1.0, 1, None)))
+    monkeypatch.setattr(main, "_dataset_dir", lambda *_: tmp_path)
+    asked = []
+
+    def runner(command, **_):
+        asked.append([item["cands"] for item in json.loads(Path(command[3]).read_text())])
+        Path(command[4]).write_text(json.dumps({"7": {SALICYLALDEHYDE: 0.125}}))
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(main.subprocess, "run", runner)
+    scores = main._simulated({7: [(BENZOIC, "KEY1", 3.0), (SALICYLALDEHYDE, "KEY2", 2.0)]}, _peaks())
+    assert asked == [[[SALICYLALDEHYDE]], [[SALICYLALDEHYDE]]]
+    assert scores == {7: [{BENZOIC: 0.5, SALICYLALDEHYDE: 0.125}, {BENZOIC: 0.25, SALICYLALDEHYDE: 0.125}]}
 
 
 def test_a_molecule_s_cached_scores_belong_to_the_spectra_it_was_guessed_from():
