@@ -58,7 +58,7 @@ DOCKER_IMAGE = "gcr.io/kaggle-private-byod/python@sha256:37c64f7dd9c54116ecd1bcc
 # scripts/submit.sh's image, the Python 3.12 the runners' RDKit needs
 OUTPUT_FILES = r"^runs/|\.log$"  # the output a run's records need, leaving the caches on Kaggle
 POLL_SECONDS = 10
-STATUS_FAILURES = 10  # consecutive failed status checks after which the wait gives up
+STATUS_FAILURES = 720  # consecutive failed status checks after which the wait gives up: two hours, the kernel runs on
 BUDGET_STOP = re.compile(r"(\w+\.py): status budget, .*?n_cands (\d+), n_scored (\d+)")
 MAX_WAIT_SECONDS = 12 * 3600  # a run still going after this long is left to finish on its own
 DOWNLOAD_ATTEMPTS = 6  # tries at downloading a finished run's output, which Kaggle may serve a 502 for at first
