@@ -23,9 +23,12 @@ Usage: python3 scripts/verify_change.py [--half develop|confirm|all] BASE OTHER 
        python3 scripts/verify_change.py --controls
        python3 scripts/verify_change.py --readings
        python3 scripts/verify_change.py --fresh BASE OTHER [BASE OTHER ...]
+       python3 scripts/verify_change.py --matched BASE OTHER [BASE OTHER ...]
 
 --fresh reads the classes' `fresh` splits alone, every molecule unless --half says otherwise, molecules no run had read when they were
-drawn: a confirmation nothing has shaped, judged only once a change is chosen and its prediction is written down.
+drawn: a confirmation nothing has shaped, judged only once a change is chosen and its prediction is written down. --matched does so
+on molecules drawn towards the test's kind, needing little weight, so its whole-test range is about half as wide; their spectra have
+no recorded energy, which weakens the simulators, so it can judge a change to the lists or the fusion and understates one to them.
 """
 import argparse
 import hashlib
@@ -42,6 +45,7 @@ import verify_report as report  # noqa: E402
 VERDICT_CLASSES = {name: tuple(spec["verdict"]) for name, spec in report.REGISTRY["classes"].items()}  # a molecule in two
 # splits of a class counts once, as the first split reads it: dnovel over enovel, spec2mol on
 FRESH_CLASSES = {name: tuple(spec["fresh"]) for name, spec in report.REGISTRY["classes"].items() if spec.get("fresh")}
+MATCHED_CLASSES = {name: tuple(spec["matched"]) for name, spec in report.REGISTRY["classes"].items() if spec.get("matched")}
 TIMSTOF_CLASSES = {name: tuple(spec["timstof"]) for name, spec in report.REGISTRY["classes"].items() if spec.get("timstof")}
 TRANSFERS = [tuple(pair) for pair in report.REGISTRY.get("transfers", ())]  # (a split read from other instruments, the
 # same molecules read from timsTOF)
@@ -237,6 +241,7 @@ def main() -> int:
     parser.add_argument("--controls", action="store_true")
     parser.add_argument("--readings", action="store_true")
     parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--matched", action="store_true")
     parser.add_argument("labels", nargs="*")
     args = parser.parse_args()
     if args.controls:
@@ -249,9 +254,10 @@ def main() -> int:
     if args.readings:
         readings_table()
         return 0
-    half = args.half or ("all" if args.fresh else "develop")
+    half = args.half or ("all" if args.fresh or args.matched else "develop")
+    classes = FRESH_CLASSES if args.fresh else MATCHED_CLASSES if args.matched else None
     for base, other in zip(args.labels[::2], args.labels[1::2]):
-        judge(base, other, half, classes=FRESH_CLASSES if args.fresh else None)
+        judge(base, other, half, classes=classes)
     return 0
 
 

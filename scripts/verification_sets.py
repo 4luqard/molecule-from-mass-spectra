@@ -9,6 +9,7 @@ keys do not depend on the rest of its set). `status` prints each set and, per le
 
 Usage: python3 scripts/verification_sets.py build MASSSPECGYM_TSV TRAIN_STRUCTS_PARQUET
        python3 scripts/verification_sets.py profile DEV_COVERAGE_PARQUET DEV_PROFILE_PARQUET
+       python3 scripts/verification_sets.py matched CANDIDATES_COVERAGE_PARQUET CANDIDATES_PROFILE_PARQUET
        python3 scripts/verification_sets.py status
 """
 import hashlib
@@ -30,6 +31,9 @@ ENERGY_MOLECULES = 700  # unseen molecules drawn from them
 FRESH_MOLECULES = 400  # the next of that draw, read by no version until a change is chosen: a confirmation nothing has shaped
 FRESH_RECORDS = 300  # and rare molecules the simulators saw, with a second library's record, as public-spectra molecules are
 READ_BEFORE = SETS / "archive" / "read_before_20261105.txt"  # every molecule any validation run had read when they were drawn
+MATCHED_MOLECULES = 400  # unread molecules drawn towards the test's kind, needing little weight; 90% efficient against fresh's 14%
+MATCHED_POWER = 1.5  # how hard the draw leans on a molecule's weight towards the population
+MATCHED_READ_BEFORE = SETS / "archive" / "read_before_20261107.txt"  # every molecule any run had read when it was drawn
 
 
 def massspecgym(path: str, _) -> set:
@@ -133,6 +137,33 @@ def profile(arguments: list[str]) -> int:
     return 0
 
 
+def matched(arguments: list[str]) -> int:
+    """match.txt and its rows of profile.csv, from a profile of unread molecules (scripts/dev_profile.py with them as a set
+    `candidates`). Random draws hold few molecules of the test's kind, so a few carry the weights: fresh's 309 count as 42.
+    This draw leans on each molecule's weight towards the registry's population, by features alone: no score enters it."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import verify_report as report
+    coverage, relatives = pd.read_parquet(arguments[0]), pd.read_parquet(arguments[1])
+    relative = relatives[relatives["group"] == "dev"].drop_duplicates("key").set_index("key")["relative"]
+    table = coverage[coverage["set"] == "candidates"].drop_duplicates("key").copy()
+    table["relative"], table["covered"] = table["key"].map(relative), table["covered"].astype(int)
+    read = set(MATCHED_READ_BEFORE.read_text().split())
+    table = table.dropna(subset=["relative", "documentation", "mass"])
+    table = table[~table["key"].isin(read)].sort_values("key").reset_index(drop=True)
+    columns = ["relative", "documentation", "mass", "covered"]
+    weights = report.fitted_weights(table, columns, report.REGISTRY["population"], clip=1e9)
+    drawn = np.array([int(hashlib.sha256(key.encode()).hexdigest()[:13], 16) / 16 ** 13 for key in table["key"]])
+    chosen = table.iloc[np.argsort(-np.log(drawn) / weights ** MATCHED_POWER)[:MATCHED_MOLECULES]].sort_values("key")
+    write("match.txt", set(chosen["key"]))
+    rows = chosen.assign(set="match").round({"mass": 3, "documentation": 4, "relative": 4})
+    profile_table = pd.read_csv(SETS / "profile.csv")
+    profile_table = profile_table[profile_table["set"] != "match"]
+    pd.concat([profile_table, rows[profile_table.columns]]).to_csv(SETS / "profile.csv", index=False)
+    fitted = report.fitted_weights(chosen, columns, report.REGISTRY["population"])
+    print(f"{len(table):,} candidates; {len(chosen)} drawn count as {fitted.sum() ** 2 / (fitted ** 2).sum():.0f}")
+    return 0
+
+
 def status() -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import board_ledger as ledger
@@ -152,4 +183,5 @@ def status() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(build(sys.argv[2:]) if sys.argv[1:2] == ["build"] else
-                     profile(sys.argv[2:]) if sys.argv[1:2] == ["profile"] else status())
+                     profile(sys.argv[2:]) if sys.argv[1:2] == ["profile"] else
+                     matched(sys.argv[2:]) if sys.argv[1:2] == ["matched"] else status())

@@ -196,3 +196,12 @@ def test_a_run_read_again_no_longer_counts_towards_coverage(tmp_path, monkeypatc
     monkeypatch.setattr(verdict.report, "runs_of", lambda label: [older, newer])
     assert verdict.report.simulator_coverage("label", ["one"]) == (0, 1000)
     assert verdict.report.simulator_coverage("label", ["one", "two"]) == (500, 2500)
+
+
+def test_the_matched_reading_reads_its_own_classes_whole(monkeypatch):
+    seen = []
+    monkeypatch.setattr(verdict, "MATCHED_CLASSES", {"pool": ("mnovel",)})
+    monkeypatch.setattr(verdict, "judge", lambda base, other, half, classes=None: seen.append((half, classes)))
+    monkeypatch.setattr(sys, "argv", ["verify_change.py", "--matched", "a", "b"])
+    verdict.main()
+    assert seen == [("all", {"pool": ("mnovel",)})]

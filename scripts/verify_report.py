@@ -58,10 +58,24 @@ def members() -> dict[str, set]:
     return found
 
 
+def fitted_weights(frame: pd.DataFrame, columns: list[str], population: dict, clip: float = WEIGHT_CLIP) -> np.ndarray:
+    """Weights of `frame`'s molecules turning their shares over the `population` buckets of `columns` into the reference's,
+    by iterative proportional fitting. Clipped, as a bucket a set hardly holds must not rest on a molecule or two."""
+    weights = np.ones(len(frame))
+    buckets = {column: np.searchsorted(population["columns"][column]["edges"], frame[column].astype(float).to_numpy(),
+                                       side="right") for column in columns}
+    for _ in range(50):
+        for column in columns:
+            reference = np.array(population["columns"][column]["reference"])
+            shares = np.bincount(buckets[column], weights=weights, minlength=len(reference)) / weights.sum()
+            weights *= (reference / np.where(shares > 0, shares, 1.0))[buckets[column]]
+        weights = np.clip(weights / weights.mean(), 1 / clip, clip)
+    return weights
+
+
 def population_weights() -> dict[str, pd.Series]:
-    """Each split's molecule weights where its set names the columns to weigh: its molecules' shares over the registry's
-    `population` buckets become the reference's, by iterative proportional fitting, so that a stand-in reads the test's
-    kind of molecule. Weights are clipped, as a bucket a set hardly holds must not rest on a molecule or two."""
+    """Each split's molecule weights where its set names the columns to weigh, so that a stand-in reads the test's kind of
+    molecule (fitted_weights)."""
     found = {}
     population = REGISTRY.get("population")
     if not population or not (SETS / population["table"]).is_file():
@@ -72,15 +86,7 @@ def population_weights() -> dict[str, pd.Series]:
         mine = table[table["set"] == name].drop_duplicates("key").set_index("key")
         if not columns or not len(mine):
             continue
-        weights = np.ones(len(mine))
-        buckets = {column: np.searchsorted(population["columns"][column]["edges"], mine[column].astype(float).to_numpy(),
-                                           side="right") for column in columns}
-        for _ in range(50):
-            for column in columns:
-                reference = np.array(population["columns"][column]["reference"])
-                shares = np.bincount(buckets[column], weights=weights, minlength=len(reference)) / weights.sum()
-                weights *= (reference / np.where(shares > 0, shares, 1.0))[buckets[column]]
-            weights = np.clip(weights / weights.mean(), 1 / WEIGHT_CLIP, WEIGHT_CLIP)
+        weights = fitted_weights(mine, columns, population)
         series = pd.Series(weights, index=mine.index)
         found |= {split: series for split, condition in spec["splits"].items() if condition != "record"}
         print(f"Set {name} weighed to {', '.join(columns)}: {len(weights)} molecules count as "
