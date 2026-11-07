@@ -146,7 +146,38 @@ def test_kernels_filling_side_by_side_simulate_each_its_part_of_the_molecules(tm
     for shard in (0, 1):
         monkeypatch.setattr(main, "SIMULATOR_SHARD", shard)
         main._simulated({7: window, 8: window}, peaks)
-    assert asked == ["7", "8"]
+    assert sorted(asked) == ["7", "8"]
+
+
+def test_a_molecule_stays_in_its_shard_whatever_else_is_left_to_simulate(tmp_path, monkeypatch):
+    """A list that shrinks as a kernel works must not move a molecule to another shard, or it falls between them"""
+    peaks = pd.concat([_peaks(number) for number in range(1, 13)])
+    monkeypatch.setattr(main, "SIMULATOR_SITE", tmp_path / "site")
+    monkeypatch.setattr(main, "SIMULATORS", (("o", "a", "a.py", 1.0, 1, None),))
+    monkeypatch.setattr(main, "_dataset_dir", lambda *_: tmp_path)
+    monkeypatch.setattr(main, "SIMULATOR_SHARDS", 3)
+    window = [(BENZOIC, "KEY1", 3.0), (SALICYLALDEHYDE, "KEY2", 2.0)]
+    asked = []
+
+    def runner(command, **_):
+        asked.extend(item["mid"] for item in json.loads(Path(command[3]).read_text()))
+        Path(command[4]).write_text("{}")
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(main.subprocess, "run", runner)
+
+    def shard_of(numbers):
+        found = {}
+        for shard in range(3):
+            asked.clear()
+            monkeypatch.setattr(main, "SIMULATOR_SHARD", shard)
+            main._simulated({number: window for number in numbers}, peaks)
+            found |= {mid: shard for mid in asked}
+        return found
+
+    everything, fewer = shard_of(range(1, 13)), shard_of(range(1, 13, 2))
+    assert sorted(everything, key=int) == [str(number) for number in range(1, 13)]
+    assert all(everything[mid] == shard for mid, shard in fewer.items()) and len(fewer) == 6
 
 
 def test_a_molecule_s_cached_scores_belong_to_the_spectra_it_was_guessed_from():
