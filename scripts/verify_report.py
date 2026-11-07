@@ -145,12 +145,15 @@ def _printed(log: Path) -> str:
 def simulator_coverage(label: str, splits) -> tuple[int, int]:
     """Of the isomers a version's runs on `splits` asked the simulators for, how many went unscored, and how many it
     asked for. A kernel's log holds every label it ran, in turn, each closed by the line saving its record, and prints
-    a stage line twice."""
+    a stage line twice. A run counts only for splits no newer run read again, as records() keeps the newest."""
     lacked = asked = 0
-    for run in runs_of(label):
+    left = set(splits)
+    for run in reversed(runs_of(label)):
         ran = (json.loads((run / "run.json").read_text()).get("overrides") or {}).get("VALIDATION_SPLITS")
-        if not (run / "kaggle.log").is_file() or (ran and not set(ran.split("|")) & set(splits)):
+        read = set(ran.split("|")) if ran else set(left)
+        if not (run / "kaggle.log").is_file() or not read & left:
             continue
+        left -= read
         printed = _printed(run / "kaggle.log")
         start = 0
         for saved in SAVED_RUN.finditer(printed):

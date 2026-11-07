@@ -184,3 +184,15 @@ def test_a_fresh_reading_reads_every_molecule_unless_told_a_half(monkeypatch):
         monkeypatch.setattr(sys, "argv", ["verify_change.py", *arguments, "a", "b"])
         verdict.main()
     assert halves == ["all", "confirm", "develop"]
+
+
+def test_a_run_read_again_no_longer_counts_towards_coverage(tmp_path, monkeypatch):
+    older, newer = tmp_path / "older", tmp_path / "newer"
+    for run, splits, missing in ((older, "one|two", 500), (newer, "one", 0)):
+        run.mkdir()
+        (run / "run.json").write_text(json.dumps({"overrides": {"VALIDATION_SPLITS": splits}}))
+        _kernel_log(run / "kaggle.log", [f"[  10.0 s] Simulator cache: 1,000 isomers known, {missing} missing\n",
+                                         "Saved every scored molecule's reciprocal rank to\nruns/label\n"])
+    monkeypatch.setattr(verdict.report, "runs_of", lambda label: [older, newer])
+    assert verdict.report.simulator_coverage("label", ["one"]) == (0, 1000)
+    assert verdict.report.simulator_coverage("label", ["one", "two"]) == (500, 2500)
