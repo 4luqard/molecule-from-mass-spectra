@@ -24,8 +24,8 @@ Usage: python3 scripts/verify_change.py [--half develop|confirm|all] BASE OTHER 
        python3 scripts/verify_change.py --readings
        python3 scripts/verify_change.py --fresh BASE OTHER [BASE OTHER ...]
 
---fresh reads the classes' `fresh` splits alone, molecules no run had read when they were drawn: a confirmation nothing has shaped,
-judged only once a change is chosen and its prediction is written down.
+--fresh reads the classes' `fresh` splits alone, every molecule unless --half says otherwise, molecules no run had read when they were
+drawn: a confirmation nothing has shaped, judged only once a change is chosen and its prediction is written down.
 """
 import argparse
 import hashlib
@@ -233,7 +233,7 @@ def readings_table() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--half", choices=("develop", "confirm", "all"), default="develop")
+    parser.add_argument("--half", choices=("develop", "confirm", "all"), help="develop, or every molecule with --fresh")
     parser.add_argument("--controls", action="store_true")
     parser.add_argument("--readings", action="store_true")
     parser.add_argument("--fresh", action="store_true")
@@ -249,8 +249,9 @@ def main() -> int:
     if args.readings:
         readings_table()
         return 0
+    half = args.half or ("all" if args.fresh else "develop")
     for base, other in zip(args.labels[::2], args.labels[1::2]):
-        judge(base, other, args.half, classes=FRESH_CLASSES if args.fresh else None)
+        judge(base, other, half, classes=FRESH_CLASSES if args.fresh else None)
     return 0
 
 
