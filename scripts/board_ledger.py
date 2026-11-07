@@ -93,6 +93,7 @@ CHANGES = [  # (candidate, base, board change, its readings), the same full1 lin
     ("pd0w60", "sim1w60", -0.049, "58025489 0.353 on 57967663 0.402, with full1, predicted before it was submitted"),
     ("sim2w60", "sim1w60", -0.027, "58029897 0.375 on 57967663 0.402, with full1, predicted before it was submitted"),
     ("pd05w60", "pd0w60", +0.022, "58037752 0.375 on 58025489 0.353, with full1, predicted before it was submitted, a claim of gain"),
+    ("ilv3", "sim1w60", +0.017, "58098535 0.419 on 57967663 0.402, with full1, predicted before it was submitted, a claim of gain"),
 ]
 BLIND = {  # readings no fair harness can grade, and why
     "57910822 full1 (+0.026)": "full1 saw every answer",
