@@ -175,3 +175,12 @@ def test_a_verdict_with_holes_in_the_simulators_says_it_is_provisional(monkeypat
     monkeypatch.setattr(verdict.report, "simulator_coverage", lambda label, splits: (20 if label == "b" else 0, 1000))
     assert verdict.judge("a", "b") == "IMPROVES"
     assert "a 0 of 1,000; b 20 of 1,000, so this is provisional" in capsys.readouterr().out
+
+
+def test_a_fresh_reading_reads_every_molecule_unless_told_a_half(monkeypatch):
+    halves = []
+    monkeypatch.setattr(verdict, "judge", lambda base, other, half, classes=None: halves.append(half))
+    for arguments in (["--fresh"], ["--fresh", "--half", "confirm"], []):
+        monkeypatch.setattr(sys, "argv", ["verify_change.py", *arguments, "a", "b"])
+        verdict.main()
+    assert halves == ["all", "confirm", "develop"]
