@@ -67,9 +67,12 @@ print("pytest exit", code)
 '''
 
 
-def payload() -> dict[str, str]:
-    """The working tree's files PACKED names, lzma-packed and base64-encoded, by path."""
+def payload(tests: list[str] | None = None) -> dict[str, str]:
+    """The working tree's files PACKED names, lzma-packed and base64-encoded, by path; of the tests only those in `tests`
+    if any are named, as Kaggle refuses a notebook over 1 MiB."""
     files = sorted({path for pattern in PACKED for path in REPO_ROOT.glob(pattern) if path.is_file()})
+    if tests:
+        files = [path for path in files if path.parent.name != "tests" or path.name == "conftest.py" or path.name in tests]
     return {str(path.relative_to(REPO_ROOT)): base64.b64encode(lzma.compress(path.read_bytes(), preset=9 | lzma.PRESET_EXTREME)).decode("ascii")
             for path in files}
 
@@ -87,7 +90,8 @@ def stage(kernel: str, arguments: list[str]) -> None:
     owners = {slug.split("/")[1]: slug.split("/")[0] for slug in DATASETS}
     source = (RESTORE.replace("SLUGS", repr(sorted(owners))).replace("owner_of", repr(owners))
               .replace("ARGUMENTS", repr(arguments or ["tests/"])).replace("COMPETITION", repr(COMPETITION))
-              .replace("SOURCES", repr(train_sources())).replace("PAYLOAD", repr(payload())))  # the long ones last
+              .replace("SOURCES", repr(train_sources()))  # the long ones last
+              .replace("PAYLOAD", repr(payload([Path(argument).name for argument in arguments if argument.endswith(".py")]))))
     notebook = {"cells": [{"cell_type": "code", "execution_count": None, "id": "tests", "metadata": {},
                            "outputs": [], "source": source}],
                 "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}},
