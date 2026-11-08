@@ -57,10 +57,11 @@ SIMULATORS = ["ahmedberatozer/casmi26-iceberg", "ahmedberatozer/casmi26-glacier"
 DOCKER_IMAGE = "gcr.io/kaggle-private-byod/python@sha256:37c64f7dd9c54116ecd1bcc88817c5469b88387388fade02bfa8bf3fc647d461"
 # scripts/submit.sh's image, the Python 3.12 the runners' RDKit needs
 OUTPUT_FILES = r"^runs/|\.log$"  # the output a run's records need, leaving the caches on Kaggle
-POLL_SECONDS = 10
+POLL_SECONDS = 60  # between status checks: kernels polled side by side must not wear out Kaggle's rate limit
 STATUS_SECONDS = 120  # a status check with no answer by then counts as failed: left alone it stops the wait for good
 DOWNLOAD_SECONDS = 1800  # and so does a download
-STATUS_FAILURES = 720  # consecutive failed status checks after which the wait gives up: two hours, the kernel runs on
+LONGEST_PAUSE = 600  # what the pause between failing checks doubles up to, as a refused check asks to wait
+FAILING_SECONDS = 7200  # failing checks after which the wait gives up: two hours, the kernel runs on regardless
 BUDGET_STOP = re.compile(r"(\w+\.py): status budget, .*?n_cands (\d+), n_scored (\d+)")
 MAX_WAIT_SECONDS = 12 * 3600  # a run still going after this long is left to finish on its own
 DOWNLOAD_ATTEMPTS = 6  # tries at downloading a finished run's output, which Kaggle may serve a 502 for at first
@@ -283,18 +284,19 @@ def wait(kernel: str) -> str:
     Raises:
         TimeoutError: If the run goes on past MAX_WAIT_SECONDS.
     """
-    failures, deadline = 0, time.time() + MAX_WAIT_SECONDS
+    pause, failing, deadline = POLL_SECONDS, None, time.time() + MAX_WAIT_SECONDS
     while True:
         if time.time() > deadline:
             raise TimeoutError(f"{kernel} still runs after {MAX_WAIT_SECONDS} s; collect its output once it ends")
-        time.sleep(POLL_SECONDS)
+        time.sleep(pause)
         status = kaggle_call(["kernels", "status", kernel], STATUS_SECONDS)
         if status.returncode:
-            failures += 1
-            if failures == STATUS_FAILURES:
+            failing = failing or time.time()
+            if time.time() - failing > FAILING_SECONDS:
                 raise RuntimeError(f"Status checks of {kernel} keep failing: {status.stderr.strip()}")
+            pause = min(2 * pause, LONGEST_PAUSE)
             continue
-        failures = 0
+        pause, failing = POLL_SECONDS, None
         log(status.stdout.strip())
         if not any(state in status.stdout for state in ("QUEUED", "RUNNING")):
             return status.stdout.strip()

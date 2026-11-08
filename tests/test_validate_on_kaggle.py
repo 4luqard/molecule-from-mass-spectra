@@ -188,3 +188,23 @@ def test_a_kaggle_call_that_hangs_counts_as_failed_instead_of_stopping_the_wait(
     monkeypatch.setattr(runner.subprocess, "run", hangs)
     reply = runner.kaggle_call(["kernels", "status", "owner/slug"], 5)
     assert reply.returncode == 1 and "5 s" in reply.stderr
+
+
+
+def test_a_wait_backs_off_while_kaggle_refuses_and_returns_to_its_pace_once_it_answers(monkeypatch):
+    import scripts.validate_on_kaggle as runner
+
+    pauses, codes = [], iter([1, 1, 1, 0, 1, 0])
+    monkeypatch.setattr(runner.time, "sleep", pauses.append)
+    monkeypatch.setattr(runner, "log", lambda *_: None)
+
+    def call(arguments, seconds):
+        code = next(codes)
+        done = len(pauses) == 6
+        state = "COMPLETE" if done else "RUNNING"
+        return subprocess.CompletedProcess(arguments, code, "" if code else f'has status "KernelWorkerStatus.{state}"',
+                                           "429 Too Many Requests" if code else "")
+
+    monkeypatch.setattr(runner, "kaggle_call", call)
+    assert "COMPLETE" in runner.wait("owner/slug")
+    assert pauses == [60, 120, 240, 480, 60, 120]
