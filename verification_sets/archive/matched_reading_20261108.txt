@@ -1,0 +1,43 @@
+The matched reading, 8 Nov 2026 05:30 UTC. Predictions and rules fixed in commit 995f15c before any of these molecules was read.
+Runs: runs/20261108T0510*-{b4,b2on4,sim1w40,sim1w60,ilv3}; unscored isomers at most 10 of 58,669.
+
+Scored by the fixed rules (99% ranges); the claims are ilv3's two:
+
+claim                     predicted                   read                        sign   size
+ilv3 costs the pool       -0.027 [-0.055, +0.001]     -0.011 [-0.026, +0.003]     pass   pass
+ilv3 lifts PubChem only   +0.073 [+0.020, +0.126]     +0.074 [+0.049, +0.101]     pass   pass
+
+The question the set was drawn for: ilv3's whole test reads +0.008 [-0.002, +0.020]. Its 95% range touches 0, so its sign is not
+settled by this set; its ends bound the effect between -0.002 and +0.020. Spec2mol is off here, measured at about +0.004 on the
+whole test. Read, not claimed (the set understates the simulators): simulators 0.5 +0.026 [+0.017, +0.036], weight 1.0 +0.014
+[+0.006, +0.022], window 60 +0.001 [-0.001, +0.003]; on the board +0.023, +0.017, +0.009.
+
+b2on4 against b4 (fresh molecules): IMPROVES
+  isomers unscored by the simulators: b2on4 7 of 43,110
+  library         +0.0311 [+0.0080, +0.0560]  as the test +0.0311  34 up, 8 down of 199
+  pool            +0.0186 [+0.0020, +0.0364]  as the test +0.0194  69 up, 42 down of 400
+  pubchem         +0.0456 [+0.0286, +0.0655]  as the test +0.0477  85 up, 7 down of 400
+  every class at its point estimate and the measured shares: +0.0252, as the test +0.0261
+  on the whole test, as its population weighs the stand-ins: +0.0261 [+0.0174, +0.0357]
+sim1w40 against b2on4 (fresh molecules): IMPROVES
+  isomers unscored by the simulators: b2on4 7 of 43,110; sim1w40 7 of 43,110
+  library         +0.0113 [-0.0168, +0.0387]  as the test +0.0113  22 up, 10 down of 199
+  pool            +0.0100 [-0.0055, +0.0268]  as the test +0.0082  44 up, 43 down of 400
+  pubchem         +0.0308 [+0.0166, +0.0484]  as the test +0.0311  55 up, 4 down of 400
+  every class at its point estimate and the measured shares: +0.0142, as the test +0.0135
+  on the whole test, as its population weighs the stand-ins: +0.0135 [+0.0058, +0.0216]
+sim1w60 against sim1w40 (fresh molecules): NOT PROVEN
+  isomers unscored by the simulators: sim1w40 7 of 43,110; sim1w60 10 of 58,669
+  library         +0.0036 [-0.0001, +0.0089]  as the test +0.0036  10 up, 10 down of 199
+  pool            -0.0019 [-0.0044, +0.0006]  as the test -0.0020  9 up, 42 down of 400
+  pubchem         +0.0058 [-0.0031, +0.0165]  as the test +0.0046  22 up, 19 down of 400
+  every class at its point estimate and the measured shares: +0.0014, as the test +0.0011
+  on the whole test, as its population weighs the stand-ins: +0.0011 [-0.0009, +0.0032]
+ilv3 against sim1w60 (fresh molecules): TRADE
+  isomers unscored by the simulators: sim1w60 10 of 58,669; ilv3 9 of 61,542
+  library         -0.0204 [-0.0386, -0.0044]  as the test -0.0204  5 up, 37 down of 199
+  pool            -0.0109 [-0.0255, +0.0030]  as the test -0.0138  22 up, 71 down of 400
+  pubchem         +0.0743 [+0.0486, +0.1012]  as the test +0.0684  149 up, 28 down of 400
+  of these two classes alone: better only if share(pubchem) / share(library) > 0.27
+  every class at its point estimate and the measured shares: +0.0108, as the test +0.0081
+  on the whole test, as its population weighs the stand-ins: +0.0081 [-0.0022, +0.0195]
