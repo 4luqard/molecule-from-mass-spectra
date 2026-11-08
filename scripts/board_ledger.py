@@ -8,6 +8,8 @@ with the board within one full1 lineage. Readings before 2db0e5f ran under time 
 (`guarded`); 8150356 and e3b3b41 are one ranking read twice, 0.316 and 0.305.
 """
 SIMULATED = {"VALIDATION_SIMULATORS": True, "SIMULATOR_CACHED_ONLY": True}
+PRE_ILV3 = {"MATCHED_TIER_OUTSIDE": False, "TIER_NP_PRIOR": 0.0, "SPEC2MOL_TIER": 1.0, "MATCHED_TIER_WEIGHT": None,
+            "PUBCHEM_FPNET_POP": 0.15}  # main's defaults until ilv3 shipped (8 Nov): every label below was read on them
 OLD = {"FRAGMENT_WINDOW": 40, "SIMULATOR_SCALE": 0.5}  # a388f00's window and weights
 UNMATCHED = {"POOL_DOC_UNMATCHED_SCALE": 0.0, "UNMATCHED_DOCMIX": True}
 RANKER = "turhantas/casmi26-pool-ranker/pool_ranker.txt"
@@ -102,3 +104,7 @@ BLIND = {  # readings no fair harness can grade, and why
     "57909638 neural reorder (-0.006)": "sanpier's model saw every answer",
     "57965183 neural isomers (+0.004)": "sanpier's model saw every answer",
 }
+
+
+SETTINGS = {label: {**PRE_ILV3, **settings} for label, settings in SETTINGS.items()}  # read on the old defaults, so they
+# pin them; a label added after ilv3 shipped goes after this line and stands on the new defaults
