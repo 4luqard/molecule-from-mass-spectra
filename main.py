@@ -210,6 +210,34 @@ PUBCHEM_PARTS = (  # file prefixes of each part's masses, offsets and SMILES, th
     ("growth_pc_", "growth_pc_"),  # 11,177 deposited since
 )
 PUBCHEM_PPM = 10.0  # ppm of a molecule's mass the PubChem structures guessed are within
+MASS_BAND: dict | None = {"ESI-QFT": [-2.8, 2.83],
+             "ESI-QTOF": [-2.89, 2.77],
+             "ESI-TOF": [-8.04, 2.05],
+             "Flow-injection QqQ/MS": [-2.29, 2.22],
+             "Hybrid FT": [-3.87, 4.01],
+             "Ion Trap": [-21.63, 19.21],
+             "LC-ESI-ITFT": [-2.38, 3.9],
+             "LC-ESI-QFT": [-2.28, 3.74],
+             "LC-ESI-QQ": [-3.86, 2.57],
+             "LC-ESI-QQQ": [-4.6, 2.13],
+             "LC-ESI-QTOF": [-4.26, 4.92],
+             "LC-ESI-TOF": [-12.85, 15.72],
+             "Linear Ion Trap": [-31.6, 17.49],
+             "Maxis II HD Q-TOF Bruker": [-3.26, 4.21],
+             "Orbitrap": [-4.36, 5.03],
+             "QQQ": [-18.7, 13.17],
+             "QTOF": [-13.18, 22.24],
+             "ToF": [-6.93, 3.89],
+             "iontrap": [-3.32, 3.08],
+             "orbitrap": [-3.32, 3.22],
+             "qToF": [-5.31, 5.15],
+             "qTof": [-8.85, 6.71],
+             "qtof": [-2.8, 2.11],
+             "timsTOF": [-5.0, 2.0]}
+# {instrument_type: [low, high]}: ppm of a guess's exact mass against the molecule's measured
+# neutral mass (the median over its spectra) inside which answers lie, as scripts/mass_band.py reads train; a guess
+# outside moves below those inside, both kept in order, where the molecule's spectra name an instrument of the table.
+# Candidates come from 10 ppm, while timsTOF's [M+H]+ answers lie in -3.6 to -0.7 for 90% (enveda-180); None reorders none
 PUBCHEM_LOADED = ("mass", "lsid", "lpmid", "np")  # PubChem arrays read into memory (1.4 GB), the rest memory-mapped
 PUBCHEM_PREFETCH = True  # read them in a thread from the run's start, so that their one sequential read (43-399 s
 # on Kaggle's machines) overlaps FPNet, the analog search and the pool list: a second stream of another file keeps
@@ -1359,6 +1387,9 @@ def _legacy_guesses(
                           for molecule_id, found in documented.items()}
             if METRIC_DISTINCT:
                 _stage(f"Kept {len(documented):,} molecules' guesses of distinct metric identities")
+            if MASS_BAND and peaks is not None:
+                documented = _mass_banded(documented, peaks)
+                _stage(f"Moved guesses outside their instrument's mass band below the rest for {len(documented):,} molecules")
         guesses = {molecule_id: _documented_placed([] if POOL_ONLY == "unlisted" else smiles,
                                                    [] if POOL_ONLY == "unlisted" else made[molecule_id][1],
                                                    documented.get(molecule_id, []), library_keys)
@@ -3648,6 +3679,37 @@ def _metric_identity(smiles: str) -> str | None:
         return None if molecule is None else Chem.MolToInchiKey(_TAUTOMERS.Canonicalize(molecule))[:14]
     except (ValueError, RuntimeError, TypeError):
         return None
+
+
+@lru_cache(maxsize=None)
+def _exact_mass(smiles: str) -> float | None:
+    """The monoisotopic mass of a SMILES RDKit reads, else None"""
+    molecule = Chem.MolFromSmiles(smiles)
+    return None if molecule is None else float(rdMolDescriptors.CalcExactMolWt(molecule))
+
+
+def _mass_banded(documented: dict[str, list[tuple[str, str]]], peaks: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
+    """Each molecule's guesses with those whose exact mass lies outside its instrument's MASS_BAND moved below the rest,
+    both in their order. A molecule's neutral mass is the median of its spectra's, as their adducts give it, and its
+    instrument the one most of them name; a molecule without a band, or a guess RDKit cannot read, keeps its place."""
+    banded = {}
+    for molecule_id, rows in peaks.groupby("molecule_id", sort=False):
+        masses = [mass for mass in (_molecule_mass(adduct, mz) for adduct, mz in zip(
+            rows["adduct"].astype(str), rows["precursor_mz"].astype(float))) if np.isfinite(mass) and mass > 0]
+        named = rows["instrument_type"].astype(str).mode() if "instrument_type" in rows else pd.Series(dtype=str)
+        band = MASS_BAND.get(named.iat[0]) if len(named) else None
+        if masses and band is not None:
+            banded[molecule_id] = (float(np.median(masses)), band)
+    moved = {}
+    for molecule_id, found in documented.items():
+        if molecule_id not in banded:
+            moved[molecule_id] = found
+            continue
+        mass, (low, high) = banded[molecule_id]
+        errors = [None if _exact_mass(smiles) is None else (_exact_mass(smiles) - mass) / mass * 1e6 for smiles, _ in found]
+        moved[molecule_id] = ([guess for guess, error in zip(found, errors) if error is None or low <= error <= high]
+                              + [guess for guess, error in zip(found, errors) if error is not None and not low <= error <= high])
+    return moved
 
 
 def _metric_distinct(guesses: list[tuple[str, str]], count: int = TOP_K) -> list[tuple[str, str]]:
