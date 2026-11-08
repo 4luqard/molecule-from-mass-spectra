@@ -205,3 +205,10 @@ def test_the_matched_reading_reads_its_own_classes_whole(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["verify_change.py", "--matched", "a", "b"])
     verdict.main()
     assert seen == [("all", {"pool": ("mnovel",)})]
+
+
+
+def test_a_setting_at_its_value_before_ilv3_shipped_reads_as_unset():
+    normalized = verdict.report.normalized
+    assert normalized({"FRAGMENT_WINDOW": 40, "SPEC2MOL_TIER": 1.0, "MATCHED_TIER_WEIGHT": None}) == normalized({"FRAGMENT_WINDOW": 40})
+    assert normalized({"SPEC2MOL_TIER": 2.0}) != normalized({})

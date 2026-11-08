@@ -266,10 +266,10 @@ UNMATCHED_TIER_WEIGHT: float | None = None  # with UNMATCHED_DOCMIX, the PubChem
 # unmatched molecule in place of PUBCHEM_FPNET_WEIGHT; None keeps it
 UNMATCHED_TIER_OUTSIDE = False  # with UNMATCHED_DOCMIX, an unmatched molecule's PubChem tier list holds only structures
 # the pool lacks (the public PubChem channel's rule), so pool structures no longer take its places twice
-MATCHED_TIER_OUTSIDE = False  # a matched molecule's PubChem tier list holds only structures the pool lacks too
-MATCHED_TIER_WEIGHT: float | None = None  # the PubChem tier's weight in a matched molecule's fusion; None keeps
+MATCHED_TIER_OUTSIDE = True  # a matched molecule's PubChem tier list holds only structures the pool lacks too
+MATCHED_TIER_WEIGHT: float | None = 3.0  # the PubChem tier's weight in a matched molecule's fusion; None keeps
 # PUBCHEM_FPNET_WEIGHT
-TIER_NP_PRIOR = 0.0  # with UNMATCHED_TIER_OUTSIDE, weight of an outside tier structure's natural-product prior
+TIER_NP_PRIOR = 2.0  # with UNMATCHED_TIER_OUTSIDE, weight of an outside tier structure's natural-product prior
 # (NP_PRIOR's linear score of its fingerprint bits, standardized over the window's outside structures) in its score
 NP_PRIOR = ("turhantas", "casmi26-np-prior", "np_prior.npy")  # the prior's weights over FPNet's bits, then its bias:
 # a logistic regression of natural-product pool structures against mass-matched PubChem structures the pool lacks,
@@ -333,7 +333,7 @@ POOL_ONLY: str | None = None  # a composition probe: the pool list keeps only st
 # the list's MRR on them; None keeps all
 SPEC2MOL_POOL = 0.7  # weight of a pool structure's _spec2mol_scores standardized over the structures FPNET_LEARNED
 # scores, added to their learned score as FPNET_SUPPORT's and FPNET_FRAGMENT's terms are; 0 adds none
-SPEC2MOL_TIER = 1.0  # weight of a PubChem tier structure's _spec2mol_scores standardized over its window's
+SPEC2MOL_TIER = 2.0  # weight of a PubChem tier structure's _spec2mol_scores standardized over its window's
 # SPEC2MOL_TIER_ROWS best, added to their f.z standardized over the best 60; 0 adds none
 SPEC2MOL_TIER_ROWS = 300  # best tier structures of a window by f.z and documentation that it rescores
 FPNET_FOLDS = ("dmitriigluzdov", "casmi26-identity-disjoint-validation-folds", "structures.parquet")  # each train
@@ -349,7 +349,7 @@ PUBCHEM_FPNET = True  # also rank each molecule's PubChem tier structures by FPN
 # answers outside the pool, which only PubChem holds, found +0.046 to +0.047 on np and novel (round 10's outside
 # replay), the usual validation not worse (round 13)
 PUBCHEM_FPNET_WEIGHT = 1.0  # weight of that list's reciprocal rank in _fused
-PUBCHEM_FPNET_POP = 0.15  # weight of a PubChem structure's documentation added to its f.z standardized over the
+PUBCHEM_FPNET_POP = 0.0  # weight of a PubChem structure's documentation added to its f.z standardized over the
 # window's best 60, as the public PubChem channel scores them (0.5 lifted 600 fresh natural products +0.0052, but
 # shipped with the GBM pool ranker it scored 0.298 on the public leaderboard against 0.315 with 0.15)
 PUBCHEM_FPNET_THREADS = 8  # windows _pubchem_fingerprinted reads at once: the reads wait on Kaggle's network mount

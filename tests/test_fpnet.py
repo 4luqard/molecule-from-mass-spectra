@@ -361,9 +361,10 @@ def test_documentation_drops_only_where_no_library_match_reaches_its_cosine(apig
     assert unmatched != as_before
 
 
-def test_an_unmatched_molecule_can_rank_its_tier_without_documentation():
+def test_an_unmatched_molecule_can_rank_its_tier_without_documentation(monkeypatch):
     """A tier ranked with documentation weight 0 (UNMATCHED_DOCMIX's) orders equal f.z by mass alone, where the
     default weight orders them by documentation"""
+    monkeypatch.setattr(main, "PUBCHEM_FPNET_POP", 0.15)  # the documentation weight read here, the default before ilv3
     keys = np.array([b"ANSWERANSWERAA", b"OTHEROTHEROTHE", b"THIRDTHIRDTHIR", b"FOURTHFOURTHFO"], dtype="S14")
     tier = {"lsid": np.array([1.0, 1.0, 4.0, 2.0], np.float16), "lpmid": np.array([1.0, 1.0, 3.5, 1.0], np.float16),
             "np": np.array([0, 1, 0, 0], np.uint8)}
@@ -413,6 +414,7 @@ def test_an_outside_answer_is_no_pool_structure(apigenin, fingerprinted, monkeyp
 def test_an_outside_answer_loses_its_documentation_in_the_tier(monkeypatch):
     """In the outside split the tier reads the answer as undocumented and not a natural product: the best documented
     structure of three equal ones by FPNet falls to last"""
+    monkeypatch.setattr(main, "PUBCHEM_FPNET_POP", 0.15)  # the documentation weight read here, the default before ilv3
     keys = np.array([b"ANSWERANSWERAA", b"OTHEROTHEROTHE", b"THIRDTHIRDTHIR"], dtype="S14")
     tier = {"lsid": np.array([5.0, 1.0, 0.5], np.float16), "lpmid": np.array([3.0, 0.5, 0.2], np.float16),
             "np": np.array([1, 0, 0], np.uint8)}
@@ -427,6 +429,7 @@ def test_an_outside_answer_loses_its_documentation_in_the_tier(monkeypatch):
 def test_a_lowdoc_answer_keeps_its_natural_product_flag_but_not_its_citations(monkeypatch):
     """In the lowdoc split the tier reads the answer as uncited but still a natural product, so it falls below cited
     structures yet stays above an uncited one without the flag; in the outside split it falls below that one too"""
+    monkeypatch.setattr(main, "PUBCHEM_FPNET_POP", 0.15)  # the documentation weight read here, the default before ilv3
     keys = np.array([b"ANSWERANSWERAA", b"OTHEROTHEROTHE", b"THIRDTHIRDTHIR", b"FOURTHFOURTHFO"], dtype="S14")
     tier = {"lsid": np.array([5.0, 1.0, 4.0, 2.0], np.float16), "lpmid": np.array([3.0, 1.0, 3.5, 1.0], np.float16),
             "np": np.array([1, 1, 0, 0], np.uint8)}
