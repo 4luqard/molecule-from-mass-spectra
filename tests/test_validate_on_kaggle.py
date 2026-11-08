@@ -208,3 +208,15 @@ def test_a_wait_backs_off_while_kaggle_refuses_and_returns_to_its_pace_once_it_a
     monkeypatch.setattr(runner, "kaggle_call", call)
     assert "COMPLETE" in runner.wait("owner/slug")
     assert pauses == [60, 120, 240, 480, 60, 120]
+
+
+def test_runs_staged_in_the_same_second_keep_their_own_records(tmp_path):
+    for content in ("first", "second"):
+        output = tmp_path / content
+        (output / "runs" / "label").mkdir(parents=True)
+        (output / "runs" / "label" / "molecules.parquet").write_text(content)
+        (output / "runs" / "label" / "run.json").write_text("{}")
+        collect(output, tmp_path / "saved", "20261108T055719Z", {"label": {}})
+    saved = sorted((tmp_path / "saved").glob("*-label"))
+    assert [path.name for path in saved] == ["20261108T055719Z-label", "20261108T055719Z1-label"]
+    assert [(path / "molecules.parquet").read_text() for path in saved] == ["first", "second"]

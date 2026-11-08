@@ -337,7 +337,9 @@ def collect(output: Path, runs_dir: Path, stamp: str, notes: dict[str, dict]) ->
         if not (record / "molecules.parquet").is_file():
             missing.append(label)
             continue
-        destination = runs_dir / f"{stamp}-{label}"
+        destination, repeat = runs_dir / f"{stamp}-{label}", 1
+        while destination.exists():  # two kernels staged in one second: the later keeps its own record, after the first
+            destination, repeat = runs_dir / f"{stamp}{repeat}-{label}", repeat + 1
         shutil.copytree(record, destination)
         summary = destination / "run.json"
         summary.write_text(json.dumps({**json.loads(summary.read_text()), "label": label, **note}, indent=1) + "\n")
