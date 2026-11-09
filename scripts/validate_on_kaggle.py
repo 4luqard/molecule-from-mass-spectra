@@ -41,6 +41,7 @@ FPNET = ["dmitriigluzdov/casmi26-fold-safe-fpnet", "ahmedberatozer/casmi26-v2-po
          "dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets",  # and main._spec2mol (the panel held out),
          "turhantas/casmi26-np-prior",  # and main._np_prior (the panel held out)
          "turhantas/casmi26-isomer-ranker",  # and main.ISOMER_RANKER
+         "dmitriigluzdov/casmi26-natural-product-knowledge-table",  # and main._lotus_references (POOL_LOTUS)
          "ahmedberatozer/casmi26-fpnet-full1"]  # and main.FPNET_EXTRA, under VALIDATION_ALL_MODELS alone
 MODULES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denovo.py", "formula_from_mass.py",
            "formula_from_spectrum.py", "formula_lists.py", "formula_scoring.py")

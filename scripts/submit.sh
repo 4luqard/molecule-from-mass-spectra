@@ -34,6 +34,7 @@ readonly FPNET_FULL="ahmedberatozer/casmi26-fpnet-full1"  # main.FPNET_EXTRA's F
 readonly SPEC2MOL="dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets"  # main.SPEC2MOL's model
 readonly NP_PRIOR="turhantas/casmi26-np-prior"  # main.NP_PRIOR's natural-product prior (private)
 readonly ISOMER_RANKER="turhantas/casmi26-isomer-ranker"  # main.ISOMER_RANKER's model (private)
+readonly NP_KNOWLEDGE="dmitriigluzdov/casmi26-natural-product-knowledge-table"  # main.POOL_LOTUS's LOTUS references
 readonly ICEBERG="ahmedberatozer/casmi26-iceberg"  # main.SIMULATORS' first forward model and its runner
 readonly GLACIER="ahmedberatozer/casmi26-glacier"  # and its second
 # The image the notebook runs on, pinned: the simulators' runners install an RDKit built for its Python 3.12, which
@@ -176,7 +177,7 @@ PYTHON
   "enable_internet": false,
   "dataset_sources": ["${RDKIT_WHEELS}", "${PUBCHEM}", "${FPNET_MODEL}", "${FPNET_POOL}", "${POOL_RANKER}",
                       "${ANALOG_LIBRARY}", "${FPNET_FULL}", "${SPEC2MOL}", "${ICEBERG}", "${GLACIER}",
-                      "${NP_PRIOR}", "${ISOMER_RANKER}"],
+                      "${NP_PRIOR}", "${ISOMER_RANKER}", "${NP_KNOWLEDGE}"],
   "docker_image": "${DOCKER_IMAGE}",
   "docker_image_pinning_type": "original",
   "competition_sources": ["${COMPETITION}"]

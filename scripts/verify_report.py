@@ -103,7 +103,8 @@ def normalized(settings: dict) -> str:
     return json.dumps({name: value for name, value in sorted((settings or {}).items()) if name not in UNCOMPARED
                        and not (name in ledger.PRE_ILV3 and value == ledger.PRE_ILV3[name])
                        and not (name in ledger.PRE_MBAND and value == ledger.PRE_MBAND[name])
-                       and not (name in ledger.PRE_ISOR and value == ledger.PRE_ISOR[name])}, sort_keys=True)
+                       and not (name in ledger.PRE_ISOR and value == ledger.PRE_ISOR[name])
+                       and not (name in ledger.PRE_LOT and value == ledger.PRE_LOT[name])}, sort_keys=True)
 
 
 def runs_of(label: str) -> list[Path]:

@@ -12,6 +12,7 @@ PRE_ILV3 = {"MATCHED_TIER_OUTSIDE": False, "TIER_NP_PRIOR": 0.0, "SPEC2MOL_TIER"
             "PUBCHEM_FPNET_POP": 0.15}  # main's defaults until ilv3 shipped (8 Nov): every label below was read on them
 PRE_MBAND = {"MASS_BAND": None}  # and until the mass band shipped, the same day
 PRE_ISOR = {"ISOMER_RANKER": None}  # and until the ranker within formulas shipped (9 Nov): every label but its own
+PRE_LOT = {"POOL_LOTUS": 0.0}  # and until the LOTUS prior shipped (9 Nov): every label but its own
 OLD = {"FRAGMENT_WINDOW": 40, "SIMULATOR_SCALE": 0.5}  # a388f00's window and weights
 UNMATCHED = {"POOL_DOC_UNMATCHED_SCALE": 0.0, "UNMATCHED_DOCMIX": True}
 RANKER = "turhantas/casmi26-pool-ranker/pool_ranker.txt"
@@ -101,6 +102,7 @@ CHANGES = [  # (candidate, base, board change, its readings), the same full1 lin
     ("mband", "ilv3", +0.001, "58118377 0.420 on 58098535 0.419, with full1, predicted before it was submitted, a claim of gain"),
     ("isor", "mband", -0.027, "58155778 0.393 on 58118377 0.420, with full1, predicted before it was submitted, a claim of gain"),
     ("sim04", "mband", -0.029, "58159871 0.391 on 58118377 0.420, with full1, a TEST predicted before it was submitted: below 0.416 leans to timsTOF"),
+    ("lot3", "mband", -0.002, "58164739 0.418 on 58118377 0.420, with full1, predicted before it was submitted: at or above 0.416 it stays"),
 ]
 BLIND = {  # readings no fair harness can grade, and why
     "57910822 full1 (+0.026)": "full1 saw every answer",
@@ -119,6 +121,10 @@ SETTINGS["mband"] = {**SIMULATED, "MASS_BAND": MASS_BANDS}  # after ilv3 shipped
 ISOMER_MODEL = ("turhantas", "casmi26-isomer-ranker", "isomer_ranker.txt")  # scripts/isomer_gbm.py over five set families
 SETTINGS["isor"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "ISOMER_RANKER": ISOMER_MODEL}  # the learned re-rank within formulas
 SETTINGS["sim04"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "SIMULATOR_SCALE": 0.4}  # the simulators at 0.4 of their weights: a test of the stand-ins
+SETTINGS["lot3"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "POOL_LOTUS": 0.3}  # LOTUS references in the pool's score
 
 SETTINGS = {label: {**PRE_ISOR, **settings} for label, settings in SETTINGS.items()}  # read without the ranker, but its own;
 # a label added after the ranker shipped goes after this line and stands on the new defaults
+
+SETTINGS = {label: {**PRE_LOT, **settings} for label, settings in SETTINGS.items()}  # read without the LOTUS prior, but its own;
+# a label added after it shipped goes after this line and stands on the new defaults
