@@ -386,6 +386,12 @@ PUBCHEM_FPNET_UNTIL: float | None = None  # seconds from the start after which i
 # 51 keeping it for 304 of 400 molecules)
 PUBCHEM_PLACEMENT = "confident"  # "confident": right after the library matches whose cosine reaches PUBCHEM_BELOW,
 # first when none does; "gate": first when none does, else in the places the library leaves free
+ISOMER_RANKER: tuple | None = ("turhantas", "casmi26-isomer-ranker", "isomer_ranker.txt")  # (owner, dataset, file) of a LightGBM LambdaRank model ordering a formula's members
+# within the slots it holds, over their fused score, first and second SIMULATORS scores (standardized within the formula,
+# those two only where both score the member), -ln of their place in the window, whether the pool lacks them, that flag
+# times the three scores, and their ranks and gaps within the formula (_isomer_features; scripts/isomer_gbm.py, fit over
+# the window dumps of five set families, every class weighed as the test's); None keeps the fused, fragment and simulator
+# re-rank
 FRAGMENT_RERANK = 0.5  # weight of a candidate's standardized fragment score (_fragment_scores) against its
 # standardized fused score when the fused top FRAGMENT_WINDOW are reordered within each formula's own slots
 # (_fragment_reranked); 0 reorders nothing. 0.5 lifted 600 fresh natural products of the CV folds +0.017 (87 up 38
@@ -1379,7 +1385,7 @@ def _legacy_guesses(
                        for molecule_id, found in documented.items()}
             simulated = _simulated(windows, peaks) if SIMULATORS else {}
             documented = {molecule_id: _fragment_reranked(window, measured.get(molecule_id, []),
-                                                          simulated.get(molecule_id))
+                                                          simulated.get(molecule_id), (_OUTSIDE or {}).get(molecule_id))
                           for molecule_id, window in windows.items()}
             if FRAGMENT_RERANK:
                 _stage(f"Reranked {len(documented):,} molecules' formula groups by fragments")
@@ -3460,7 +3466,7 @@ def _fragment_scores(spectra: list[tuple[np.ndarray, np.ndarray, str, str]],
 
 
 def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple[np.ndarray, np.ndarray, str, str]],
-                       simulated: list[dict[str, float]] | None = None) -> list[tuple[str, str]]:
+                       simulated: list[dict[str, float]] | None = None, outside: str | None = None) -> list[tuple[str, str]]:
     """A molecule's fused guesses with each molecular formula's members reordered within the slots it holds, by their
     fused score standardized over the guesses plus FRAGMENT_RERANK times their _fragment_scores standardized over
     those RDKit reads (an unread one adds nothing), and, for a formula at least two of whose members a simulator
@@ -3476,6 +3482,8 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
         simulated: Each SIMULATORS model's scores of the molecule's candidates by SMILES; None or empty dicts
             reorder by the fragment score alone.
     """
+    if ISOMER_RANKER is not None and len(scored) > 1:
+        return _isomers_ranked(scored, simulated or [], outside)
     scorers = [(scores, model[3] * SIMULATOR_SCALE) for scores, model in zip(simulated or [], SIMULATORS) if scores]
     if not (FRAGMENT_RERANK or scorers) or len(scored) < 2:
         return [(smiles, key) for smiles, key, _ in scored]
@@ -3500,6 +3508,56 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
             final = _formula_z(weight[slots]) + sum(model_weight * _formula_z(column) for column, model_weight in columns)
             rank = dict(zip(slots, np.round(final / 1e-9)))  # float noise must not break a tie two terms make
         for slot, index in zip(slots, sorted(slots, key=lambda index: -rank[index])):
+            order[slot] = index
+    return [(scored[index][0], scored[index][1]) for index in order]
+
+
+_ISOMER_MODEL = None  # ISOMER_RANKER's booster, read once per process
+
+
+def _isomer_features(fused: np.ndarray, columns: list[np.ndarray], slots: list[int], tier: np.ndarray) -> np.ndarray:
+    """A formula's members' features as scripts/isomer_gbm.py learns them, a row per member"""
+    z = lambda values: (values - values.mean()) / values.std() if len(values) > 1 and values.std() > 0 else values * 0.0
+    both = np.isfinite(columns[0]) & np.isfinite(columns[1])
+    standard = [np.where(both, z(np.where(np.isfinite(column), column, np.nanmean(column) if np.isfinite(column).any()
+                                          else 0.0)), 0.0) for column in columns]
+    zf = z(fused)
+    x = np.column_stack([zf, standard[0], standard[1], -np.log(np.array(slots, float) + 1), tier, tier * zf,
+                         tier * standard[0], tier * standard[1]])
+    count = len(x)
+    rank = lambda values: (np.argsort(np.argsort(-values)) + 1) / count
+    return np.column_stack([x, rank(x[:, 0]), rank(x[:, 1]), rank(x[:, 2]), x[:, 0] - x[:, 0].max(),
+                            x[:, 1] - x[:, 1].max(), x[:, 2] - x[:, 2].max(), np.full(count, np.log(count)),
+                            (x[:, 1] != 0).astype(float)])
+
+
+def _isomers_ranked(scored: list[tuple[str, str, float]], simulated: list[dict[str, float]],
+                    outside: str | None = None) -> list[tuple[str, str]]:
+    """_fragment_reranked under ISOMER_RANKER: each formula's members reordered within the slots it holds by the model's
+    scores of their _isomer_features, `outside` an answer validation reads as no pool structure (TEST_LIKE_OUTSIDE_SPLIT),
+    as _tier_guesses does"""
+    global _ISOMER_MODEL
+    if _ISOMER_MODEL is None:
+        import lightgbm
+        _ISOMER_MODEL = lightgbm.Booster(model_file=str(_dataset_dir(*ISOMER_RANKER[:2]) / ISOMER_RANKER[2]))
+    pooled = _pool_keys()
+    formulas = [_formula(smiles) for smiles, _, _ in scored]
+    order = list(range(len(scored)))
+    for formula in set(formulas) - {None}:
+        slots = [index for index, found in enumerate(formulas) if found == formula]
+        if len(slots) < 2:
+            continue
+        keys = np.array([scored[index][1].encode() for index in slots], dtype="S14")
+        found = np.minimum(np.searchsorted(pooled, keys), len(pooled) - 1) if len(pooled) else np.zeros(len(slots), int)
+        tier = ~(pooled[found] == keys) if len(pooled) else np.ones(len(slots), bool)
+        if outside is not None:
+            tier |= keys == outside.encode()
+        columns = [np.array([model.get(scored[index][0], np.nan) for index in slots], float) for model in simulated[:2]]
+        while len(columns) < 2:
+            columns.append(np.full(len(slots), np.nan))
+        fused = np.array([scored[index][2] for index in slots], float)
+        predicted = _ISOMER_MODEL.predict(_isomer_features(fused, columns, slots, tier.astype(float)))
+        for slot, index in zip(slots, [slots[position] for position in np.argsort(-predicted, kind="stable")]):
             order[slot] = index
     return [(scored[index][0], scored[index][1]) for index in order]
 

@@ -11,6 +11,7 @@ SIMULATED = {"VALIDATION_SIMULATORS": True, "SIMULATOR_CACHED_ONLY": True}
 PRE_ILV3 = {"MATCHED_TIER_OUTSIDE": False, "TIER_NP_PRIOR": 0.0, "SPEC2MOL_TIER": 1.0, "MATCHED_TIER_WEIGHT": None,
             "PUBCHEM_FPNET_POP": 0.15}  # main's defaults until ilv3 shipped (8 Nov): every label below was read on them
 PRE_MBAND = {"MASS_BAND": None}  # and until the mass band shipped, the same day
+PRE_ISOR = {"ISOMER_RANKER": None}  # and until the ranker within formulas shipped (9 Nov): every label but its own
 OLD = {"FRAGMENT_WINDOW": 40, "SIMULATOR_SCALE": 0.5}  # a388f00's window and weights
 UNMATCHED = {"POOL_DOC_UNMATCHED_SCALE": 0.0, "UNMATCHED_DOCMIX": True}
 RANKER = "turhantas/casmi26-pool-ranker/pool_ranker.txt"
@@ -113,3 +114,8 @@ SETTINGS = {label: {**PRE_ILV3, **PRE_MBAND, **settings} for label, settings in 
 
 MASS_BANDS = {"ESI-QFT": [-2.8, 2.83], "ESI-QTOF": [-2.89, 2.77], "ESI-TOF": [-8.04, 2.05], "Flow-injection QqQ/MS": [-2.29, 2.22], "Hybrid FT": [-3.87, 4.01], "Ion Trap": [-21.63, 19.21], "LC-ESI-ITFT": [-2.38, 3.9], "LC-ESI-QFT": [-2.28, 3.74], "LC-ESI-QQ": [-3.86, 2.57], "LC-ESI-QQQ": [-4.6, 2.13], "LC-ESI-QTOF": [-4.26, 4.92], "LC-ESI-TOF": [-12.85, 15.72], "Linear Ion Trap": [-31.6, 17.49], "Maxis II HD Q-TOF Bruker": [-3.26, 4.21], "Orbitrap": [-4.36, 5.03], "QQQ": [-18.7, 13.17], "QTOF": [-13.18, 22.24], "ToF": [-6.93, 3.89], "iontrap": [-3.32, 3.08], "orbitrap": [-3.32, 3.22], "qToF": [-5.31, 5.15], "qTof": [-8.85, 6.71], "qtof": [-2.8, 2.11], "timsTOF": [-5.0, 2.0]}  # each instrument's 5th to 95th percentile of answers' mass error in train, 2 ppm wider, timsTOF the test's (scripts/mass_band.py)
 SETTINGS["mband"] = {**SIMULATED, "MASS_BAND": MASS_BANDS}  # after ilv3 shipped: on its defaults
+ISOMER_MODEL = ("turhantas", "casmi26-isomer-ranker", "isomer_ranker.txt")  # scripts/isomer_gbm.py over five set families
+SETTINGS["isor"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "ISOMER_RANKER": ISOMER_MODEL}  # the learned re-rank within formulas
+
+SETTINGS = {label: {**PRE_ISOR, **settings} for label, settings in SETTINGS.items()}  # read without the ranker, but its own;
+# a label added after the ranker shipped goes after this line and stands on the new defaults
