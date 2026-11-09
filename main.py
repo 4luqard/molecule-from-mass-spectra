@@ -299,6 +299,12 @@ MATCHED_TIER_WEIGHT: float | None = 3.0  # the PubChem tier's weight in a matche
 # PUBCHEM_FPNET_WEIGHT
 TIER_NP_PRIOR = 2.0  # with UNMATCHED_TIER_OUTSIDE, weight of an outside tier structure's natural-product prior
 # (NP_PRIOR's linear score of its fingerprint bits, standardized over the window's outside structures) in its score
+NP_KNOWLEDGE = ("dmitriigluzdov", "casmi26-natural-product-knowledge-table", "natural_products.parquet")  # LOTUS and NPAtlas
+# natural products with the organisms and papers reporting them
+POOL_LOTUS = 0.3  # weight of a pool structure's ln(1 + LOTUS references) (NP_KNOWLEDGE) added to its learned score: an
+# in-pool answer is a reported natural product more often than its rivals among f.z's best 5 (38% against 26% in LOTUS
+# on test-like molecules, 80% against 38% on the panel); 0 adds none. The timsTOF panel reads it +0.010 at the measured
+# shares (pool +0.026 [+0.003, +0.058]), the stand-ins -0.007; sim04's board reading made the panel the judge
 NP_PRIOR = ("turhantas", "casmi26-np-prior", "np_prior.npy")  # the prior's weights over FPNet's bits, then its bias:
 # a logistic regression of natural-product pool structures against mass-matched PubChem structures the pool lacks,
 # the 250 panel molecules left out (scripts/np_prior.py)
@@ -2119,6 +2125,19 @@ _POOL_KEYS = None  # _pool's InChIKey14s as sorted unique bytes, for UNMATCHED_T
 _NP_PRIOR = None  # NP_PRIOR's weights over FPNet's bits, read once per process
 
 
+_LOTUS = None  # NP_KNOWLEDGE's ln(1 + references) by InChIKey14, read once per process
+
+
+def _lotus_references() -> dict[str, float]:
+    """ln(1 + LOTUS references) of each NP_KNOWLEDGE natural product, by InChIKey14"""
+    global _LOTUS
+    if _LOTUS is None:
+        table = pd.read_parquet(_dataset_dir(*NP_KNOWLEDGE[:2]) / NP_KNOWLEDGE[2], columns=["ik14", "n_references"])
+        table = table.drop_duplicates("ik14")
+        _LOTUS = dict(zip(table["ik14"].astype(str), np.log1p(table["n_references"].fillna(0).astype(float))))
+    return _LOTUS
+
+
 def _np_prior() -> np.ndarray:
     """NP_PRIOR's weights over FPNet's bits (its bias, which ranks nothing, left off), read once per process"""
     global _NP_PRIOR
@@ -2719,6 +2738,10 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
                 learned = (*learned[:2], learned[2] * POOL_DOC_UNMATCHED_SCALE, *learned[3:])
             scores[rows] = _pool_ranker().predict(features) if FPNET_RANKER is not None \
                 else features[:, :len(learned)] @ np.asarray(learned, np.float64)
+            if POOL_LOTUS:
+                references = _lotus_references()
+                scores[rows] = scores[rows] + POOL_LOTUS * np.array(
+                    [references.get(key, 0.0) for key in keys[start:stop][rows].astype(str)])
             if support_weight and analogs is not None and molecule_id in analogs:
                 support = _analog_support(bits[rows], *analogs[molecule_id][1:])
                 if support.std() > 0:

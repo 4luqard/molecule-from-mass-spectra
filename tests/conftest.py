@@ -22,3 +22,15 @@ def classic_rerank(monkeypatch):
     the fused, fragment and simulator one, and tests of the ranker set it themselves (tests/test_isomer_ranker.py)"""
     if "main" in sys.modules:
         monkeypatch.setattr(sys.modules["main"], "ISOMER_RANKER", None)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def no_lotus():
+    """main.POOL_LOTUS reads LOTUS references from a dataset the tests do not mount: every test ranks the pool without
+    them, the module fixtures too (tests/test_fpnet.py's rank it before any function fixture runs, so this one is the
+    session's); tests of the references set what they read themselves (tests/test_lotus.py)"""
+    import main
+    patch = pytest.MonkeyPatch()
+    patch.setattr(main, "POOL_LOTUS", 0.0)
+    yield
+    patch.undo()
