@@ -386,7 +386,7 @@ PUBCHEM_FPNET_UNTIL: float | None = None  # seconds from the start after which i
 # 51 keeping it for 304 of 400 molecules)
 PUBCHEM_PLACEMENT = "confident"  # "confident": right after the library matches whose cosine reaches PUBCHEM_BELOW,
 # first when none does; "gate": first when none does, else in the places the library leaves free
-ISOMER_RANKER: tuple | None = ("turhantas", "casmi26-isomer-ranker", "isomer_ranker.txt")  # (owner, dataset, file) of a LightGBM LambdaRank model ordering a formula's members
+ISOMER_RANKER: tuple | None = None  # (owner, dataset, file) of a LightGBM LambdaRank model ordering a formula's members
 # within the slots it holds, over their fused score, first and second SIMULATORS scores (standardized within the formula,
 # those two only where both score the member), -ln of their place in the window, whether the pool lacks them, that flag
 # times the three scores, and their ranks and gaps within the formula (_isomer_features; scripts/isomer_gbm.py, fit over
