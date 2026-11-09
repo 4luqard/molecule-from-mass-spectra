@@ -104,7 +104,8 @@ def normalized(settings: dict) -> str:
                        and not (name in ledger.PRE_ILV3 and value == ledger.PRE_ILV3[name])
                        and not (name in ledger.PRE_MBAND and value == ledger.PRE_MBAND[name])
                        and not (name in ledger.PRE_ISOR and value == ledger.PRE_ISOR[name])
-                       and not (name in ledger.PRE_LOT and value == ledger.PRE_LOT[name])}, sort_keys=True)
+                       and not (name in ledger.PRE_LOT and value == ledger.PRE_LOT[name])
+                       and not (name in ledger.PRE_EXT and value == ledger.PRE_EXT[name])}, sort_keys=True)
 
 
 def runs_of(label: str) -> list[Path]:

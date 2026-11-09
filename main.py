@@ -128,6 +128,29 @@ TEST_LIKE_NOVEL_SPLIT = "novel"  # TEST_LIKE's molecules again, every source of 
 TEST_LIKE_OUTSIDE_SPLIT = "outside"  # TEST_LIKE's molecules as novel guesses them, each answer also out of the pool and
 # read by both PubChem lists as OUTSIDE_CITED documented and no natural product: the test's class 2 answers only
 # PubChem holds, about half of it by the composition fits (docs/own-beams.md), which no other split holds
+EXTERNAL_LIBRARY: tuple = (("takumuhata", "casmi26-extlib"),)  # (owner, dataset) of public spectral libraries outside train whose spectra join the
+# library, matched as train's are: takumuhata/casmi26-extlib holds 200,724 Orbitrap spectra of 151,338 structures,
+# 143,966 in neither the pool nor train, and spectra of 78 of the timsTOF panel's 265 molecules. Validation keeps them in
+# every split's library, as a test molecule with no train spectrum may have someone else's; () adds none
+EXTERNAL_ADDUCTS = {"[M+H-H2O]+": "[M-H2O+H]+", "[M+H-2H2O]+": "[M-2H2O+H]+"}  # their spellings of train's adducts
+EXTERNAL_PPM: float | None = 20.0  # an external spectrum stays only if a common ion of its structure (an adduct, dimer
+# or double charge) lies this close to its precursor: 1,571 of takumuhata's 194,856 (0.8%) lie nowhere near one, a record
+# whose precursor contradicts its structure; None keeps them
+EXTERNAL_HELD = False  # whether EXTERNAL_LIBRARY's structures count as held where penalties and the pool's features ask
+# (PUBCHEM_SEEN_PENALTY, the seen and held features): read so, ext2 lost the panel 0.02, an Orbitrap spectrum that does
+# not match a timsTOF query saying little; off, its spectra only add matches
+EXTERNAL_FIRST: float | None = 0.9  # a library match whose structure only EXTERNAL_LIBRARY's spectra hold in this
+# library leads the guesses where its cosine reaches this: such a structure is mostly outside the pool, so its match,
+# yielding its place as any library match does (PUBCHEM_BELOW), never reached the 25; None places it so
+EXTERNAL_OVER_TRAIN: float | None = None  # with EXTERNAL_FIRST, an external match leads only where its cosine beats the
+# molecule's best train match's by this much: a test answer with a train spectrum matches it best and keeps its place,
+# where ext4 put external isomers of similar spectra over it (frecord -0.037); None asks nothing of train's
+EXTERNAL_SEPARATE = True  # EXTERNAL_LIBRARY's spectra are matched apart from train's, only for EXTERNAL_FIRST's lead:
+# joined to the library they changed the library ranks and cosines the pool's learned score reads (ext3: most window
+# isomers changed, library class -0.034 on the stand-ins); False joins them, as ext1 to ext3 read them
+EXTERNAL_CONFLICTS: tuple | None = ("turhantas", "casmi26-external-conflicts", "external_conflicts.parquet")  # (owner, dataset, file) listing external spectra (external_row) that copy a
+# train spectrum, cosine 0.95 or more, under another structure (scripts/external_conflicts.py): one label is wrong, and
+# leaving the copy out keeps train's reading; None keeps them
 VERIFICATION_SETS = "verification_sets"  # beside main.py: registry.json, which names the sets of molecules validation
 # guesses beyond TEST_LIKE's and each split of them, and their molecules' files. A set is an entry of it, so adding or
 # removing one touches no code and no other set's results (docs/verification-v2.md)
@@ -1337,7 +1360,12 @@ def _legacy_guesses(
     Returns:
         Each molecule's TOP_K guessed SMILES, best first.
     """
+    external = None
+    if _EXTERNAL_FROM is not None and EXTERNAL_SEPARATE:  # matched apart, for EXTERNAL_FIRST's lead alone
+        external, library = library[library.index >= _EXTERNAL_FROM], library[library.index < _EXTERNAL_FROM]
     made = _library_guesses(train, library, spectra, queries, row_vectors)
+    made_external = _library_guesses(train, external, spectra, queries, row_vectors) \
+        if external is not None and len(external) and EXTERNAL_FIRST is not None else {}
     if ANALOGS and ANALOG_TIES != "none":
         library_keys = set(library["inchikey14"].astype(str).unique())
         if ANALOG_TIES == "predicted":
@@ -1353,7 +1381,8 @@ def _legacy_guesses(
     guesses = {molecule_id: _placed(smiles, scored, (novel or {}).get(molecule_id))
                for molecule_id, (smiles, scored) in made.items()}
     if PUBCHEM:
-        library_keys = set(library["inchikey14"].astype(str).unique())
+        own = library if _EXTERNAL_FROM is None or EXTERNAL_HELD else library[library.index < _EXTERNAL_FROM]  # held
+        library_keys = set(own["inchikey14"].astype(str).unique())
         if CANDIDATES is not None:
             CANDIDATES.extend({"split": _CANDIDATE_SPLIT, "molecule_id": molecule_id, "source": "library", "key": key,
                                "cosine": float(score), "rank": rank, "held": key in library_keys}
@@ -1402,9 +1431,16 @@ def _legacy_guesses(
             if MASS_BAND and peaks is not None:
                 documented = _mass_banded(documented, peaks)
                 _stage(f"Moved guesses outside their instrument's mass band below the rest for {len(documented):,} molecules")
+        best = {molecule_id: max((score for _, _, score in found), default=0.0) for molecule_id, (_, found) in made.items()}
+        lead = {molecule_id: [(smiles, key) for smiles, key, score in found if score >= EXTERNAL_FIRST
+                              and key not in library_keys  # a structure no train spectrum of this library holds,
+                              and (EXTERNAL_OVER_TRAIN is None  # matched better than train's best
+                                   or score >= best.get(molecule_id, 0.0) + EXTERNAL_OVER_TRAIN)]
+                for molecule_id, (_, found) in made_external.items()}
         guesses = {molecule_id: _documented_placed([] if POOL_ONLY == "unlisted" else smiles,
                                                    [] if POOL_ONLY == "unlisted" else made[molecule_id][1],
-                                                   documented.get(molecule_id, []), library_keys)
+                                                   documented.get(molecule_id, []), library_keys,
+                                                   lead.get(molecule_id, []))
                    for molecule_id, smiles in guesses.items()}
         if POOL_ONLY:  # the metric refuses an empty list, and ethanol is no test molecule's answer
             guesses = {molecule_id: found or ["CCO"] for molecule_id, found in guesses.items()}
@@ -2082,7 +2118,7 @@ def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_ke
 
 
 def _documented_placed(guesses: list[str], scored: list[tuple[str, str, float]], documented: list[tuple[str, str]],
-                       library_keys: set) -> list[str]:
+                       library_keys: set, external: list[tuple[str, str]] = ()) -> list[str]:
     """A molecule's guesses with its PubChem ones placed among them by PUBCHEM_PLACEMENT, at most TOP_K.
 
     Args:
@@ -2090,6 +2126,7 @@ def _documented_placed(guesses: list[str], scored: list[tuple[str, str, float]],
         scored: Its library matches and analogs as _scored_distinct gives them.
         documented: Its PubChem guesses as _documented gives them.
         library_keys: The library's InChIKey14s, which tell its matches from analogs.
+        external: External matches that lead every other guess (EXTERNAL_FIRST), as SMILES and InChIKey14, best first.
 
     Returns:
         Its guesses, each InChIKey14 once, in the first of its places.
@@ -2101,7 +2138,7 @@ def _documented_placed(guesses: list[str], scored: list[tuple[str, str, float]],
     else:  # "confident"
         lead = [smiles for smiles in guesses if keys.get(smiles) in confident]
     led = set(lead)
-    ordered = [(smiles, keys.get(smiles) or _inchikey14(smiles)) for smiles in lead] + documented
+    ordered = list(external) + [(smiles, keys.get(smiles) or _inchikey14(smiles)) for smiles in lead] + documented
     ordered += [(smiles, keys.get(smiles) or _inchikey14(smiles)) for smiles in guesses if smiles not in led]
     placed, seen = [], set()
     for smiles, key in ordered:
@@ -2898,6 +2935,7 @@ def _spectral_analogs(spectra: pd.DataFrame, queries: sparse.csr_matrix, allowed
             merged.append(summed / norm)
             owners.append((molecule_id, polarity, float(molecule_masses.get(molecule_id, np.nan))))
     allowed = np.sort(np.asarray(allowed, np.int64))
+    allowed = allowed[allowed < len(masses)]  # train's rows: an EXTERNAL_LIBRARY spectrum is no analog parent
     allowed = allowed[np.isfinite(masses[allowed])]
     if not merged or not len(allowed):
         return dict.fromkeys(spectra["molecule_id"].unique(), _no_analogs())
@@ -3832,6 +3870,12 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     _stage(f"Read {len(train):,} train and {len(test):,} test spectra")
     _prefetched_pool(), _prefetched_pubchem()
     row_vectors = partial(_streamed_vectors, data_dir)
+    if EXTERNAL_LIBRARY:  # their spectra join the library, matched as train's are
+        base = len(train)
+        train, _, _, row_vectors, _, _ = _with_external(train, np.arange(base), np.full(base, "", object), row_vectors,
+                                                       np.asarray(train["adduct"].astype(str)), [_external_library()])
+        global _EXTERNAL_FROM
+        _EXTERNAL_FROM = base
     extra = _analog_candidates(train, test, queries, row_vectors, train) \
         if DENOVO and DENOVO_ANALOGS and not FITTED_RANKER else None
     novel = _test_novel(data_dir, test, queries, row_vectors, extra) if DENOVO and not FITTED_RANKER else None
@@ -4035,6 +4079,74 @@ def _set_sources(keys: np.ndarray, sources: np.ndarray, adducts: np.ndarray, wan
         only[np.random.default_rng([SEED, int(source)]).choice(rows, limit, replace=False)
              if len(rows) > limit else rows] = True
     return chosen, only
+
+
+def _explained(formulas: np.ndarray, precursors: np.ndarray, positive: np.ndarray, ppm: float) -> np.ndarray:
+    """Whether a common ion of each structure (a formula) lies within `ppm` of its precursor m/z: in positive mode
+    [M+H]+, [M+Na]+, [M+K]+, [M+NH4]+, [M-H2O+H]+, [M-2H2O+H]+ and [M]+, in negative [M-H]-, [M+Cl]-, [M+HCOO]-,
+    [M+CH3COO]-, [M-H2O-H]- and [M]-, each also as a dimer and doubly charged"""
+    masses = np.array([_formula_mass(formula) for formula in formulas])
+    shifts = {True: ["H", "Na", "K", "NH4", "-H2O+H", "-2H2O+H", ""], False: ["-H", "Cl", "HCOO", "CH3COO", "-H2O-H", ""]}
+    gained = lambda text: sum(SIGNS[sign] * int(count or 1) * _formula_mass(formula)
+                              for sign, count, formula in ADDUCT_PART.findall(text if text[:1] in "+-" else "+" + text)) \
+        if text else 0.0
+    best = np.full(len(masses), np.inf)
+    for mode, names in shifts.items():
+        side = positive == mode
+        charge = 1 if mode else -1
+        for name in names:
+            shift = gained(name)
+            for ion in (masses + shift - charge * ELECTRON_MASS, 2 * masses + shift - charge * ELECTRON_MASS,
+                        (masses + 2 * (shift or charge * MONOISOTOPIC_MASSES["H"]) - 2 * charge * ELECTRON_MASS) / 2):
+                best = np.where(side, np.minimum(best, np.abs(precursors - ion) / np.maximum(precursors, 1e-9) * 1e6), best)
+    return best <= ppm
+
+
+_EXTERNAL_FROM: int | None = None  # the first row of train that is EXTERNAL_LIBRARY's, once appended: its spectra are
+# matched as train's are, but no penalty or feature reads its structures as held (PUBCHEM_SEEN_PENALTY, the pool's seen
+# features), since an Orbitrap spectrum not matching a timsTOF query says little; read as held, the panel lost 0.02
+
+
+def _external_library() -> pd.DataFrame:
+    """EXTERNAL_LIBRARY's spectra as a registered set's own file holds them (train.parquet's columns and ingest_lib):
+    singly charged ions of a test adduct, a neutral formula of elements train holds and at least one peak, intensities
+    relative to the base
+    peak. Each dataset holds ext_meta.parquet and its peaks' m/z and intensities as ext_mz.npy and ext_in.npy, one
+    zero-padded row per spectrum."""
+    frames = []
+    for owner, slug in EXTERNAL_LIBRARY:
+        directory = _dataset_dir(owner, slug)
+        meta = pd.read_parquet(directory / "ext_meta.parquet")
+        mzs = np.load(directory / "ext_mz.npy", mmap_mode="r")
+        levels = np.load(directory / "ext_in.npy", mmap_mode="r")
+        adducts = meta["adduct"].astype(str).replace(EXTERNAL_ADDUCTS).to_numpy()
+        formulas = meta["formula"].astype(str)
+        known = formulas.map(lambda formula: all(element in MONOISOTOPIC_MASSES  # elements _formula_mass can weigh
+                                                 for element, _ in ELEMENT.findall(formula))).to_numpy(bool)
+        rows = np.flatnonzero(np.isin(adducts, TEST_ADDUCTS) & formulas.str.fullmatch(r"[A-Za-z0-9]+").to_numpy() & known)
+        if EXTERNAL_PPM is not None:
+            rows = rows[_explained(formulas.to_numpy()[rows], meta["precursor_mz"].to_numpy(float)[rows],
+                                   meta["ionization_mode"].astype(str).to_numpy()[rows] == "positive", EXTERNAL_PPM)]
+        if EXTERNAL_CONFLICTS is not None:
+            conflicts = pd.read_parquet(_dataset_dir(*EXTERNAL_CONFLICTS[:2]) / EXTERNAL_CONFLICTS[2])
+            rows = np.setdiff1d(rows, conflicts.loc[conflicts["dataset"] == slug, "external_row"].to_numpy())
+        peak_mzs, peak_levels = [], []
+        for row in rows:
+            mz, level = np.asarray(mzs[row], np.float64), np.asarray(levels[row], np.float64)
+            held = (mz > 0) & (level > 0)
+            order = np.argsort(mz[held])
+            peak_mzs.append(mz[held][order].tolist())
+            peak_levels.append((level[held][order] / level[held].max()).tolist() if held.any() else [])
+        frame = pd.DataFrame({
+            "ingest_lib": f"external-{slug}", "normalized_smiles": meta["normalized_smiles"].astype(str).to_numpy()[rows],
+            "inchikey14": meta["inchikey14"].astype(str).to_numpy()[rows], "molecular_formula": formulas.to_numpy()[rows],
+            "adduct": adducts[rows], "precursor_mz": meta["precursor_mz"].astype(float).to_numpy()[rows],
+            "ionization_mode": meta["ionization_mode"].astype(str).to_numpy()[rows],
+            "instrument_type": meta["instrument_type"].astype(str).to_numpy()[rows], "ms2_mzs": peak_mzs,
+            "ms2_normalized_intensities": peak_levels, "collision_energy_ev": [[] for _ in rows],
+            "collision_energy_orig": "", "collision_energy_orig_units": "unknown", "external_row": rows})
+        frames.append(frame[frame["ms2_mzs"].map(len) > 0])
+    return pd.concat(frames, ignore_index=True)
 
 
 def _with_external(train: pd.DataFrame, sources: np.ndarray, libraries: np.ndarray, row_vectors: RowVectors,

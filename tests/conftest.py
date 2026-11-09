@@ -34,3 +34,15 @@ def no_lotus():
     patch.setattr(main, "POOL_LOTUS", 0.0)
     yield
     patch.undo()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def no_external():
+    """main.EXTERNAL_LIBRARY reads public spectra from datasets the tests do not mount: every test, the module fixtures
+    too, runs on train's library alone; tests of the external library set what they read themselves
+    (tests/test_external_library.py)"""
+    import main
+    patch = pytest.MonkeyPatch()
+    patch.setattr(main, "EXTERNAL_LIBRARY", ())
+    yield
+    patch.undo()
