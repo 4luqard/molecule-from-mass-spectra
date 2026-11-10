@@ -453,6 +453,20 @@ SIMULATOR_CACHE_FILE = "scores.pickle"  # its name, for runs filling it side by 
 SIMULATOR_CACHED_ONLY = False  # validation: simulate nothing, a candidate SIMULATOR_CACHE lacks goes unscored and is counted
 SIMULATOR_SHARDS = 1  # validation: kernels filling the cache side by side, a molecule's id naming the one that simulates it,
 SIMULATOR_SHARD = 0  # whatever each has done so far, so none falls between them; the files they leave are read as one
+ENGINE_V4B: str | None = "scripts/v4b_runner.py"  # scripts/v4b_runner.py (submit.sh packs it beside main.py), which ranks each test
+# molecule's candidates with ahmedberatozer's v4b engine (ENGINE_V4B_MODELS: the casmi evidence engine with structures
+# derived from strong analogs, fe_v4's feature families over FPNet A, B and a DreaMS fine-tune, a four-booster
+# LightGBM ranker, and its authors' documentation re-rank of the pool); its list joins _fused_scored's at
+# ENGINE_V4B_WEIGHT. Its networks learned from all of train, so no verification set judges it and validation never
+# runs it: the board alone does (docs/own-beams.md, 10 Nov); None runs none
+ENGINE_V4B_MODELS = ("ahmedberatozer", "casmi26-v4b-models")  # the published model dataset it runs
+ENGINE_V4B_WEIGHT = 2.4  # weight of a guess's reciprocal rank in its list, in _fused_scored: the public base fuses its
+# second engine at 0.6 of its first's weight, and FPNET_WEIGHT's pool list (4.0) leads main's window
+ENGINE_V4B_DEPTH = 60  # structures of its list per molecule, as its authors keep
+ENGINE_V4B_BUDGET = 5400.0  # seconds the runner may take, after which it reads no further molecule
+ENGINE_V4B_SMOKE = 16  # molecules it ranks when the test is the visible placeholder, so that a commit run ends in minutes
+ENGINE_V4B_SITE = Path("/tmp/v4b")  # where the runner keeps its work and writes its lists
+_V4B_LISTS: dict[str, list[tuple[str, str]]] = {}  # each test molecule's v4b list as (SMILES, key), best first
 PLACEHOLDER = "654e030e4173780e945252b4a5adf70b"  # md5 of the visible placeholder test's sorted spectrum ids
 FRAGMENT_SPECTRA = 8  # most spectra of a molecule its fragment scores are the mean over
 FRAGMENT_TOLERANCE = 0.005  # Da a peak's m/z, less its carrier and hydrogen shift, may be from a fragment's mass
@@ -1416,7 +1430,7 @@ def _legacy_guesses(
                                                   FRAGMENT_WINDOW,
                                                   UNMATCHED_DOCUMENTED_WEIGHT if molecule_id in unmatched else None,
                                                   UNMATCHED_TIER_WEIGHT if molecule_id in unmatched
-                                                  else MATCHED_TIER_WEIGHT)
+                                                  else MATCHED_TIER_WEIGHT, _V4B_LISTS.get(str(molecule_id)))
                        for molecule_id, found in documented.items()}
             simulated = _simulated(windows, peaks) if SIMULATORS else {}
             documented = {molecule_id: _fragment_reranked(window, measured.get(molecule_id, []),
@@ -3263,14 +3277,14 @@ def _fused(documented: list[tuple[str, str]], fingerprinted: list[tuple[str, str
 
 def _fused_scored(documented: list[tuple[str, str]], fingerprinted: list[tuple[str, str]],
                   pubchem: list[tuple[str, str]] | None = None, depth: int = TOP_K,
-                  documented_weight: float | None = None, tier_weight: float | None = None
-                  ) -> list[tuple[str, str, float]]:
-    """_fused's guesses with their fused scores, the best `depth`"""
+                  documented_weight: float | None = None, tier_weight: float | None = None,
+                  engine: list[tuple[str, str]] | None = None) -> list[tuple[str, str, float]]:
+    """_fused's guesses with their fused scores, the best `depth`; ENGINE_V4B's `engine` list a fourth"""
     scores, smiles = {}, {}
     documented_weight = DOCUMENTED_WEIGHT if documented_weight is None else documented_weight
     tier_weight = PUBCHEM_FPNET_WEIGHT if tier_weight is None else tier_weight
     for weight, guesses in ((documented_weight, documented), (FPNET_WEIGHT, fingerprinted),
-                            (tier_weight, pubchem or [])):
+                            (tier_weight, pubchem or []), (ENGINE_V4B_WEIGHT if engine else 0.0, engine or [])):
         if POOL_ONLY and not weight:  # a composition probe's list holds its one kind of structure, nothing to fill it
             continue
         for rank, (text, key) in enumerate(guesses, 1):
@@ -3773,6 +3787,47 @@ def _simulator_scores(cached: dict[str, dict[str, list]], candidates: dict, keys
     return scores
 
 
+def _v4b_lists(data_dir: Path, molecules: int | None = None) -> dict[str, list[tuple[str, str]]]:
+    """Each test molecule's list by ENGINE_V4B, as (SMILES, key) best first, of the first `molecules` (all when None).
+
+    The runner runs in a subprocess, which leaves this process's memory and
+    the GPU free once it ends, and stops itself at ENGINE_V4B_BUDGET: a
+    molecule it did not reach, or any failure, leaves main's lists alone.
+    """
+    site = ENGINE_V4B_SITE
+    site.mkdir(parents=True, exist_ok=True)
+    output = site / "lists.parquet"
+    output.unlink(missing_ok=True)
+    import torch
+    full1 = next(extra for extra in FPNET_EXTRA if extra[2] == "fpnet_full1.pt")
+    command = [sys.executable, str(Path(__file__).resolve().parent / ENGINE_V4B), "--spectra",
+               str(data_dir / "test.parquet"), "--train", str(data_dir / "train.parquet"),
+               "--models", str(_dataset_dir(*ENGINE_V4B_MODELS)), "--pool", str(_dataset_dir(*FPNET_POOL)),
+               "--fpnet", str(_dataset_dir(*full1[:2]) / full1[2]), "--prior", str(_pubchem_dir()),
+               "--out", str(output), "--work", str(site / "work"), "--depth", str(ENGINE_V4B_DEPTH),
+               "--budget", str(ENGINE_V4B_BUDGET), "--device", "cuda" if torch.cuda.is_available() else "cpu"]
+    if molecules is not None:
+        command += ["--molecules", str(molecules)]
+    _stage(f"Ranking {'every' if molecules is None else molecules} molecule{'' if molecules == 1 else 's'} by the v4b "
+           f"engine, within {ENGINE_V4B_BUDGET:.0f} s")
+    try:
+        run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             timeout=ENGINE_V4B_BUDGET + 1800)
+        print(run.stdout[-4000:], flush=True)
+    except subprocess.TimeoutExpired:
+        _stage(f"{ENGINE_V4B} outlived its budget by 1800 s and was stopped")
+    if not output.is_file():
+        _stage("The v4b engine wrote no lists: main's alone rank every molecule")
+        return {}
+    frame = pd.read_parquet(output).sort_values(["molecule_id", "rank"], kind="stable")
+    lists = {str(molecule_id): list(zip(group["smiles"].astype(str), group["key"].astype(str)))
+             for molecule_id, group in frame.groupby("molecule_id", sort=False)}
+    summary = output.with_suffix(".json")
+    _stage(f"The v4b engine ranked {len(lists):,} molecules" + (f": {summary.read_text().strip()}" if summary.is_file()
+                                                                  else ""))
+    return lists
+
+
 def _placeholder(data_dir: Path) -> bool:
     """Whether the test in `data_dir` is the visible placeholder, which commit runs read, rather than the hidden
     test of the scoring rerun: its spectrum ids, sorted and joined by commas, have PLACEHOLDER as their md5."""
@@ -3868,6 +3923,9 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
     _stage(f"Read {len(train):,} train and {len(test):,} test spectra")
+    if ENGINE_V4B:  # first, while the GPU and most of the memory are free
+        _V4B_LISTS.clear()
+        _V4B_LISTS.update(_v4b_lists(data_dir, ENGINE_V4B_SMOKE if _placeholder(data_dir) else None))
     _prefetched_pool(), _prefetched_pubchem()
     row_vectors = partial(_streamed_vectors, data_dir)
     if EXTERNAL_LIBRARY:  # their spectra join the library, matched as train's are

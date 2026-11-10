@@ -46,7 +46,7 @@ def test_stages_all_local_modules_without_a_selected_policy(tmp_path):
     result, stage_dir, _, working_dir = _stage(tmp_path)
     assert result.returncode == 0, result.stderr
     for name in ("main.py", "reranker.py", "spectral_features.py", "formula_from_mass.py", "formula_from_spectrum.py",
-                 "formula_lists.py", "formula_scoring.py", "denovo.py"):
+                 "formula_lists.py", "formula_scoring.py", "denovo.py", "scripts/v4b_runner.py"):
         assert (working_dir / name).read_bytes() == (ROOT / name).read_bytes()
     sources = np.load(io.BytesIO(lzma.decompress((working_dir / "train_sources.npy.xz").read_bytes())))
     assert len(sources) == pq.ParquetFile(ROOT / "data/raw/train.parquet").metadata.num_rows
@@ -66,7 +66,7 @@ def test_stages_all_local_modules_without_a_selected_policy(tmp_path):
         "dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets", "ahmedberatozer/casmi26-iceberg",
         "ahmedberatozer/casmi26-glacier", "turhantas/casmi26-np-prior", "turhantas/casmi26-isomer-ranker",
         "dmitriigluzdov/casmi26-natural-product-knowledge-table", "takumuhata/casmi26-extlib",
-        "turhantas/casmi26-external-conflicts"]
+        "turhantas/casmi26-external-conflicts", "ahmedberatozer/casmi26-v4b-models"]
     assert metadata["competition_sources"] == ["enveda-CASMI26-molecule-id-mass-spectra"]
 
 
