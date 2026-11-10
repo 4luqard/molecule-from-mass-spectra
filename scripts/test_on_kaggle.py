@@ -71,6 +71,11 @@ def payload(tests: list[str] | None = None) -> dict[str, str]:
     """The working tree's files PACKED names, lzma-packed and base64-encoded, by path; of the tests only those in `tests`
     if any are named, as Kaggle refuses a notebook over 1 MiB."""
     files = sorted({path for pattern in PACKED for path in REPO_ROOT.glob(pattern) if path.is_file()})
+    if tests and "test_validation_runs.py" not in tests:  # the verification sets (170 KB packed) only for the test
+        files = [path for path in files if path.parent.name != "verification_sets"]  # that reads them
+    if tests and not any("engine2" in name or name == "test_stage_kernel.py" for name in tests):  # Engine 2's port
+        files = [path for path in files if not path.name.startswith("engine2_")]  # (28 KB) only for the tests that
+        # read it, or the notebook passes Kaggle's 1 MiB
     if tests:
         files = [path for path in files if path.parent.name != "tests" or path.name == "conftest.py" or path.name in tests]
     return {str(path.relative_to(REPO_ROOT)): base64.b64encode(lzma.compress(path.read_bytes(), preset=9 | lzma.PRESET_EXTREME)).decode("ascii")

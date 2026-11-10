@@ -40,13 +40,19 @@ FPNET = ["dmitriigluzdov/casmi26-fold-safe-fpnet", "ahmedberatozer/casmi26-v2-po
          "turhantas/casmi26-analog-library",  # and main._analog_library (the private cut train spectra),
          "dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets",  # and main._spec2mol (the panel held out),
          "turhantas/casmi26-np-prior",  # and main._np_prior (the panel held out)
+         "dmitriigluzdov/casmi26-natural-product-knowledge-table",  # and main._lotus_references
          "turhantas/casmi26-isomer-ranker",  # and main.ISOMER_RANKER
-         "dmitriigluzdov/casmi26-natural-product-knowledge-table",  # and main._lotus_references (POOL_LOTUS)
+         "turhantas/casmi26-natural-pubchem",  # and the registered set xpub's own spectra (main._set_file)
          "takumuhata/casmi26-extlib",  # and main.EXTERNAL_LIBRARY's public spectra
          "turhantas/casmi26-external-conflicts",  # and main.EXTERNAL_CONFLICTS' list
-         "ahmedberatozer/casmi26-fpnet-full1"]  # and main.FPNET_EXTRA, under VALIDATION_ALL_MODELS alone
+         "turhantas/casmi26-pool-ranker2",  # and main.POOL_RANKER2's model
+         "ahmedberatozer/casmi26-fpnet-full1",  # and main.FPNET_EXTRA, under VALIDATION_ALL_MODELS alone
+         "ahmedberatozer/casmi26-v4b-models",  # and main.ENGINE_V4B's engine, for sets registered for the engines
+         "turhantas/casmi26-xpool-engines",  # and main.ENGINE_LISTS, the engines' lists of those sets
+         "sanpier/casmi-spectrum-model-v1"]  # and main.NEURAL_MODEL, read only where NEURAL_UNSEEN says it is fair
 MODULES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denovo.py", "formula_from_mass.py",
-           "formula_from_spectrum.py", "formula_lists.py", "formula_scoring.py")
+           "formula_from_spectrum.py", "formula_lists.py", "formula_scoring.py", "scripts/v4b_runner.py",
+           "scripts/engine2_runner.py", "scripts/engine2_pv.py")
 SETS = "verification_sets"  # the registered sets of molecules: a version of the working tree or a directory takes its own
 RECORDS = b"def _save_run("  # what a main.py saving per-molecule records defines
 KERNEL_DIR = REPO_ROOT / "build" / "validation"
@@ -178,6 +184,11 @@ def registered_datasets() -> list[str]:
     return sorted({spec["dataset"] for spec in sets.values() if spec.get("dataset")})
 
 
+def _model_datasets(runs: list[Run]) -> list[str]:
+    """The datasets of the held-out models `runs` read in place of the pipeline's own"""
+    return sorted({"/".join(run.settings["NEURAL_TWIN"][:2]) for run in runs if run.settings.get("NEURAL_TWIN")})
+
+
 def _cell(source: str) -> dict:
     return {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": source}
 
@@ -257,7 +268,7 @@ def stage(runs: list[Run], kernel_dir: Path, sources: Path, kernel: str = KERNEL
                 "kernel_type": "notebook", "is_private": True, "enable_gpu": gpu, "enable_tpu": False,
                 "enable_internet": False, "dataset_sources": [RDKIT_WHEELS, PUBCHEM, *FPNET,
                                                               *(SIMULATORS if simulators else []),
-                                                              *registered_datasets()],
+                                                              *registered_datasets(), *_model_datasets(runs)],
                 "competition_sources": [COMPETITION], "model_sources": [],
                 "kernel_sources": caches_from.split(",") if caches_from else [kernel] if reuse else []}
     if simulators or image:

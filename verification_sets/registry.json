@@ -37,6 +37,9 @@
       ],
       "matched": [
         "mnovel"
+      ],
+      "natural": [
+        "xpnovel"
       ]
     },
     "pubchem": {
@@ -56,6 +59,9 @@
       ],
       "matched": [
         "moutside"
+      ],
+      "natural": [
+        "xnovel"
       ]
     }
   },
@@ -123,7 +129,9 @@
       "spectra": 16,
       "settings": {
         "SPEC2MOL_POOL": 0.0,
-        "SPEC2MOL_TIER": 0.0
+        "SPEC2MOL_TIER": 0.0,
+        "NEURAL": false,
+        "NEURAL_ISOMERS": 0.0
       },
       "splits": {
         "lrecord": "record"
@@ -140,7 +148,9 @@
       "energy_known": true,
       "settings": {
         "SPEC2MOL_POOL": 0.0,
-        "SPEC2MOL_TIER": 0.0
+        "SPEC2MOL_TIER": 0.0,
+        "NEURAL": false,
+        "NEURAL_ISOMERS": 0.0
       },
       "splits": {
         "enovel": "novel",
@@ -160,7 +170,9 @@
       "energy_known": true,
       "settings": {
         "SPEC2MOL_POOL": 0.0,
-        "SPEC2MOL_TIER": 0.0
+        "SPEC2MOL_TIER": 0.0,
+        "NEURAL": false,
+        "NEURAL_ISOMERS": 0.0
       },
       "splits": {
         "fnovel": "novel",
@@ -179,7 +191,9 @@
       "spectra": 16,
       "settings": {
         "SPEC2MOL_POOL": 0.0,
-        "SPEC2MOL_TIER": 0.0
+        "SPEC2MOL_TIER": 0.0,
+        "NEURAL": false,
+        "NEURAL_ISOMERS": 0.0
       },
       "splits": {
         "frecord": "record"
@@ -195,7 +209,9 @@
       "spectra": 16,
       "settings": {
         "SPEC2MOL_POOL": 0.0,
-        "SPEC2MOL_TIER": 0.0
+        "SPEC2MOL_TIER": 0.0,
+        "NEURAL": false,
+        "NEURAL_ISOMERS": 0.0
       },
       "splits": {
         "mnovel": "novel",
@@ -208,6 +224,41 @@
         "mass",
         "covered"
       ]
+    },
+    "xpub": {
+      "file": "natural_pubchem.parquet",
+      "dataset": "turhantas/casmi26-natural-pubchem",
+      "spectra": 16,
+      "settings": {
+        "VALIDATION_ALL_MODELS": true
+      },
+      "splits": {
+        "xnovel": "novel"
+      },
+      "about": "natural PubChem-only molecules: GNPS and MassBank spectra (stardjyeah/casmi26-extlib, CC0) of neutral structures neither the pool nor train holds by the metric's key, in PubChem, the precursor within 10 ppm of the structure (scripts/natural_pubchem.py), none the simulators saw, and none whose spectrum has a near-copy in train (best library cosine under 0.8): 104 of 154 did, a train spectrum's copy under another structure, so their labels conflict. 50 left, drug-like, so a coarse check on the PubChem tier, not a verdict; every FPNet and spec2mol fair to them"
+    },
+    "rowtrain": {
+      "molecules": "rowtrain.txt",
+      "spectra": 16,
+      "splits": {
+        "tnovel": "novel",
+        "trecord": "record"
+      },
+      "about": "training rows for a learned pool score, never a judge: 1,435 natural products of train drawn by hash outside every verification set's identity groups and the panel, read with their every source out of the library (tnovel) and with their other sources in it (trecord)"
+    },
+    "xpool": {
+      "file": "natural_pool.parquet",
+      "dataset": "turhantas/casmi26-natural-pool",
+      "spectra": 16,
+      "engines": true,
+      "settings": {
+        "VALIDATION_ALL_MODELS": true,
+        "EXTERNAL_FIRST": null
+      },
+      "splits": {
+        "xpnovel": "novel"
+      },
+      "about": "natural products of the pool no network saw: public spectra (takumuhata/casmi26-extlib, mostly Orbitrap) of 894 structures the v2 pool holds (all COCONUT's) and train does not, by InChIKey14 or the metric's key (scripts/natural_pool.py), none in MassSpecGym (9 left out), so fair to v4b's networks, full1, Engine 2's FP models, sanpier's model, the fold-safe FPNets and the simulators alike: the test's pool class by definition, read from other instruments. The engines rank them in validation (registered 'engines'); the external lead is off for them, their own spectra being the external library's. Documentation 132/238/289/235 by the population's bins, median mass 286"
     }
   },
   "revisions": [

@@ -21,9 +21,14 @@ KERNEL_DIR = tests.REPO_ROOT / "build" / "job"
 OUTPUT_DIR = tests.REPO_ROOT / "build" / "job-output"
 RUN = '''os.chdir(root)
 Path("/kaggle/working/job").mkdir(exist_ok=True)
-with open("/kaggle/working/job/job.log", "w") as log:
-    code = subprocess.run([sys.executable, *ARGUMENTS], stdout=log, stderr=subprocess.STDOUT).returncode
-print(open("/kaggle/working/job/job.log").read()[-6000:])
+with open("/kaggle/working/job/job.log", "w") as log:  # each line kept and shown as it comes: a live log tells a
+    process = subprocess.Popen([sys.executable, *ARGUMENTS], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, bufsize=1)  # slow job from a stuck one
+    for line in process.stdout:
+        log.write(line)
+        log.flush()
+        print(line, end="", flush=True)
+    code = process.wait()
 print("job exit", code)
 import shutil
 shutil.rmtree(root, ignore_errors=True)
@@ -63,6 +68,9 @@ def main() -> int:
     parser.add_argument("--stage-only", action="store_true", help="write the notebook without pushing it")
     parser.add_argument("arguments", nargs=argparse.REMAINDER, help="the script and its arguments")
     args = parser.parse_args()
+    if not args.arguments or not args.arguments[0].endswith(".py"):
+        raise SystemExit(f"The script must come first, not {args.arguments[:1]}: quote --only patterns, or the shell "
+                         "expands them into the arguments")
     stage(args.kernel, args.arguments, args.gpu, args.dataset, args.only)
     print(f"Staged {KERNEL_DIR / 'job.ipynb'} ({(KERNEL_DIR / 'job.ipynb').stat().st_size / 1e6:.2f} MB)", flush=True)
     if args.stage_only:
@@ -75,7 +83,7 @@ def main() -> int:
     while True:
         time.sleep(tests.POLL_SECONDS)
         status = subprocess.run(["kaggle", "kernels", "status", args.kernel], capture_output=True, text=True).stdout
-        if "QUEUED" not in status and "RUNNING" not in status:
+        if any(word in status for word in ("COMPLETE", "ERROR", "CANCEL")):  # an end, not a status call that failed
             break
     output = OUTPUT_DIR / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output.mkdir(parents=True, exist_ok=True)
