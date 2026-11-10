@@ -466,6 +466,9 @@ ENGINE_V4B_DEPTH = 60  # structures of its list per molecule, as its authors kee
 ENGINE_V4B_BUDGET = 5400.0  # seconds the runner may take, after which it reads no further molecule
 ENGINE_V4B_SMOKE = 16  # molecules it ranks when the test is the visible placeholder, so that a commit run ends in minutes
 ENGINE_V4B_SITE = Path("/tmp/v4b")  # where the runner keeps its work and writes its lists
+ENGINE_V4B_RANK2 = True  # the v4b list's first structure moves to rank 2 of a molecule's final guesses unless it
+# holds rank 1 already (by metric identity), as the public lineage places its second engine's leader (antriksharya's
+# rank-2 insert, read 0.443 there): a second opinion's best guess is never lower than second
 _V4B_LISTS: dict[str, list[tuple[str, str]]] = {}  # each test molecule's v4b list as (SMILES, key), best first
 PLACEHOLDER = "654e030e4173780e945252b4a5adf70b"  # md5 of the visible placeholder test's sorted spectrum ids
 FRAGMENT_SPECTRA = 8  # most spectra of a molecule its fragment scores are the mean over
@@ -3828,6 +3831,24 @@ def _v4b_lists(data_dir: Path, molecules: int | None = None) -> dict[str, list[t
     return lists
 
 
+def _v4b_second(guesses: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Each molecule's guesses with its v4b list's first structure at rank 2, unless that structure, by metric
+    identity, holds rank 1 already (ENGINE_V4B_RANK2); a molecule without a v4b list keeps its guesses."""
+    placed, moved = {}, 0
+    for molecule_id, found in guesses.items():
+        listed = _V4B_LISTS.get(str(molecule_id))
+        top = listed[0][0] if listed else None
+        identity = _metric_identity(top) if top else None
+        if not found or identity is None or identity == (_metric_identity(found[0]) or found[0]):
+            placed[molecule_id] = found
+            continue
+        rest = [smiles for smiles in found if (_metric_identity(smiles) or smiles) != identity]
+        placed[molecule_id] = (rest[:1] + [top] + rest[1:])[:TOP_K]
+        moved += 1
+    _stage(f"Placed the v4b engine's first structure second for {moved:,} of {len(guesses):,} molecules")
+    return placed
+
+
 def _placeholder(data_dir: Path) -> bool:
     """Whether the test in `data_dir` is the visible placeholder, which commit runs read, rather than the hidden
     test of the scoring rerun: its spectrum ids, sorted and joined by commas, have PLACEHOLDER as their md5."""
@@ -3951,6 +3972,8 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
                f"{'' if SIMULATED_MOLECULES == 1 else 's'}: the test is "
                f"{'the visible placeholder' if SIMULATED_MOLECULES is not None else 'hidden'}")
         guesses = _legacy_guesses(train, train, test, queries, row_vectors, novel, peaks)
+        if ENGINE_V4B_RANK2:
+            guesses = _v4b_second(guesses)
     _submission(guesses).to_csv(SUBMISSION_PATH, index=False)
     console.log(f"Wrote {SUBMISSION_PATH.resolve()}")
     _stage(f"Wrote {SUBMISSION_PATH.resolve()}")

@@ -38,3 +38,15 @@ def test_its_lists_are_read_best_first(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "ENGINE_V4B", "scripts/v4b_runner.py")
     lists = main._v4b_lists(tmp_path, 16)
     assert lists == {"m2": [("Z", "KZ")], "m1": [("X", "KX"), ("Y", "KY")]}
+
+
+def test_its_first_structure_is_never_below_second(monkeypatch):
+    identity = {"A": "KA", "B": "KB", "C": "KC", "G": "KG", "Btaut": "KB"}
+    monkeypatch.setattr(main, "_metric_identity", lambda smiles: identity.get(smiles))
+    monkeypatch.setattr(main, "_V4B_LISTS", {"m1": [("G", "KG")], "m2": [("Btaut", "KB")], "m3": [("A", "KA")]})
+    placed = main._v4b_second({"m1": ["A", "B", "C"], "m2": ["A", "C", "B"], "m3": ["A", "B"], "m4": ["C"]})
+    assert placed["m1"] == ["A", "G", "B", "C"]  # absent: inserted second
+    assert placed["m2"] == ["A", "Btaut", "C"]  # lower down: moved up to second, its own copy dropped
+    assert placed["m3"] == ["A", "B"]  # first already: unchanged
+    assert placed["m4"] == ["C"]  # no list: unchanged
+
