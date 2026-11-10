@@ -1,0 +1,40 @@
+"""ENGINE_V4B: the v4b engine's list beside main's in the fused window."""
+import json
+import subprocess
+
+import pandas as pd
+
+import main
+
+
+def test_its_list_joins_the_fusion_at_its_weight(monkeypatch):
+    monkeypatch.setattr(main, "DOCUMENTED_WEIGHT", 1.0)
+    monkeypatch.setattr(main, "FPNET_WEIGHT", 4.0)
+    monkeypatch.setattr(main, "FPNET_OFFSET", 3)
+    monkeypatch.setattr(main, "ENGINE_V4B_WEIGHT", 2.4)
+    pool = [("A", "KA"), ("B", "KB")]
+    alone = main._fused_scored([], pool)
+    fused = main._fused_scored([], pool, engine=[("B", "KB"), ("G", "KG")])
+    assert [key for _, key, _ in alone] == ["KA", "KB"]
+    assert [key for _, key, _ in fused] == ["KB", "KA", "KG"]  # B: 4/5 + 2.4/4 beats A's 4/4; G enters after
+    assert abs(dict((key, score) for _, key, score in fused)["KG"] - 2.4 / 5) < 1e-12
+    assert main._fused_scored([], pool, engine=[]) == alone  # a molecule it did not reach keeps main's window
+
+
+def test_its_lists_are_read_best_first(tmp_path, monkeypatch):
+    def run(command, **_):
+        out = command[command.index("--out") + 1]
+        pd.DataFrame({"molecule_id": ["m2", "m1", "m1"], "rank": [1, 2, 1], "smiles": ["Z", "Y", "X"],
+                      "key": ["KZ", "KY", "KX"], "score": [1.0, 0.5, 0.9], "generated": [False, True, False],
+                      "lib_max": [0.0, 0.2, 0.2]}).to_parquet(out)
+        (tmp_path / "v4b" / "lists.json").write_text(json.dumps({"listed": 2}))
+        assert "--molecules" in command and command[command.index("--molecules") + 1] == "16"
+        return subprocess.CompletedProcess(command, 0, stdout="")
+
+    monkeypatch.setattr(main.subprocess, "run", run)
+    monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
+    monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
+    monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
+    monkeypatch.setattr(main, "ENGINE_V4B", "scripts/v4b_runner.py")
+    lists = main._v4b_lists(tmp_path, 16)
+    assert lists == {"m2": [("Z", "KZ")], "m1": [("X", "KX"), ("Y", "KY")]}

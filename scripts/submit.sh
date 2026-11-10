@@ -39,6 +39,7 @@ readonly EXTLIB="takumuhata/casmi26-extlib"  # main.EXTERNAL_LIBRARY's public sp
 readonly EXTLIB_CONFLICTS="turhantas/casmi26-external-conflicts"  # main.EXTERNAL_CONFLICTS' list (private)
 readonly ICEBERG="ahmedberatozer/casmi26-iceberg"  # main.SIMULATORS' first forward model and its runner
 readonly GLACIER="ahmedberatozer/casmi26-glacier"  # and its second
+readonly V4B_MODELS="ahmedberatozer/casmi26-v4b-models"  # main.ENGINE_V4B's engine, run by scripts/v4b_runner.py
 # The image the notebook runs on, pinned: the simulators' runners install an RDKit built for its Python 3.12, which
 # Kaggle's latest image (Python 3.13) cannot install; the public pipelines pin the same one.
 readonly DOCKER_IMAGE="gcr.io/kaggle-private-byod/python@sha256:37c64f7dd9c54116ecd1bcc88817c5469b88387388fade02bfa8bf3fc647d461"
@@ -120,7 +121,7 @@ import pyarrow.parquet as pq
 
 root, ranker_dir, data_dir = map(Path, sys.argv[1:])
 MODULES = ("main.py", "reranker.py", "spectral_features.py", "formula_from_mass.py", "formula_from_spectrum.py",
-           "formula_lists.py", "formula_scoring.py", "denovo.py")
+           "formula_lists.py", "formula_scoring.py", "denovo.py", "scripts/v4b_runner.py")
 files = {name: (root / name).read_bytes() for name in MODULES}
 cached = sorted((data_dir.parent / "cache/train_sources").glob("*.npy"), key=lambda path: path.stat().st_mtime)
 rows = pq.ParquetFile(data_dir / "train.parquet").metadata.num_rows
@@ -179,7 +180,8 @@ PYTHON
   "enable_internet": false,
   "dataset_sources": ["${RDKIT_WHEELS}", "${PUBCHEM}", "${FPNET_MODEL}", "${FPNET_POOL}", "${POOL_RANKER}",
                       "${ANALOG_LIBRARY}", "${FPNET_FULL}", "${SPEC2MOL}", "${ICEBERG}", "${GLACIER}",
-                      "${NP_PRIOR}", "${ISOMER_RANKER}", "${NP_KNOWLEDGE}", "${EXTLIB}", "${EXTLIB_CONFLICTS}"],
+                      "${NP_PRIOR}", "${ISOMER_RANKER}", "${NP_KNOWLEDGE}", "${EXTLIB}", "${EXTLIB_CONFLICTS}",
+                      "${V4B_MODELS}"],
   "docker_image": "${DOCKER_IMAGE}",
   "docker_image_pinning_type": "original",
   "competition_sources": ["${COMPETITION}"]
