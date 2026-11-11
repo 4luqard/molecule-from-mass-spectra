@@ -119,7 +119,7 @@ def test_a_fill_simulates_again_what_one_simulator_s_budget_left_out(tmp_path, m
         Path(command[4]).write_text(json.dumps({"7": {SALICYLALDEHYDE: 0.125}}))
         return SimpleNamespace(stdout="")
 
-    monkeypatch.setattr(main.subprocess, "run", runner)
+    monkeypatch.setattr(main.subprocess, "Popen", _popen(runner))
     scores = main._simulated({7: [(BENZOIC, "KEY1", 3.0), (SALICYLALDEHYDE, "KEY2", 2.0)]}, _peaks())
     assert asked == [[[SALICYLALDEHYDE]], [[SALICYLALDEHYDE]]]
     assert scores == {7: [{BENZOIC: 0.5, SALICYLALDEHYDE: 0.125}, {BENZOIC: 0.25, SALICYLALDEHYDE: 0.125}]}
@@ -141,7 +141,7 @@ def test_kernels_filling_side_by_side_simulate_each_its_part_of_the_molecules(tm
         Path(command[4]).write_text("{}")
         return SimpleNamespace(stdout="")
 
-    monkeypatch.setattr(main.subprocess, "run", runner)
+    monkeypatch.setattr(main.subprocess, "Popen", _popen(runner))
     window = [(BENZOIC, "KEY1", 3.0), (SALICYLALDEHYDE, "KEY2", 2.0)]
     for shard in (0, 1):
         monkeypatch.setattr(main, "SIMULATOR_SHARD", shard)
@@ -164,7 +164,7 @@ def test_a_molecule_stays_in_its_shard_whatever_else_is_left_to_simulate(tmp_pat
         Path(command[4]).write_text("{}")
         return SimpleNamespace(stdout="")
 
-    monkeypatch.setattr(main.subprocess, "run", runner)
+    monkeypatch.setattr(main.subprocess, "Popen", _popen(runner))
 
     def shard_of(numbers):
         found = {}
@@ -207,3 +207,68 @@ def test_a_simulator_scale_weighs_the_simulators_as_their_weights_times_it(monke
     assert main._fragment_reranked(window, [], scores)[0][0] == HYDROXYBENZALDEHYDE
     monkeypatch.setattr(main, "SIMULATOR_SCALE", 1.0)
     assert main._fragment_reranked(window, [], scores)[0][0] == BENZOIC
+
+
+def _popen(work):
+    """subprocess.Popen's stand-in for a runner whose work `work(command)` does at once, ending with status ok"""
+    def started(command, **_):
+        work(command)
+        Path(f"{command[4]}.meta.json").write_text(json.dumps({"status": "ok"}))
+        return SimpleNamespace(poll=lambda: 0, wait=lambda timeout=None: 0, kill=lambda: None)
+
+    return started
+
+
+class _Runner:
+    """subprocess.Popen's stand-in for a simulator runner that tells when it is started and waited for: it scores at
+    once with the next status `statuses` holds for it, and a.py installs the site the runners share as it starts"""
+
+    def __init__(self, command, events, statuses):
+        self.name, self.events = Path(command[1]).name, events
+        events.append(f"start {self.name}")
+        status = statuses[self.name].pop(0)
+        Path(command[4]).write_text(json.dumps({"7": {SALICYLALDEHYDE: 0.5 if status == "ok" else None}}))
+        Path(f"{command[4]}.meta.json").write_text(json.dumps({"status": status}))
+        if self.name == "a.py":
+            site = Path(command[command.index("--site") + 1])
+            site.mkdir(parents=True, exist_ok=True)
+            (site / ".ice_site_ok").write_text("its wheels")
+
+    def poll(self):
+        return None
+
+    def wait(self, timeout=None):
+        self.events.append(f"wait {self.name}")
+        return 0
+
+    def kill(self):
+        pass
+
+
+def _two_runners(tmp_path, monkeypatch, statuses):
+    monkeypatch.setattr(main, "SIMULATOR_SITE", tmp_path / "simulators")
+    monkeypatch.setattr(main, "SIMULATORS", (("o", "a", "a.py", 1.0, 1, None), ("o", "b", "b.py", 1.0, 1, True)))
+    monkeypatch.setattr(main, "_dataset_dir", lambda *_: tmp_path)
+    events = []
+    monkeypatch.setattr(main.subprocess, "Popen", lambda command, **_: _Runner(command, events, statuses))
+    scores = main._simulated({7: [(BENZOIC, "KEY1", 3.0), (SALICYLALDEHYDE, "KEY2", 2.0)]}, _peaks())
+    return events, scores
+
+
+def test_the_simulators_run_side_by_side_the_second_once_the_first_has_installed_their_site(tmp_path, monkeypatch):
+    events, scores = _two_runners(tmp_path, monkeypatch, {"a.py": ["ok"], "b.py": ["ok"]})
+    assert events == ["start a.py", "start b.py", "wait a.py", "wait b.py"]
+    assert scores == {7: [{SALICYLALDEHYDE: 0.5}, {SALICYLALDEHYDE: 0.5}]}
+
+
+def test_a_runner_that_fails_beside_the_other_runs_again_alone(tmp_path, monkeypatch):
+    events, scores = _two_runners(tmp_path, monkeypatch, {"a.py": ["ok"], "b.py": ["error", "ok"]})
+    assert events == ["start a.py", "start b.py", "wait a.py", "wait b.py", "start b.py", "wait b.py"]
+    assert scores == {7: [{SALICYLALDEHYDE: 0.5}, {SALICYLALDEHYDE: 0.5}]}
+
+
+def test_the_simulators_run_in_turn_when_not_at_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "SIMULATORS_AT_ONCE", False)
+    events, scores = _two_runners(tmp_path, monkeypatch, {"a.py": ["ok"], "b.py": ["error"]})
+    assert events == ["start a.py", "wait a.py", "start b.py", "wait b.py"]  # in turn, an error is not run again
+    assert scores == {7: [{SALICYLALDEHYDE: 0.5}, {}]}
