@@ -450,6 +450,11 @@ SIMULATOR_CACHE: Path | None = None  # validation's scores of (molecule, SMILES)
 # they depend on the spectra and the SMILES alone, so runs of other weights, windows or fusions share them; None (the
 # test) keeps none
 SIMULATOR_CACHE_FILE = "scores.pickle"  # its name, for runs filling it side by side; _simulated_cache reads every such file
+SIMULATORS_AT_ONCE = True  # the runners run side by side, each its own process on the GPU, the second started once
+# the first has installed the wheels they share (its marker file in the site) so it reuses them; a runner that ends in
+# error beside another runs again alone. One after the other they take about 35 and 19 minutes of the hidden test's
+# run (the placeholder's 16 molecules, 83 s and 48 s, scaled to 400); the runners cut their batches when the GPU's
+# memory runs short. False runs them in turn
 SIMULATOR_CACHED_ONLY = False  # validation: simulate nothing, a candidate SIMULATOR_CACHE lacks goes unscored and is counted
 SIMULATOR_SHARDS = 1  # validation: kernels filling the cache side by side, a molecule's id naming the one that simulates it,
 SIMULATOR_SHARD = 0  # whatever each has done so far, so none falls between them; the files they leave are read as one
@@ -3718,34 +3723,28 @@ def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataF
         torch.cuda.empty_cache()  # the runners need several GB of the GPU's memory
     SIMULATOR_SITE.mkdir(parents=True, exist_ok=True)
     (SIMULATOR_SITE / "items.json").write_text(json.dumps(items))
-    scores = {}
+    scores, running = {}, []
     for number, (owner, slug, runner, _, budget, wheels) in enumerate(SIMULATORS):
-        output = SIMULATOR_SITE / f"{Path(runner).stem}.json"
-        output.unlink(missing_ok=True)
         directory = _dataset_dir(owner, slug)
         command = [sys.executable, str(directory / runner), str(directory), str(SIMULATOR_SITE / "items.json"),
-                   str(output), "--device", device, "--budget", str(budget * SIMULATOR_BUDGET_SCALE), "--site",
-                   str(SIMULATOR_SITE / "site")]
+                   str(SIMULATOR_SITE / f"{Path(runner).stem}.json"), "--device", device, "--budget",
+                   str(budget * SIMULATOR_BUDGET_SCALE), "--site", str(SIMULATOR_SITE / "site")]
         if wheels:
             command += ["--wheels", str(_dataset_dir(*SIMULATORS[0][:2]) / "wheels")]
+        if running and SIMULATORS_AT_ONCE:
+            _simulator_site_installed(SIMULATOR_SITE / "site", running[0][2])
         _stage(f"Simulating {sum(len(item['cands']) for item in items):,} isomers of {len(items):,} molecules by "
-               f"{slug}, within {budget * SIMULATOR_BUDGET_SCALE:.0f} s")
-        try:
-            run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                 timeout=budget * SIMULATOR_BUDGET_SCALE + 600)
-            print(run.stdout[-3000:], flush=True)
-        except subprocess.TimeoutExpired:
-            _stage(f"{runner} outlived its budget by 600 s and was stopped")
-        found = json.loads(output.read_text()) if output.is_file() else {}
-        meta = Path(f"{output}.meta.json")
-        if meta.is_file():
-            meta = json.loads(meta.read_text())
-            _stage(f"{runner}: " + ", ".join(f"{name} {meta.get(name)}" for name in (
-                "status", "n_mols", "n_mols_covered", "n_mols_scored", "n_cands", "n_scored", "seconds", "device",
-                "rdkit")) + (f"; errors {meta['errors'][:3]}" if meta.get("errors") else ""))
-        for molecule_id, by_smiles in found.items():
-            scores.setdefault(ids[molecule_id], [{} for _ in SIMULATORS])[number] = {
-                smiles: float(value) for smiles, value in by_smiles.items() if value is not None}
+               f"{slug}, within {budget * SIMULATOR_BUDGET_SCALE:.0f} s" + (" beside the runner before it" if running
+                                                                             and SIMULATORS_AT_ONCE else ""))
+        running.append((number, command, _simulator_started(command)))
+        if not SIMULATORS_AT_ONCE:
+            _simulator_finished(*running.pop(), scores, ids)
+    statuses = [(number, command, _simulator_finished(number, command, started, scores, ids))
+                for number, command, started in running]
+    for number, command, status in statuses:  # beside the other, a runner may fail where alone it would not
+        if len(statuses) > 1 and status in (None, "error"):
+            _stage(f"{Path(command[1]).name} ended in {status} beside the other runner; it runs again alone")
+            _simulator_finished(number, command, _simulator_started(command), scores, ids)
     if not SIMULATOR_CACHE:
         return scores
     for molecule_id, models in scores.items():  # only what was scored: a molecule not reached is simulated again
@@ -3758,6 +3757,55 @@ def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataF
         pickle.dump(cached, file)
     os.replace(f"{SIMULATOR_CACHE}.partial", SIMULATOR_CACHE)
     return _simulator_scores(cached, candidates, keys)
+
+
+def _simulator_started(command: list[str]) -> tuple:
+    """A simulator runner started as `command` in its own process, its output to a log beside its scores: (the
+    process, its log, when it started)"""
+    output = Path(command[4])
+    output.unlink(missing_ok=True)
+    Path(f"{output}.meta.json").unlink(missing_ok=True)
+    log = open(output.with_suffix(".log"), "w")
+    return subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, text=True), log, time.time()
+
+
+def _simulator_site_installed(site: Path, first: tuple) -> None:
+    """Waits until the first runner has installed the wheels the runners share into `site` (the marker file it writes
+    last) or has ended, so that the next finds the site ready instead of installing over it while it is read"""
+    mark = site / ".ice_site_ok"
+    while first[0].poll() is None and not (mark.is_file() and mark.stat().st_size > 0):
+        time.sleep(0.5)
+
+
+def _simulator_finished(number: int, command: list[str], started: tuple, scores: dict, ids: dict) -> str | None:
+    """Waits for a runner _simulator_started (stopping it 600 s past its budget), prints its log's tail and status,
+    and adds its scores to `scores` as SIMULATORS model `number`'s; returns its status: the one it wrote, "stopped"
+    when it had to be stopped before writing one, None when it ended without one (it crashed)"""
+    process, log, began = started
+    runner, output = Path(command[1]).name, Path(command[4])
+    limit = float(command[command.index("--budget") + 1]) + 600
+    stopped = False
+    try:
+        process.wait(timeout=max(1.0, limit - (time.time() - began)))
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        stopped = True
+        _stage(f"{runner} outlived its budget by 600 s and was stopped")
+    log.close()
+    print(Path(log.name).read_text(errors="replace")[-3000:], flush=True)
+    found = json.loads(output.read_text()) if output.is_file() else {}
+    meta, status = Path(f"{output}.meta.json"), None
+    if meta.is_file():
+        meta = json.loads(meta.read_text())
+        status = meta.get("status")
+        _stage(f"{runner}: " + ", ".join(f"{name} {meta.get(name)}" for name in (
+            "status", "n_mols", "n_mols_covered", "n_mols_scored", "n_cands", "n_scored", "seconds", "device",
+            "rdkit")) + (f"; errors {meta['errors'][:3]}" if meta.get("errors") else ""))
+    for molecule_id, by_smiles in found.items():
+        scores.setdefault(ids[molecule_id], [{} for _ in SIMULATORS])[number] = {
+            smiles: float(value) for smiles, value in by_smiles.items() if value is not None}
+    return "stopped" if status is None and stopped else status
 
 
 def _simulator_keys(peaks: pd.DataFrame) -> dict:
