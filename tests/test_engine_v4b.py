@@ -1,10 +1,22 @@
 """ENGINE_V4B: the v4b engine's list beside main's in the fused window."""
 import json
-import subprocess
 
 import pandas as pd
 
 import main
+
+
+class _Ran:
+    """subprocess.Popen's stand-in for a runner: the given function does its work at once"""
+
+    def __init__(self, command, work, **_):
+        self.returncode = work(command)
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        pass
 
 
 def test_its_list_joins_the_fusion_at_its_weight(monkeypatch):
@@ -29,9 +41,9 @@ def test_its_lists_are_read_best_first(tmp_path, monkeypatch):
                       "lib_max": [0.0, 0.2, 0.2]}).to_parquet(out)
         (tmp_path / "v4b" / "lists.json").write_text(json.dumps({"listed": 2}))
         assert "--molecules" in command and command[command.index("--molecules") + 1] == "16"
-        return subprocess.CompletedProcess(command, 0, stdout="")
+        return 0
 
-    monkeypatch.setattr(main.subprocess, "run", run)
+    monkeypatch.setattr(main.subprocess, "Popen", lambda command, **options: _Ran(command, run, **options))
     monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
     monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
     monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
@@ -50,3 +62,21 @@ def test_its_first_structure_is_never_below_second(monkeypatch):
     assert placed["m3"] == ["A", "B"]  # first already: unchanged
     assert placed["m4"] == ["C"]  # no list: unchanged
 
+
+def test_the_v4b_runner_runs_beside_main_until_its_lists_are_needed(tmp_path, monkeypatch):
+    order = []
+
+    def run(command):
+        order.append("started")
+        out = command[command.index("--out") + 1]
+        pd.DataFrame({"molecule_id": ["m1"], "rank": [1], "smiles": ["X"], "key": ["KX"], "score": [1.0]}).to_parquet(out)
+        return 0
+
+    monkeypatch.setattr(main.subprocess, "Popen", lambda command, **options: _Ran(command, run, **options))
+    monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
+    monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
+    monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
+    monkeypatch.setattr(main, "ENGINE_V4B", "scripts/v4b_runner.py")
+    started = main._v4b_started(tmp_path)
+    order.append("main's own work")
+    assert main._v4b_finished(started) == {"m1": [("X", "KX")]} and order == ["started", "main's own work"]

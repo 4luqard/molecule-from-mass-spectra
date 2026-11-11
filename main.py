@@ -470,6 +470,7 @@ ENGINE_V4B_RANK2 = True  # the v4b list's first structure moves to rank 2 of a m
 # holds rank 1 already (by metric identity), as the public lineage places its second engine's leader (antriksharya's
 # rank-2 insert, read 0.443 there): a second opinion's best guess is never lower than second
 _V4B_LISTS: dict[str, list[tuple[str, str]]] = {}  # each test molecule's v4b list as (SMILES, key), best first
+_V4B_PENDING: list = []  # a v4b runner _submit started and _legacy_guesses has not yet waited for
 PLACEHOLDER = "654e030e4173780e945252b4a5adf70b"  # md5 of the visible placeholder test's sorted spectrum ids
 FRAGMENT_SPECTRA = 8  # most spectra of a molecule its fragment scores are the mean over
 FRAGMENT_TOLERANCE = 0.005  # Da a peak's m/z, less its carrier and hydrogen shift, may be from a fragment's mass
@@ -1429,6 +1430,8 @@ def _legacy_guesses(
                 (cosine for _, _, cosine in scored), default=0.0) < POOL_DOC_MATCHED_COSINE} if UNMATCHED_DOCMIX else set()
             pubchem = _pubchem_fingerprinted(spectra, logits, library_keys, matched, spec2mol, unmatched) \
                 if PUBCHEM_FPNET else {}
+            if _V4B_PENDING:  # the v4b engine's lists, waited for only now that the windows need them
+                _V4B_LISTS.update(_v4b_finished(_V4B_PENDING.pop()))
             windows = {molecule_id: _fused_scored(found, fingerprinted.get(molecule_id, []), pubchem.get(molecule_id),
                                                   FRAGMENT_WINDOW,
                                                   UNMATCHED_DOCUMENTED_WEIGHT if molecule_id in unmatched else None,
@@ -3797,6 +3800,12 @@ def _v4b_lists(data_dir: Path, molecules: int | None = None) -> dict[str, list[t
     the GPU free once it ends, and stops itself at ENGINE_V4B_BUDGET: a
     molecule it did not reach, or any failure, leaves main's lists alone.
     """
+    return _v4b_finished(_v4b_started(data_dir, molecules))
+
+
+def _v4b_started(data_dir: Path, molecules: int | None = None) -> tuple:
+    """Starts ENGINE_V4B's runner (as _v4b_lists runs it) in a subprocess and returns at once, with what
+    _v4b_finished reads its lists from"""
     site = ENGINE_V4B_SITE
     site.mkdir(parents=True, exist_ok=True)
     output = site / "lists.parquet"
@@ -3812,13 +3821,23 @@ def _v4b_lists(data_dir: Path, molecules: int | None = None) -> dict[str, list[t
     if molecules is not None:
         command += ["--molecules", str(molecules)]
     _stage(f"Ranking {'every' if molecules is None else molecules} molecule{'' if molecules == 1 else 's'} by the v4b "
-           f"engine, within {ENGINE_V4B_BUDGET:.0f} s")
+           f"engine, within {ENGINE_V4B_BUDGET:.0f} s, beside main's own work until the windows need its lists")
+    log = open(site / "runner.log", "w")
+    return subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, text=True), output, log, time.time()
+
+
+def _v4b_finished(started: tuple) -> dict[str, list[tuple[str, str]]]:
+    """The lists of a v4b runner _v4b_started, once it ends (stopped 1800 s past ENGINE_V4B_BUDGET), read as
+    _v4b_lists returns them"""
+    process, output, log, began = started
     try:
-        run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                             timeout=ENGINE_V4B_BUDGET + 1800)
-        print(run.stdout[-4000:], flush=True)
+        process.wait(timeout=max(1.0, ENGINE_V4B_BUDGET + 1800 - (time.time() - began)))
     except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
         _stage(f"{ENGINE_V4B} outlived its budget by 1800 s and was stopped")
+    log.close()
+    print(Path(log.name).read_text()[-4000:], flush=True)
     if not output.is_file():
         _stage("The v4b engine wrote no lists: main's alone rank every molecule")
         return {}
@@ -3944,9 +3963,9 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     queries = _vectors(pq.read_table(data_dir / "test.parquet", columns=PEAK_COLUMNS))
     console.log(f"Read {len(train):,} train and {len(test):,} test spectra")
     _stage(f"Read {len(train):,} train and {len(test):,} test spectra")
-    if ENGINE_V4B:  # first, while the GPU and most of the memory are free
-        _V4B_LISTS.clear()
-        _V4B_LISTS.update(_v4b_lists(data_dir, ENGINE_V4B_SMOKE if _placeholder(data_dir) else None))
+    if ENGINE_V4B:  # started first, while the GPU and most of the memory are free, and run beside main's own work on
+        _V4B_LISTS.clear()  # the CPU until the windows need its lists (_legacy_guesses waits for it there)
+        _V4B_PENDING.append(_v4b_started(data_dir, ENGINE_V4B_SMOKE if _placeholder(data_dir) else None))
     _prefetched_pool(), _prefetched_pubchem()
     row_vectors = partial(_streamed_vectors, data_dir)
     if EXTERNAL_LIBRARY:  # their spectra join the library, matched as train's are
