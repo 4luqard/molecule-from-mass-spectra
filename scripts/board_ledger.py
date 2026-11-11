@@ -62,20 +62,42 @@ SIMULATED_VERSIONS = {  # rankings without full1 of the versions read with full1
     "sim1w60": {**SIMULATED},
     "a2unmt": {**SIMULATED, **OLD, **UNMATCHED, "UNMATCHED_TIER_WEIGHT": 4.0},
 }
-FOUR = tuple(f"fpnet_fold{fold}.pt" for fold in range(4))
-EXTRA_FOLD = {**SIMULATED, "VALIDATION_ALL_MODELS": True, "FPNET_CHECKPOINTS": FOUR,
-              "FPNET_EXTRA": (("dmitriigluzdov", "casmi26-fold-safe-fpnet", "fpnet_fold4.pt"),)}  # on the panel, which all five held out
-EXTRA_WEIGHTS = {f"xw{round(weight * 100):03d}": {**EXTRA_FOLD, "FPNET_EXTRA_WEIGHT": weight} for weight in (0.0, 0.2, 0.5, 1.0)}  # fold 4
-# in full1's place: a fair reading of how far to weigh an extra FPNet, not of full1's extra data. xw020 is the five's equal mean, a control
-EXTRA_SPLITS = "np|novel|lowdoc|nplow|outside|pother"
 CANDIDATES = {  # never read on the board; verdicts, not tests
     "sim05w60": {**SIMULATED, "SIMULATOR_SCALE": 0.5},  # simulator weight re-judged on the baseline, sim1w60
     "sim2w60": {**SIMULATED, "SIMULATOR_SCALE": 2.0},
     "w80": {**SIMULATED, "FRAGMENT_WINDOW": 80},
     "pd05w60": {**SIMULATED, "POOL_DOCUMENTATION_SCALE": 0.5},
     "pd0w60": {**SIMULATED, "POOL_DOCUMENTATION_SCALE": 0.0},
+    "a5w60": {**SIMULATED, **UNMATCHED, "POOL_NP_UNMATCHED": 1.0, "UNMATCHED_TIER_WEIGHT": 3.99, "UNMATCHED_TIER_OUTSIDE": True,
+              "MATCHED_TIER_OUTSIDE": True, "TIER_NP_PRIOR": 2.0, "SPEC2MOL_TIER": 2.0, "PUBCHEM_FPNET_WEIGHT": 3.99,
+              "PUBCHEM_FPNET_POP": 0.0},  # casmi26-own-a5lam1w60 v1, armed since 4 Nov: the outside interleave on ea67ee0
     "ilv3": {**SIMULATED, "MATCHED_TIER_OUTSIDE": True, "TIER_NP_PRIOR": 2.0, "SPEC2MOL_TIER": 2.0,
              "MATCHED_TIER_WEIGHT": 3.0, "PUBCHEM_FPNET_POP": 0.0},
+}
+FOUR = tuple(f"fpnet_fold{fold}.pt" for fold in range(4))
+EXTRA_FOLD = {**SIMULATED, "VALIDATION_ALL_MODELS": True, "FPNET_CHECKPOINTS": FOUR,
+              "FPNET_EXTRA": (("dmitriigluzdov", "casmi26-fold-safe-fpnet", "fpnet_fold4.pt"),)}  # on the panel, which all five held out
+EXTRA_WEIGHTS = {f"xw{round(weight * 100):03d}": {**EXTRA_FOLD, "FPNET_EXTRA_WEIGHT": weight} for weight in (0.0, 0.2, 0.5, 1.0)}  # fold 4
+# in full1's place: a fair reading of how far to weigh an extra FPNet, not of full1's extra data. xw020 is the five's equal mean, a control
+EXTRA_SPLITS = "np|novel|lowdoc|nplow|outside|pother"
+TWIN = {"NEURAL_TWIN": ("turhantas", "casmi26-neural-twin", "best.pt")}  # scripts/neural_twin.py's model of the neural recipe
+TWINNED = {  # neural changes read through the twin, on the splits it never saw: the recipe, not sanpier's weights
+    "neu05": {**SIMULATED, "NEURAL_ISOMERS": 0.5, **TWIN},  # on the baseline
+    "neub2": {**SIMULATED_VERSIONS["b2on4"], "NEURAL_ISOMERS": 0.5, **TWIN},  # 57965183 read +0.004 with sanpier's model
+    "neuas": {**B0, "NEURAL": True, **TWIN},  # 57909638 read -0.006 with sanpier's model
+}
+TWIN_SPLITS = "np|novel|lowdoc|nplow|outside|pother|dnovel|doutside|drecord|srecord|snovel"  # none of whose molecules it saw
+LEFTOVERS = {  # 4 Nov's experiments, rejected by the old harness or never judged, on sim1w60 with the switch at the value tried
+    "lib15": {**SIMULATED, "POOL_LIBRARY_SCALE": 1.5},  # library weights: a molecule with a strong record loses 0.28 of MRR
+    "conf1": {**SIMULATED, "POOL_CONFIDENT_EXTRA": 1.0},  # the same lead, at cosine 0.7+ alone
+    "npu1": {**SIMULATED, "POOL_NP_UNMATCHED": 1.0},  # natural-product bonus, unmatched molecules
+    "npm1": {**SIMULATED, "POOL_NP_MATCHED": 1.0},  # and matched ones
+    "nodoc1": {**SIMULATED, "POOL_NODOC_WEIGHT": 1.0},  # a second pool list without documentation
+    "tfrag": {**SIMULATED, "TIER_FRAGMENT": 0.7},  # fragments on the tier's best 100
+}
+GATES = {  # 4 Nov's per-molecule gates, which only outside-only tier lists have: against a5w60. Both read flat on replays (docs/own-beams.md)
+    "a5gate": {**CANDIDATES["a5w60"], "S2M_TOP_GATE": 0.03},  # tier first where spec2mol prefers its best, at the replay's best gate
+    "a5margin": {**CANDIDATES["a5w60"], "UNMATCHED_TIER_WEIGHT": 4.0, "PUBCHEM_FPNET_WEIGHT": 2.0, "UNMATCHED_TIER_MARGIN": 0.0},
 }
 COMPOSITION = {  # the lists a composition probe submits: the board reads a class's share times the list's MRR on it
     "probeT": {**SIMULATED, "POOL_ONLY": "library", "DOCUMENTED_WEIGHT": 0.0, "PUBCHEM_FPNET_WEIGHT": 0.0},
@@ -87,7 +109,7 @@ BRACKET = {"b4s": {"FRAGMENT_WINDOW": 40, **STRONG}, "b2on4s": {**SIMULATED_VERS
            "ilv3s": {**CANDIDATES["ilv3"], **STRONG}}
 COMPOSITION_READINGS = {"probeT": 0.152, "probeC": 0.242, "probe1": 0.093}  # 58007076, 58008259, 57966469
 SETTINGS = {**{label: settings for label, _, _, _, settings in VERSIONS + PROBES}, **SIMULATED_VERSIONS, **CANDIDATES,
-            **EXTRA_WEIGHTS, **COMPOSITION, **BRACKET}
+            **TWINNED, **LEFTOVERS, **GATES, **EXTRA_WEIGHTS, **COMPOSITION, **BRACKET}
 
 CHANGES = [  # (candidate, base, board change, its readings), the same full1 lineage on each side, in submission order
     ("b4", "as", +0.014, "57911163 0.332 on 57909048 0.318, no full1"),
@@ -121,20 +143,52 @@ SETTINGS = {label: {**PRE_ILV3, **PRE_MBAND, **settings} for label, settings in 
 
 MASS_BANDS = {"ESI-QFT": [-2.8, 2.83], "ESI-QTOF": [-2.89, 2.77], "ESI-TOF": [-8.04, 2.05], "Flow-injection QqQ/MS": [-2.29, 2.22], "Hybrid FT": [-3.87, 4.01], "Ion Trap": [-21.63, 19.21], "LC-ESI-ITFT": [-2.38, 3.9], "LC-ESI-QFT": [-2.28, 3.74], "LC-ESI-QQ": [-3.86, 2.57], "LC-ESI-QQQ": [-4.6, 2.13], "LC-ESI-QTOF": [-4.26, 4.92], "LC-ESI-TOF": [-12.85, 15.72], "Linear Ion Trap": [-31.6, 17.49], "Maxis II HD Q-TOF Bruker": [-3.26, 4.21], "Orbitrap": [-4.36, 5.03], "QQQ": [-18.7, 13.17], "QTOF": [-13.18, 22.24], "ToF": [-6.93, 3.89], "iontrap": [-3.32, 3.08], "orbitrap": [-3.32, 3.22], "qToF": [-5.31, 5.15], "qTof": [-8.85, 6.71], "qtof": [-2.8, 2.11], "timsTOF": [-5.0, 2.0]}  # each instrument's 5th to 95th percentile of answers' mass error in train, 2 ppm wider, timsTOF the test's (scripts/mass_band.py)
 SETTINGS["mband"] = {**SIMULATED, "MASS_BAND": MASS_BANDS}  # after ilv3 shipped: on its defaults
+SETTINGS["tw10"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "TIER_WINDOW": 10}  # the tier's 10 best into the simulators' window
+SETTINGS["nrr"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "NEURAL": True, **TWIN}  # the neural model by reciprocal rank, via the twin
+SETTINGS["niso"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "NEURAL_ISOMERS": 0.5, **TWIN}  # its scores of a formula's members
+SETTINGS["dump"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "CANDIDATE_DUMP": True}  # the shipped ranking, its candidates kept with their features
+SETTINGS["s2r1k"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "SPEC2MOL_TIER_ROWS": 1000}  # spec2mol rescores the tier's best 1,000, not 300
+SETTINGS["s2r3k"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "SPEC2MOL_TIER_ROWS": 3000}  # and 3,000: the rest are left out of the tier
+SETTINGS["lot1"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "POOL_LOTUS": 0.1}  # LOTUS references in the pool's score
+SETTINGS["lot3"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "POOL_LOTUS": 0.3}
+SETTINGS["dumpw"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "CANDIDATE_DUMP": True, "CANDIDATE_DEPTH": 301}  # with the windows' simulator scores
+SETTINGS["sim04"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "SIMULATOR_SCALE": 0.4}  # the simulators at 0.4 of their weights
+ISOMER_WEIGHTS = (1.1005, 0.6078, 0.4318, 0.1212, 0.7116, -0.0696, 0.3073, 0.1019)  # scripts/isomer_joint.py over four set families
+SETTINGS["iso1"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "ISOMER_COMBINER": ISOMER_WEIGHTS}  # the learned re-rank within formulas
 ISOMER_MODEL = ("turhantas", "casmi26-isomer-ranker", "isomer_ranker.txt")  # scripts/isomer_gbm.py over five set families
 SETTINGS["isor"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "ISOMER_RANKER": ISOMER_MODEL}  # the learned re-rank within formulas
-SETTINGS["sim04"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "SIMULATOR_SCALE": 0.4}  # the simulators at 0.4 of their weights: a test of the stand-ins
-SETTINGS["lot3"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "POOL_LOTUS": 0.3}  # LOTUS references in the pool's score
-EXTLIB = (("takumuhata", "casmi26-extlib"),)  # 192,123 public Orbitrap spectra outside train (main.EXTERNAL_LIBRARY)
-CONFLICTS = ("turhantas", "casmi26-external-conflicts", "external_conflicts.parquet")  # 136 copies of train under another structure
-SETTINGS["ext5"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "POOL_LOTUS": 0.3, "EXTERNAL_LIBRARY": EXTLIB, "EXTERNAL_PPM": 20.0,
-                    "EXTERNAL_CONFLICTS": CONFLICTS, "EXTERNAL_FIRST": 0.9}  # an external-only match of cosine 0.9+ leads
 
 SETTINGS = {label: {**PRE_ISOR, **settings} for label, settings in SETTINGS.items()}  # read without the ranker, but its own;
 # a label added after the ranker shipped goes after this line and stands on the new defaults
+SETTINGS["dumpf"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "ISOMER_RANKER": None, "CANDIDATE_DUMP": True, "CANDIDATE_DEPTH": 302}  # windows with fragment scores
+EXTLIB = (("takumuhata", "casmi26-extlib"),)  # 200,724 public Orbitrap spectra outside train (main.EXTERNAL_LIBRARY)
+SETTINGS["ext1"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "ISOMER_RANKER": None, "EXTERNAL_LIBRARY": EXTLIB,
+                   "EXTERNAL_PPM": None, "EXTERNAL_SEPARATE": False}  # their spectra in the library, every one, as first read
+CONFLICTS = ("turhantas", "casmi26-external-conflicts", "external_conflicts.parquet")  # 136 copies of train under another structure
+SETTINGS["ext2"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "ISOMER_RANKER": None, "EXTERNAL_LIBRARY": EXTLIB, "EXTERNAL_PPM": 20.0,
+                   "EXTERNAL_CONFLICTS": CONFLICTS, "EXTERNAL_HELD": True, "EXTERNAL_SEPARATE": False}  # the same, less
+# records whose precursor or copy
+# contradicts their label; its structures read as held, as it was first read
+SETTINGS["ext3"] = {**SETTINGS["ext2"], "EXTERNAL_HELD": False}  # its spectra only add matches: no penalty reads them as held
 
 SETTINGS = {label: {**PRE_LOT, **settings} for label, settings in SETTINGS.items()}  # read without the LOTUS prior, but its own;
-# a label added after it shipped goes after this line and stands on the new defaults
+# a label added after it shipped (9 Nov, 58164739) goes after this line and stands on the new defaults
+EXTERNAL = {"EXTERNAL_LIBRARY": EXTLIB, "EXTERNAL_PPM": 20.0, "EXTERNAL_CONFLICTS": CONFLICTS, "EXTERNAL_HELD": False}
+SETTINGS["ext4"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, **EXTERNAL, "EXTERNAL_FIRST": 0.8}  # on lot3: an external-only
+# match of cosine 0.8 or more leads the guesses
+SETTINGS["ext5"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, **EXTERNAL, "EXTERNAL_FIRST": 0.9}  # and of 0.9 or more
+SETTINGS["ext6"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, **EXTERNAL, "EXTERNAL_FIRST": 0.9, "EXTERNAL_OVER_TRAIN": 0.0}  # and
+# only where it beats the molecule's best train match
 
 SETTINGS = {label: {**PRE_EXT, **settings} for label, settings in SETTINGS.items()}  # read without external spectra, but its own;
-# a label added after they shipped goes after this line and stands on the new defaults
+# a label added after they shipped (9 Nov, 58173536) goes after this line and stands on the new defaults
+SETTINGS["pcp"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "PUBCHEM_PROMOTE": (6.0, 5.0)}  # on ext5: the public base's PubChem rank-1 promotion
+SETTINGS["xbp"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "PUBCHEM_PROMOTE": (6.0, 5.0)}  # pcp on main, read on xout and xpool
+SETTINGS["rowdump"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "CANDIDATE_DUMP": True, "VALIDATION_PROCESSES": 1}  # rows for a learned pool score, on main
+SETTINGS["pr2"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "POOL_RANKER2": ("turhantas", "casmi26-pool-ranker2", "pool_ranker_nodoc.txt")}  # on main: the pool scored by a ranker learned on rows of our own
+RANKER2 = ("turhantas", "casmi26-pool-ranker2", "pool_ranker_nodoc.txt")
+SETTINGS["pr2b05"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "POOL_RANKER2": RANKER2, "POOL_RANKER2_BLEND": 0.5}  # its score beside main's
+SETTINGS["pr2b10"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "POOL_RANKER2": RANKER2, "POOL_RANKER2_BLEND": 1.0}
+RANKER3 = ("turhantas", "casmi26-pool-ranker2", "pool_ranker_terms.txt")  # learn_pool2.py --terms, without documentation
+SETTINGS["pr3"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "POOL_RANKER2": RANKER3}  # it alone scores the pool
+SETTINGS["pr3b05"] = {**SIMULATED, "MASS_BAND": MASS_BANDS, "POOL_RANKER2": RANKER3, "POOL_RANKER2_BLEND": 0.5}  # beside main's score

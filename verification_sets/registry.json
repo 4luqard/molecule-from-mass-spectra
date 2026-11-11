@@ -61,7 +61,8 @@
         "moutside"
       ],
       "natural": [
-        "xnovel"
+        "xnovel",
+        "xonovel"
       ]
     }
   },
@@ -259,6 +260,20 @@
         "xpnovel": "novel"
       },
       "about": "natural products of the pool no network saw: public spectra (takumuhata/casmi26-extlib, mostly Orbitrap) of 894 structures the v2 pool holds (all COCONUT's) and train does not, by InChIKey14 or the metric's key (scripts/natural_pool.py), none in MassSpecGym (9 left out), so fair to v4b's networks, full1, Engine 2's FP models, sanpier's model, the fold-safe FPNets and the simulators alike: the test's pool class by definition, read from other instruments. The engines rank them in validation (registered 'engines'); the external lead is off for them, their own spectra being the external library's. Documentation 132/238/289/235 by the population's bins, median mass 286"
+    },
+    "xout": {
+      "file": "natural_outside.parquet",
+      "dataset": "turhantas/casmi26-natural-outside",
+      "spectra": 16,
+      "engines": true,
+      "settings": {
+        "VALIDATION_ALL_MODELS": true,
+        "EXTERNAL_FIRST": null
+      },
+      "splits": {
+        "xonovel": "novel"
+      },
+      "about": "PubChem-only molecules no network saw: public spectra (takumuhata/casmi26-extlib, Orbitrap) of 1,188 structures outside train and the v2 pool by InChIKey14 and the metric's key, in PubChem (scripts/natural_outside.py; drawn by hash from 40,000 such structures, of which 3,228 PubChem holds by key), none in MassSpecGym. Not natural products (none carries PubChem's np bits), documented 793/218/151/26 over the population's bins, close to the test's low documentation; the external lead off, its spectra being the external library's own; blind to the simulators (no collision energy)"
     }
   },
   "revisions": [
