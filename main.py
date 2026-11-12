@@ -478,6 +478,9 @@ ENGINE_V4B_TIER = 50  # best structures of each molecule's PubChem tier (_tier_g
 # own 0.708), so a molecule takes the second run's list only where ENGINE_V4B_TIER_GATE says PubChem's best stands out
 ENGINE_V4B_TIER_GATE = 4.0  # the second run's best PubChem score over its best pool score (its "gap") from which a
 # molecule's v4b list is that run's: at 4, xout +0.122 and xpool -0.007 on v4b's own list (open for 35% and 2%)
+ENGINE_V4B_TIER_WEIGHT: float | None = 6.0  # v4b's list's weight in the fusion for a molecule whose gate opened, in
+# place of ENGINE_V4B_WEIGHT: v4b's pick of PubChem's structures is the answer more often than the tier's FPNet order
+# (on xout's probe molecules through main's fusion: 4 +0.013, 6 +0.023 over 2.4, xpool flat); None keeps 2.4
 ENGINE_V4B_RANK2 = True  # the v4b list's first structure moves to rank 2 of a molecule's final guesses unless it
 # holds rank 1 already (by metric identity), as the public lineage places its second engine's leader (antriksharya's
 # rank-2 insert, read 0.443 there): a second opinion's best guess is never lower than second
@@ -1461,7 +1464,10 @@ def _legacy_guesses(
                                                   FRAGMENT_WINDOW,
                                                   UNMATCHED_DOCUMENTED_WEIGHT if molecule_id in unmatched else None,
                                                   UNMATCHED_TIER_WEIGHT if molecule_id in unmatched
-                                                  else MATCHED_TIER_WEIGHT, _V4B_LISTS.get(str(molecule_id)))
+                                                  else MATCHED_TIER_WEIGHT, _V4B_LISTS.get(str(molecule_id)),
+                                                  ENGINE_V4B_TIER_WEIGHT if ENGINE_V4B_TIER_WEIGHT is not None
+                                                  and _V4B_GAPS.get(str(molecule_id), float("-inf"))
+                                                  >= ENGINE_V4B_TIER_GATE else None)
                        for molecule_id, found in documented.items()}
             simulated = _simulated(windows, peaks) if SIMULATORS else {}
             documented = {molecule_id: _fragment_reranked(window, measured.get(molecule_id, []),
@@ -3312,13 +3318,16 @@ def _fused(documented: list[tuple[str, str]], fingerprinted: list[tuple[str, str
 def _fused_scored(documented: list[tuple[str, str]], fingerprinted: list[tuple[str, str]],
                   pubchem: list[tuple[str, str]] | None = None, depth: int = TOP_K,
                   documented_weight: float | None = None, tier_weight: float | None = None,
-                  engine: list[tuple[str, str]] | None = None) -> list[tuple[str, str, float]]:
-    """_fused's guesses with their fused scores, the best `depth`; ENGINE_V4B's `engine` list a fourth"""
+                  engine: list[tuple[str, str]] | None = None,
+                  engine_weight: float | None = None) -> list[tuple[str, str, float]]:
+    """_fused's guesses with their fused scores, the best `depth`; ENGINE_V4B's `engine` list a fourth, at
+    `engine_weight` (ENGINE_V4B_WEIGHT when None)"""
     scores, smiles = {}, {}
     documented_weight = DOCUMENTED_WEIGHT if documented_weight is None else documented_weight
     tier_weight = PUBCHEM_FPNET_WEIGHT if tier_weight is None else tier_weight
     for weight, guesses in ((documented_weight, documented), (FPNET_WEIGHT, fingerprinted),
-                            (tier_weight, pubchem or []), (ENGINE_V4B_WEIGHT if engine else 0.0, engine or [])):
+                            (tier_weight, pubchem or []), ((ENGINE_V4B_WEIGHT if engine_weight is None else engine_weight) if engine else 0.0,
+                             engine or [])):
         if POOL_ONLY and not weight:  # a composition probe's list holds its one kind of structure, nothing to fill it
             continue
         for rank, (text, key) in enumerate(guesses, 1):
