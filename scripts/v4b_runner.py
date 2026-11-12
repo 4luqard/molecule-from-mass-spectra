@@ -17,6 +17,12 @@ Usage: python3 v4b_runner.py --spectra SPECTRA.parquet --train TRAIN.parquet --m
                              --fpnet FPNET_FULL1.pt --prior PRIOR_DIR --out LISTS.parquet [--work DIR] [--device cuda]
                              [--budget SECONDS] [--depth 60] [--popularity 0.15] [--molecules N]
 Writes LISTS.parquet (molecule_id, rank, smiles, key, score, generated, lib_max) and LISTS.json (a summary).
+
+--extra EXTRA.parquet (molecule_id, smiles) adds those structures to each molecule's candidates beside the pool's and
+the derived ones, as the engine builds a derived structure's evidence but flagged as not derived (is_gen 0), so the
+ranker scores them as it scores the pool's; --all writes every candidate (not --depth's best) with its "extra" flag and
+its fz, fr_int and ap features, and no popularity re-rank. With --extra and without --all, each row also carries its
+"extra" flag and its molecule's "gap": the ranker's best score among the added structures less its best among the rest.
 """
 import argparse
 import json
@@ -65,6 +71,8 @@ def main() -> int:
     parser.add_argument("--depth", type=int, default=60, help="structures kept per molecule")
     parser.add_argument("--popularity", type=float, default=0.15, help="weight of a pool structure's documentation")
     parser.add_argument("--molecules", type=int, default=None, help="read only the first N molecules")
+    parser.add_argument("--extra", type=Path, default=None, help="structures to add to each molecule's candidates")
+    parser.add_argument("--all", action="store_true", help="write every candidate with a few features")
     args = parser.parse_args()
 
     os.environ.setdefault("NUMBA_CACHE_DIR", str(args.work / "numba-cache"))  # the dataset's directory is read-only
@@ -99,6 +107,46 @@ def main() -> int:
     train_fp = np.load(args.work / "train_fp_sel.npy")
     bank = fpnet.ModelBank([str(args.fpnet)], device=device)
     engine = Engine(library, pool, train_fp, EngineCfg(generate=True), bank)
+    extra_now = []  # the structures --extra adds to the molecule being read
+    if args.extra is not None:
+        from casmi import frag as fragmod
+        from casmi.engine import Cands
+        built = Engine.candidates
+
+        def with_extra(self, target, drop_pid=-1, generated=None):
+            found = built(self, target, drop_pid, generated)
+            known, rows = set(found.key), []
+            for smiles in extra_now:
+                std = chem.standardize_smiles(smiles)
+                key = chem.score_key(std) if std is not None else None
+                props = chem.mol_props(std) if key is not None and key not in known else None
+                fp = chem.raw_fingerprint(std) if props is not None else None
+                if fp is None:
+                    continue
+                known.add(key)
+                rows.append(dict(smiles=std, key=key, formula=props[0], mass=props[1], n_heavy=props[2],
+                                 fp=fp[self.pool.bits].astype(np.float32), frags=fragmod.fragments_for_smiles(std)))
+            if not rows:
+                return found
+            n = len(rows)
+            zeros = np.zeros(n, np.float32)
+            return Cands(pid=np.concatenate([found.pid, np.full(n, -1)]).astype(np.int64),
+                         key=list(found.key) + [r["key"] for r in rows],
+                         smiles=list(found.smiles) + [r["smiles"] for r in rows],
+                         formula=list(found.formula) + [r["formula"] for r in rows],
+                         mass=np.concatenate([found.mass, [r["mass"] for r in rows]]).astype(np.float64),
+                         n_heavy=np.concatenate([found.n_heavy, [r["n_heavy"] for r in rows]]).astype(np.int32),
+                         train_sid=np.concatenate([found.train_sid, np.full(n, -1)]).astype(np.int64),
+                         fp=np.concatenate([found.fp.reshape(len(found.pid), -1), np.stack([r["fp"] for r in rows])]),
+                         frags=list(found.frags) + [r["frags"] for r in rows],
+                         is_gen=np.concatenate([found.is_gen, zeros]).astype(np.float32),
+                         gen_sim=np.concatenate([found.gen_sim, zeros]).astype(np.float32),
+                         gen_steps=np.concatenate([found.gen_steps, zeros]).astype(np.float32),
+                         gen_tan=np.concatenate([found.gen_tan, zeros]).astype(np.float32))
+
+        Engine.candidates = with_extra
+        extra_of = {str(m): g["smiles"].astype(str).tolist() for m, g in pd.read_parquet(args.extra).groupby("molecule_id")}
+        log(f"extra structures for {len(extra_of)} molecules")
     families = v1engine.V1FE(engine, [str(args.models / model["file"]) for model in manifest["fe_models"]],
                              manifest["families"], device=device)
     if "derivation" in manifest["families"]:
@@ -131,6 +179,8 @@ def main() -> int:
         if not len(masses):
             continue
         try:
+            if args.extra is not None:
+                extra_now[:] = extra_of.get(str(molecule_id), [])
             candidates, x, f, names, info = families.run(spectra_of(group), float(np.median(masses)))
             read += 1
             if not len(candidates.pid):
@@ -142,6 +192,23 @@ def main() -> int:
             features = np.ascontiguousarray(np.concatenate([x, f], 1)[:, [position[name] for name in ranker_features]],
                                             dtype=np.float32)
             score = np.mean([booster.predict(features, num_threads=4) for booster in boosters], axis=0)
+            extra_keys = set()
+            for smiles in extra_now:
+                std = chem.standardize_smiles(smiles)
+                key = chem.score_key(std) if std is not None else None
+                if key is not None:
+                    extra_keys.add(key)
+            added = np.array([key in extra_keys for key in candidates.key], bool)
+            gap = float(score[added].max() - score[~added].max()) if added.any() and (~added).any() else \
+                (float("inf") if added.any() else float("-inf"))  # the added structures' best over the rest's
+            if args.all:
+                both = np.concatenate([x, f], 1)
+                for index in range(len(candidates.pid)):
+                    rows.append((str(molecule_id), 0, candidates.smiles[index], candidates.key[index],
+                                 float(score[index]), bool(candidates.pid[index] < 0), float(info.get("lib_max", 0.0)),
+                                 candidates.key[index] in extra_keys, float(both[index, position["fz"]]),
+                                 float(both[index, position["fr_int"]]), float(both[index, position["ap"]])))
+                continue
             kept, seen = [], set()
             for index in np.argsort(-score, kind="stable"):
                 key = candidates.key[index]
@@ -166,13 +233,16 @@ def main() -> int:
             lib_max = float(info.get("lib_max", 0.0))
             for rank, (index, value) in enumerate(zip(ordered, final), 1):
                 rows.append((str(molecule_id), rank, candidates.smiles[index], candidates.key[index], float(value),
-                             bool(candidates.pid[index] < 0), lib_max))
+                             bool(candidates.pid[index] < 0), lib_max)
+                            + ((bool(added[index]), gap) if args.extra is not None else ()))
         except Exception as error:  # a molecule the engine cannot read keeps main's list alone
             errors += 1
             log(f"{molecule_id}: {type(error).__name__}: {error}")
         if number % 25 == 0 or number == len(molecules):
             log(f"{number}/{len(molecules)} molecules")
-    frame = pd.DataFrame(rows, columns=["molecule_id", "rank", "smiles", "key", "score", "generated", "lib_max"])
+    columns = ["molecule_id", "rank", "smiles", "key", "score", "generated", "lib_max"]
+    frame = pd.DataFrame(rows, columns=columns + (["extra", "fz", "fr_int", "ap"] if args.all else
+                                                  ["extra", "gap"] if args.extra is not None else []))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     frame.to_parquet(args.out, index=False)
     summary = {"molecules": len(molecules), "read": read, "listed": int(frame["molecule_id"].nunique()),
