@@ -126,3 +126,13 @@ def test_a_molecule_takes_the_tier_runs_list_where_its_gap_stands_out(tmp_path, 
     lists = main._v4b_finished(main._v4b_started(tmp_path, None, tmp_path / "tier.parquet", "tier_lists.parquet"))
     assert lists == {"m1": [("P", "KP")], "m2": [("Q", "KQ")]} and main._V4B_GAPS == {"m1": 5.0, "m2": 1.0}
     assert (tmp_path / "v4b" / "tier_lists.parquet").is_file()
+
+
+def test_a_molecule_whose_gate_opened_weighs_v4bs_list_more(monkeypatch):
+    monkeypatch.setattr(main, "FPNET_WEIGHT", 4.0)
+    monkeypatch.setattr(main, "FPNET_OFFSET", 3)
+    monkeypatch.setattr(main, "ENGINE_V4B_WEIGHT", 2.4)
+    plain = main._fused_scored([], [("A", "KA")], engine=[("B", "KB")])
+    lifted = main._fused_scored([], [("A", "KA")], engine=[("B", "KB")], engine_weight=6.0)
+    assert [key for _, key, _ in plain] == ["KA", "KB"]  # A 4/4, B 2.4/4
+    assert [key for _, key, _ in lifted] == ["KB", "KA"]  # B 6/4 over A 4/4
