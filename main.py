@@ -471,11 +471,21 @@ ENGINE_V4B_DEPTH = 60  # structures of its list per molecule, as its authors kee
 ENGINE_V4B_BUDGET = 5400.0  # seconds the runner may take, after which it reads no further molecule
 ENGINE_V4B_SMOKE = 16  # molecules it ranks when the test is the visible placeholder, so that a commit run ends in minutes
 ENGINE_V4B_SITE = Path("/tmp/v4b")  # where the runner keeps its work and writes its lists
+ENGINE_V4B_TIER = 50  # best structures of each molecule's PubChem tier (_tier_guesses' order) a second v4b run scores
+# beside the pool's (the runner's --extra, as structures not derived), once the tier is built; 0 runs no second run.
+# Given PubChem's structures, v4b finds a PubChem-only answer far more often than main (xout, scripts/v4b_tier_probe.py:
+# MRR 0.257 against main's 0.067) but hands a third of the pool's molecules to PubChem decoys (xpool 0.527 against its
+# own 0.708), so a molecule takes the second run's list only where ENGINE_V4B_TIER_GATE says PubChem's best stands out
+ENGINE_V4B_TIER_GATE = 4.0  # the second run's best PubChem score over its best pool score (its "gap") from which a
+# molecule's v4b list is that run's: at 4, xout +0.122 and xpool -0.007 on v4b's own list (open for 35% and 2%)
 ENGINE_V4B_RANK2 = True  # the v4b list's first structure moves to rank 2 of a molecule's final guesses unless it
 # holds rank 1 already (by metric identity), as the public lineage places its second engine's leader (antriksharya's
 # rank-2 insert, read 0.443 there): a second opinion's best guess is never lower than second
 _V4B_LISTS: dict[str, list[tuple[str, str]]] = {}  # each test molecule's v4b list as (SMILES, key), best first
 _V4B_PENDING: list = []  # a v4b runner _submit started and _legacy_guesses has not yet waited for
+_V4B_LATER: list = []  # (data_dir, molecules) of the second v4b run _legacy_guesses starts once the tier is built
+_TIER_DEEP: dict[str, list[tuple[str, str]]] = {}  # each molecule's best ENGINE_V4B_TIER tier structures, for v4b
+_V4B_GAPS: dict[str, float] = {}  # the second v4b run's gap per molecule
 PLACEHOLDER = "654e030e4173780e945252b4a5adf70b"  # md5 of the visible placeholder test's sorted spectrum ids
 FRAGMENT_SPECTRA = 8  # most spectra of a molecule its fragment scores are the mean over
 FRAGMENT_TOLERANCE = 0.005  # Da a peak's m/z, less its carrier and hydrogen shift, may be from a fragment's mass
@@ -1437,6 +1447,16 @@ def _legacy_guesses(
                 if PUBCHEM_FPNET else {}
             if _V4B_PENDING:  # the v4b engine's lists, waited for only now that the windows need them
                 _V4B_LISTS.update(_v4b_finished(_V4B_PENDING.pop()))
+            if _V4B_LATER:  # the second run, the tier's structures beside the pool's; its list where its gap stands out
+                data_dir_, molecules_ = _V4B_LATER.pop()
+                extra = _v4b_extra()
+                if extra is not None:
+                    tiered = _v4b_finished(_v4b_started(data_dir_, molecules_, extra, "tier_lists.parquet"))
+                    taken = [molecule_id for molecule_id, found in tiered.items()
+                             if _V4B_GAPS.get(molecule_id, float("-inf")) >= ENGINE_V4B_TIER_GATE and found]
+                    _V4B_LISTS.update({molecule_id: tiered[molecule_id] for molecule_id in taken})
+                    _stage(f"The v4b run with the tier's structures gives the list of {len(taken):,} molecules "
+                           f"(gap {ENGINE_V4B_TIER_GATE:g} or more)")
             windows = {molecule_id: _fused_scored(found, fingerprinted.get(molecule_id, []), pubchem.get(molecule_id),
                                                   FRAGMENT_WINDOW,
                                                   UNMATCHED_DOCUMENTED_WEIGHT if molecule_id in unmatched else None,
@@ -3240,6 +3260,9 @@ def _tier_guesses(molecule_id: str, start: int, stop: int, packed: np.ndarray, v
         CANDIDATES.extend({"split": _CANDIDATE_SPLIT, "molecule_id": molecule_id, "source": "pubchem_fp",
                            "key": keys[row].decode(), "fz": float(fz[row]), "cited": float(cited[row]),
                            "natural": bool(natural[row]), "seen": bool(seen[row])} for row in rows[:CANDIDATE_DEPTH])
+    if ENGINE_V4B_TIER:
+        _TIER_DEEP[str(molecule_id)] = [(text[offsets[row] - offsets[0]:offsets[row + 1] - offsets[0]].decode(),
+                                         keys[row].decode()) for row in rows[:ENGINE_V4B_TIER]]
     return [(text[offsets[row] - offsets[0]:offsets[row + 1] - offsets[0]].decode(), keys[row].decode())
             for row in rows[:TOP_K]]
 
@@ -3851,12 +3874,26 @@ def _v4b_lists(data_dir: Path, molecules: int | None = None) -> dict[str, list[t
     return _v4b_finished(_v4b_started(data_dir, molecules))
 
 
-def _v4b_started(data_dir: Path, molecules: int | None = None) -> tuple:
+def _v4b_extra() -> Path | None:
+    """_TIER_DEEP's structures written as the runner's --extra file (molecule_id, smiles), None when there are none"""
+    rows = [(molecule_id, smiles) for molecule_id, found in _TIER_DEEP.items() for smiles, _ in found]
+    if not rows:
+        return None
+    ENGINE_V4B_SITE.mkdir(parents=True, exist_ok=True)
+    path = ENGINE_V4B_SITE / "tier.parquet"
+    pd.DataFrame(rows, columns=["molecule_id", "smiles"]).to_parquet(path, index=False)
+    _stage(f"Gave the v4b engine {len(rows):,} PubChem tier structures of {len(_TIER_DEEP):,} molecules to score")
+    return path
+
+
+def _v4b_started(data_dir: Path, molecules: int | None = None, extra: Path | None = None,
+                 name: str = "lists.parquet") -> tuple:
     """Starts ENGINE_V4B's runner (as _v4b_lists runs it) in a subprocess and returns at once, with what
-    _v4b_finished reads its lists from"""
+    _v4b_finished reads its lists from; `extra` (molecule_id, smiles) adds structures to its candidates, and its lists
+    are then written as `name` beside the first run's, the library cache of its work shared"""
     site = ENGINE_V4B_SITE
     site.mkdir(parents=True, exist_ok=True)
-    output = site / "lists.parquet"
+    output = site / name
     output.unlink(missing_ok=True)
     import torch
     full1 = next(extra for extra in FPNET_EXTRA if extra[2] == "fpnet_full1.pt")
@@ -3868,9 +3905,12 @@ def _v4b_started(data_dir: Path, molecules: int | None = None) -> tuple:
                "--budget", str(ENGINE_V4B_BUDGET), "--device", "cuda" if torch.cuda.is_available() else "cpu"]
     if molecules is not None:
         command += ["--molecules", str(molecules)]
+    if extra is not None:
+        command += ["--extra", str(extra)]
     _stage(f"Ranking {'every' if molecules is None else molecules} molecule{'' if molecules == 1 else 's'} by the v4b "
-           f"engine, within {ENGINE_V4B_BUDGET:.0f} s, beside main's own work until the windows need its lists")
-    log = open(site / "runner.log", "w")
+           f"engine, within {ENGINE_V4B_BUDGET:.0f} s, " + ("the tier's structures beside the pool's" if extra is not None
+                                                            else "beside main's own work until the windows need its lists"))
+    log = open(site / (name.replace(".parquet", "") + ".log"), "w")
     return subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, text=True), output, log, time.time()
 
 
@@ -3890,6 +3930,8 @@ def _v4b_finished(started: tuple) -> dict[str, list[tuple[str, str]]]:
         _stage("The v4b engine wrote no lists: main's alone rank every molecule")
         return {}
     frame = pd.read_parquet(output).sort_values(["molecule_id", "rank"], kind="stable")
+    if "gap" in frame:  # a run with structures added: each molecule's gap, for ENGINE_V4B_TIER_GATE
+        _V4B_GAPS.update(frame.groupby("molecule_id")["gap"].first().rename(index=str).to_dict())
     lists = {str(molecule_id): list(zip(group["smiles"].astype(str), group["key"].astype(str)))
              for molecule_id, group in frame.groupby("molecule_id", sort=False)}
     summary = output.with_suffix(".json")
@@ -4014,6 +4056,10 @@ def _submit(data_dir: Path, train: pd.DataFrame) -> None:
     if ENGINE_V4B:  # started first, while the GPU and most of the memory are free, and run beside main's own work on
         _V4B_LISTS.clear()  # the CPU until the windows need its lists (_legacy_guesses waits for it there)
         _V4B_PENDING.append(_v4b_started(data_dir, ENGINE_V4B_SMOKE if _placeholder(data_dir) else None))
+        _TIER_DEEP.clear()
+        _V4B_GAPS.clear()
+        if ENGINE_V4B_TIER:  # and a second run with the tier's structures, once _legacy_guesses has built the tier
+            _V4B_LATER.append((data_dir, ENGINE_V4B_SMOKE if _placeholder(data_dir) else None))
     _prefetched_pool(), _prefetched_pubchem()
     row_vectors = partial(_streamed_vectors, data_dir)
     if EXTERNAL_LIBRARY:  # their spectra join the library, matched as train's are

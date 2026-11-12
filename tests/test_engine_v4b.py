@@ -80,3 +80,49 @@ def test_the_v4b_runner_runs_beside_main_until_its_lists_are_needed(tmp_path, mo
     started = main._v4b_started(tmp_path)
     order.append("main's own work")
     assert main._v4b_finished(started) == {"m1": [("X", "KX")]} and order == ["started", "main's own work"]
+
+
+def test_the_tiers_structures_are_written_for_the_runner(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
+    monkeypatch.setattr(main, "_TIER_DEEP", {"m1": [("A", "KA"), ("B", "KB")], "m2": [("C", "KC")]})
+    written = pd.read_parquet(main._v4b_extra())
+    assert written.values.tolist() == [["m1", "A"], ["m1", "B"], ["m2", "C"]]
+    monkeypatch.setattr(main, "_TIER_DEEP", {})
+    assert main._v4b_extra() is None
+
+
+def test_the_runner_is_given_the_tiers_structures(tmp_path, monkeypatch):
+    seen = {}
+
+    def run(command):
+        seen["extra"] = command[command.index("--extra") + 1] if "--extra" in command else None
+        return 1
+
+    monkeypatch.setattr(main.subprocess, "Popen", lambda command, **options: _Ran(command, run, **options))
+    monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
+    monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
+    monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
+    monkeypatch.setattr(main, "ENGINE_V4B", "scripts/v4b_runner.py")
+    main._v4b_finished(main._v4b_started(tmp_path, None, tmp_path / "tier.parquet"))
+    assert seen["extra"] == str(tmp_path / "tier.parquet")
+    main._v4b_finished(main._v4b_started(tmp_path))
+    assert seen["extra"] is None
+
+
+def test_a_molecule_takes_the_tier_runs_list_where_its_gap_stands_out(tmp_path, monkeypatch):
+    def run(command):
+        out = command[command.index("--out") + 1]
+        pd.DataFrame({"molecule_id": ["m1", "m2"], "rank": [1, 1], "smiles": ["P", "Q"], "key": ["KP", "KQ"],
+                      "score": [1.0, 1.0], "generated": [True, True], "lib_max": [0.0, 0.0], "extra": [True, True],
+                      "gap": [5.0, 1.0]}).to_parquet(out)
+        return 0
+
+    monkeypatch.setattr(main.subprocess, "Popen", lambda command, **options: _Ran(command, run, **options))
+    monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
+    monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
+    monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
+    monkeypatch.setattr(main, "ENGINE_V4B", "scripts/v4b_runner.py")
+    monkeypatch.setattr(main, "_V4B_GAPS", {})
+    lists = main._v4b_finished(main._v4b_started(tmp_path, None, tmp_path / "tier.parquet", "tier_lists.parquet"))
+    assert lists == {"m1": [("P", "KP")], "m2": [("Q", "KQ")]} and main._V4B_GAPS == {"m1": 5.0, "m2": 1.0}
+    assert (tmp_path / "v4b" / "tier_lists.parquet").is_file()
