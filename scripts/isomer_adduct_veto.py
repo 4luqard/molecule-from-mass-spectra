@@ -61,7 +61,10 @@ RULES = {  # name: (trigger on a molecule's adduct set, the group, whether membe
     "A3": (lambda a: "[M-2H2O+H]+" in a, "two_leaving_oh", True),
     "A4": (lambda a: bool(a & CATIONS) and "[M+H]+" not in a, "basic_n", False),
     "A5": (lambda a: bool(a & ANIONS) and "[M-H]-" not in a, "strong_acid", False),
+    "A1t": (lambda a: "[M-H]-" in a or "[M-H2O-H]-" in a, "acid_h_tautomer", True),
 }
+_dicarbonyl_ch = Chem.MolFromSmarts("[CX4;H1,H2]([CX3]=[OX1])[CX3]=[OX1]")
+_tautomers = None
 PRECISION_LIBRARIES = {"enveda-180": 40000, "enveda-np-examples": None, "gnps": 15000, "riken": 15000,
                        "massbank": 10000, "mona": 10000, "msdial": 10000, "pluskal_ms2": 10000}
 _patterns = {name: [Chem.MolFromSmarts(s) for s in smarts] for name, (smarts, _) in GROUPS.items()}
@@ -80,7 +83,24 @@ def holds(smiles: str):
     for name, (_, needed) in GROUPS.items():
         atoms = {match[0] for pattern in _patterns[name] for match in molecule.GetSubstructMatches(pattern)}
         out[name] = len(atoms) >= needed
+    out["acid_h_tautomer"] = out["acid_h"] or molecule.HasSubstructMatch(_dicarbonyl_ch) or tautomer_acid_h(molecule)
     return out
+
+
+def tautomer_acid_h(molecule) -> bool:
+    """Whether any of RDKit's tautomers of the structure holds an acidic hydrogen (A1's group)"""
+    global _tautomers
+    if _tautomers is None:
+        from rdkit.Chem.MolStandardize import rdMolStandardize
+        _tautomers = rdMolStandardize.TautomerEnumerator()
+        _tautomers.SetMaxTautomers(64)
+    try:
+        for tautomer in _tautomers.Enumerate(molecule):
+            if any(tautomer.HasSubstructMatch(p) for p in _patterns["acid_h"]):
+                return True
+    except (ValueError, RuntimeError):
+        return False
+    return False
 
 
 def holds_many(smiles: list) -> dict:
@@ -159,7 +179,7 @@ def evaluate(meta: pd.DataFrame, name: str, splits: list, panel: bool, report: d
     keys = tax.keyed(needed)
     found = holds_many(needed)
     stamp(f"{name}: {len(plans)} windows, {len(found):,} structures read")
-    summary = {}
+    summary, lost = {}, {}
     for split in splits:
         summary[split] = {}
         for rule, (trigger, group, wanted) in RULES.items():
@@ -188,11 +208,18 @@ def evaluate(meta: pd.DataFrame, name: str, splits: list, panel: bool, report: d
                 changes.append(rules.outcome(rules.demote(order, mates, demoted), is_answer)
                                - rules.outcome(order, is_answer))
             changes = np.array(changes) if changes else np.zeros(1)
+            if rule in ("A1", "A1t"):  # the answers the rule loses, for the diagnosis
+                for split_of, key, answer, rows in plans:
+                    if split_of == split and trigger(sets.get(key, set())) and found.get(answer) is not None \
+                            and found[answer][group] != wanted:
+                        lost.setdefault(rule, {}).setdefault(key, {"smiles": answer, "adducts": sorted(sets.get(key, set()))})
             summary[split][rule] = {"fires": fires, "splits_members": splits_members, "answer_kept": kept,
                                     "mrr_change": round(float(changes.mean()), 4), "up": int((changes > 1e-9).sum()),
                                     "down": int((changes < -1e-9).sum())}
         stamp(f"{name} {split}: {json.dumps(summary[split])}")
     report[name] = summary
+    report[f"{name} answers lost"] = lost
+    stamp(f"{name} answers each rule loses: {json.dumps(lost)}")
 
 
 def main() -> int:
