@@ -437,6 +437,11 @@ ISOMER_VETOES = True  # the formula re-rank moves below its other members the on
 ISOMER_VETO_METHYL = 0.5  # relative intensity of the precursor's methyl-radical loss from which that rule fires
 ISOMER_VETO_Y0 = 0.05  # relative intensity of a flavonol glycoside's Y0- from which the radical-aglycone rule reads
 ISOMER_VETO_TOLERANCE = (0.004, 12.0)  # Da and ppm, the larger, a peak may be from its rule's m/z, as they were read
+ISOMER_VETO_ADDUCTS = True  # the formula re-rank moves below its other members those holding a strong acid when the
+# molecule shows a formate or chloride adduct and no [M-H]- (docs/isomer-spectral-veto.md, A5: precision 0.995 on
+# enveda-180, 13 molecules up and none down over the seven validation splits)
+NEIGHBOUR_YIELDS = True  # test molecules leading a formula with the same structure: all but the most confident move
+# it below their formula's other members (docs/isomer-spectral-veto.md, U1: 6 up, none down over the seven splits)
 FRAGMENT_WINDOW = 60  # fused guesses a molecule's fragment re-rank reorders, and _metric_distinct fills from
 METRIC_DISTINCT = True  # drop a test guess the metric reads as an earlier one (_metric_identity), filling the list
 # from deeper fused guesses: monotone, no molecule's first hit can move down. Off in validation, where its RDKit
@@ -1482,9 +1487,15 @@ def _legacy_guesses(
                                                   >= ENGINE_V4B_TIER_GATE else None)
                        for molecule_id, found in documented.items()}
             simulated = _simulated(windows, peaks) if SIMULATORS else {}
+            adducts_of = {molecule_id: set(group["adduct"].astype(str))
+                          for molecule_id, group in peaks.groupby("molecule_id", sort=False)}
+            margins = {molecule_id: {} for molecule_id in windows}
             documented = {molecule_id: _fragment_reranked(window, measured.get(molecule_id, []),
-                                                          simulated.get(molecule_id), (_OUTSIDE or {}).get(molecule_id))
+                                                          simulated.get(molecule_id), (_OUTSIDE or {}).get(molecule_id),
+                                                          adducts_of.get(molecule_id), margins[molecule_id])
                           for molecule_id, window in windows.items()}
+            if NEIGHBOUR_YIELDS:
+                documented = _neighbours_yielded(documented, margins)
             if FRAGMENT_RERANK:
                 _stage(f"Reranked {len(documented):,} molecules' formula groups by fragments")
             documented = {molecule_id: _metric_distinct(found) if METRIC_DISTINCT else found[:TOP_K]
@@ -3768,8 +3779,60 @@ def _isomer_vetoes(members: list[str], spectra: list[tuple[np.ndarray, np.ndarra
     return demoted
 
 
+_STRONG_ACIDS: list = []  # ISOMER_VETO_ADDUCTS' SMARTS, compiled once per process
+
+
+def _adduct_vetoes(members: list[str], adducts: set[str] | None) -> np.ndarray:
+    """Which of a formula's members (SMILES) ISOMER_VETO_ADDUCTS moves below the others: those holding a strong acid,
+    when the molecule's adducts include a formate or chloride adduct and no [M-H]-, and some readable member holds
+    none; a member RDKit cannot read is never moved"""
+    demoted = np.zeros(len(members), dtype=bool)
+    if not adducts or not (adducts & {"[M+CH2O2-H]-", "[M+Cl]-"}) or "[M-H]-" in adducts:
+        return demoted
+    if not _STRONG_ACIDS:
+        _STRONG_ACIDS.extend(Chem.MolFromSmarts(smarts) for smarts in
+                             ("[CX3](=O)[OX2H1]", "[SX4](=O)(=O)[OX2H1]", "[PX4](=O)[OX2H1]"))
+    molecules = [Chem.MolFromSmiles(smiles) for smiles in members]
+    readable = np.array([molecule is not None for molecule in molecules])
+    acid = np.array([molecule is not None and any(molecule.HasSubstructMatch(p) for p in _STRONG_ACIDS)
+                     for molecule in molecules])
+    if (readable & ~acid).any():
+        demoted = readable & acid
+    return demoted
+
+
+def _neighbours_yielded(documented: dict[str, list[tuple[str, str]]], margins: dict[str, dict]
+                        ) -> dict[str, list[tuple[str, str]]]:
+    """NEIGHBOUR_YIELDS: where several molecules lead a formula with the same structure (by key), all but the one of
+    the largest margin move it below that formula's other members in their lists, the rest of each list kept"""
+    claims = {}
+    for molecule_id, found in margins.items():
+        for formula, (key, margin) in found.items():
+            claims.setdefault((formula, key), []).append((margin, molecule_id))
+    yielded = {}
+    for (formula, key), holders in claims.items():
+        if len(holders) < 2:
+            continue
+        best = max(holders, key=lambda holder: holder[0])[1]
+        for _, molecule_id in holders:
+            if molecule_id != best:
+                yielded.setdefault(molecule_id, []).append((formula, key))
+    out = dict(documented)
+    for molecule_id, pairs in yielded.items():
+        guesses = list(out[molecule_id])
+        for formula, key in pairs:
+            slots = [index for index, (smiles, _) in enumerate(guesses) if _formula(smiles) == formula]
+            members = [guesses[index] for index in slots]
+            moved = [entry for entry in members if entry[1] != key] + [entry for entry in members if entry[1] == key]
+            for slot, entry in zip(slots, moved):
+                guesses[slot] = entry
+        out[molecule_id] = guesses
+    return out
+
+
 def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple[np.ndarray, np.ndarray, str, str]],
-                       simulated: list[dict[str, float]] | None = None, outside: str | None = None) -> list[tuple[str, str]]:
+                       simulated: list[dict[str, float]] | None = None, outside: str | None = None,
+                       adducts: set[str] | None = None, margins: dict | None = None) -> list[tuple[str, str]]:
     """A molecule's fused guesses with each molecular formula's members reordered within the slots it holds, by their
     fused score standardized over the guesses plus FRAGMENT_RERANK times their _fragment_scores standardized over
     those RDKit reads (an unread one adds nothing), and, for a formula at least two of whose members a simulator
@@ -3784,11 +3847,15 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
         spectra: The molecule's spectra as _fragment_scores takes them.
         simulated: Each SIMULATORS model's scores of the molecule's candidates by SMILES; None or empty dicts
             reorder by the fragment score alone.
+        adducts: The molecule's adducts over all its spectra, for ISOMER_VETO_ADDUCTS.
+        margins: Filled, if given, with each formula of two or more members: its lead's key and the lead's margin
+            over the next member in the re-rank's score, for NEIGHBOUR_YIELDS.
     """
     if ISOMER_RANKER is not None and len(scored) > 1:
         return _isomers_ranked(scored, simulated or [], outside)
     scorers = [(scores, model[3] * SIMULATOR_SCALE) for scores, model in zip(simulated or [], SIMULATORS) if scores]
-    if not (FRAGMENT_RERANK or scorers or ISOMER_VETOES) or len(scored) < 2:
+    if not (FRAGMENT_RERANK or scorers or ISOMER_VETOES or ISOMER_VETO_ADDUCTS or margins is not None) \
+            or len(scored) < 2:
         return [(smiles, key) for smiles, key, _ in scored]
     fused = np.array([score for _, _, score in scored], dtype=float)
     standard = lambda values: (values - values.mean()) / max(float(values.std()), 1e-9)
@@ -3811,10 +3878,19 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
             final = _formula_z(weight[slots]) + sum(model_weight * _formula_z(column) for column, model_weight in columns)
             rank = dict(zip(slots, np.round(final / 1e-9)))  # float noise must not break a tie two terms make
         members = sorted(slots, key=lambda index: -rank[index])
-        if ISOMER_VETOES and len(slots) > 1:  # the vetoed members below the kept ones, each group in its order
-            vetoed = {index for index, out in zip(slots, _isomer_vetoes([scored[index][0] for index in slots], spectra))
-                      if out}
+        if (ISOMER_VETOES or ISOMER_VETO_ADDUCTS) and len(slots) > 1:  # the vetoed members below the kept ones,
+            names = [scored[index][0] for index in slots]  # each group in its order
+            out_of = np.zeros(len(slots), dtype=bool)
+            if ISOMER_VETOES:
+                out_of |= _isomer_vetoes(names, spectra)
+            if ISOMER_VETO_ADDUCTS:
+                out_of |= _adduct_vetoes(names, adducts)
+            vetoed = {index for index, out in zip(slots, out_of) if out}
             members = [index for index in members if index not in vetoed] + [index for index in members if index in vetoed]
+        if margins is not None and len(slots) > 1:  # in the re-rank's own units: formula-z of the fused weight plus
+            score = dict(zip(slots, final if len(slots) > 1 and columns else _formula_z(weight[slots])))  # the terms
+            others = max(float(score[index]) for index in members[1:])
+            margins[formula] = (scored[members[0]][1], float(score[members[0]]) - others)
         for slot, index in zip(slots, members):
             order[slot] = index
     return [(scored[index][0], scored[index][1]) for index in order]
