@@ -425,6 +425,18 @@ FRAGMENT_RERANK = 0.5  # weight of a candidate's standardized fragment score (_f
 # standardized fused score when the fused top FRAGMENT_WINDOW are reordered within each formula's own slots
 # (_fragment_reranked); 0 reorders nothing. 0.5 lifted 600 fresh natural products of the CV folds +0.017 (87 up 38
 # down, p 0.0001; round 12), np and novel not worse
+ISOMER_VETOES = True  # the formula re-rank moves below its other members the ones two first-principles rules rule out
+# (_isomer_vetoes; docs/isomer-first-principles.md, section 11): a methyl radical lost from the precursor at
+# ISOMER_VETO_METHYL or more of the base peak marks an aryl methoxy, and a flavonol glycoside's radical aglycone at half
+# its Y0- or more (negative mode, Y0- at ISOMER_VETO_Y0 or more) marks a sugar on C3's oxygen (98.6% of 74 on train).
+# Through this code (scripts/isomer_veto_check.py, job turhantas/casmi26-job-vetocheck) every validation split rose:
+# novel +0.0021, np +0.0020, lowdoc +0.0009, outside +0.0011, dnovel +0.0007, drecord +0.0016, doutside +0.0002;
+# 15 molecules up, none down. Caveats: the two rules were kept after the development splits were read, and 15 clean
+# firings bound the loss rate only to under about 20% (the rule of three); under one board molecule, which no
+# submission can read. On in the working tree, uncommitted, at the user's goal of 18 Nov; False turns it off
+ISOMER_VETO_METHYL = 0.5  # relative intensity of the precursor's methyl-radical loss from which that rule fires
+ISOMER_VETO_Y0 = 0.05  # relative intensity of a flavonol glycoside's Y0- from which the radical-aglycone rule reads
+ISOMER_VETO_TOLERANCE = (0.004, 12.0)  # Da and ppm, the larger, a peak may be from its rule's m/z, as they were read
 FRAGMENT_WINDOW = 60  # fused guesses a molecule's fragment re-rank reorders, and _metric_distinct fills from
 METRIC_DISTINCT = True  # drop a test guess the metric reads as an earlier one (_metric_identity), filling the list
 # from deeper fused guesses: monotone, no molecule's first hit can move down. Off in validation, where its RDKit
@@ -3583,6 +3595,179 @@ def _fragment_scores(spectra: list[tuple[np.ndarray, np.ndarray, str, str]],
     return scores
 
 
+_VETO_PATTERNS: dict = {}  # ISOMER_VETOES' SMARTS, compiled once per process
+
+
+def _veto_pattern(name: str):
+    """ISOMER_VETOES' SMARTS by name: an aryl methoxy, and a flavonol's core with C3's oxygen as its 10th atom"""
+    if not _VETO_PATTERNS:
+        _VETO_PATTERNS["aryl_methoxy"] = Chem.MolFromSmarts("[c][OX2][CH3]")
+        _VETO_PATTERNS["flavonol_3o"] = Chem.MolFromSmarts(
+            "[#8;R]1~[#6;R](-[#6;R]2~[#6;R]~[#6;R]~[#6;R]~[#6;R]~[#6;R]~2)=,:[#6;R](-[OX2])~[#6;R](=O)~[#6;R]2~[#6;R]~"
+            "[#6;R]~[#6;R]~[#6;R]~[#6;R]~2~1")
+    return _VETO_PATTERNS[name]
+
+
+def _sugar_units(molecule) -> list[dict]:
+    """A structure's sugar units (scripts/isomer_taxonomy.py's sugar_units): rings of 5 or 6 atoms, one an oxygen and
+    the rest sp3 carbons, an oxygen on at least 3 (pyranose) or 2 (furanose) ring carbons; each as its atoms (the ring,
+    the oxygens on its non-anomeric carbons, its C5 group, and its anomeric oxygen where that links two sugars) and how
+    its anomeric carbon is attached: "O" to the aglycone, "link" to another sugar, "acyl", "C", "N" or "free"."""
+    units = []
+    for ring in molecule.GetRingInfo().AtomRings():
+        if len(ring) not in (5, 6):
+            continue
+        atoms = [molecule.GetAtomWithIdx(i) for i in ring]
+        oxygens = [a for a in atoms if a.GetAtomicNum() == 8]
+        carbons = [a for a in atoms if a.GetAtomicNum() == 6]
+        if len(oxygens) != 1 or len(carbons) != len(ring) - 1 or \
+                any(a.GetHybridization() != Chem.HybridizationType.SP3 for a in carbons):
+            continue
+        ring_set = set(ring)
+        exo = lambda atom: [n for n in atom.GetNeighbors() if n.GetIdx() not in ring_set]
+        exo_oxygen = {a.GetIdx(): [n for n in exo(a) if n.GetAtomicNum() == 8] for a in carbons}
+        if sum(1 for found in exo_oxygen.values() if found) < (3 if len(ring) == 6 else 2):
+            continue
+        flank = [n for n in oxygens[0].GetNeighbors() if n.GetIdx() in ring_set]
+        if len(flank) != 2:
+            continue
+        anomeric, c5 = sorted(flank, key=lambda atom: 2 if any(n.GetAtomicNum() in (7, 8) for n in exo(atom))
+                              else 1 if any(n.GetIsAromatic() for n in exo(atom)) else 0, reverse=True)
+        members = set(ring)
+        for carbon in carbons:
+            if carbon.GetIdx() != anomeric.GetIdx():
+                members.update(o.GetIdx() for o in exo_oxygen[carbon.GetIdx()])
+        if len(ring) == 6:
+            for n in exo(c5):
+                if n.GetAtomicNum() != 6:
+                    continue
+                if n.GetTotalNumHs() == 3 or any(b.GetBondTypeAsDouble() == 2 and b.GetOtherAtom(n).GetAtomicNum() == 8
+                                                 for b in n.GetBonds()) or \
+                        (n.GetTotalNumHs() == 2 and any(o.GetAtomicNum() == 8 for o in n.GetNeighbors())):
+                    members.add(n.GetIdx())
+                    members.update(o.GetIdx() for o in n.GetNeighbors() if o.GetAtomicNum() == 8 and
+                                   n.GetTotalNumHs() != 3)
+        attachment, anomeric_oxygen = "free", None
+        for n in exo(anomeric):
+            if n.GetAtomicNum() == 8:
+                anomeric_oxygen = n
+                others = [m for m in n.GetNeighbors() if m.GetIdx() != anomeric.GetIdx()]
+                acyl = others and others[0].GetAtomicNum() == 6 and any(
+                    b.GetBondTypeAsDouble() == 2 and b.GetOtherAtom(others[0]).GetAtomicNum() == 8
+                    for b in others[0].GetBonds())
+                attachment = "free" if not others else "acyl" if acyl else "O"
+            elif n.GetAtomicNum() == 7:
+                attachment = "N"
+            elif n.GetAtomicNum() == 6 and attachment == "free":
+                attachment = "C"
+        units.append({"atoms": members, "attachment": attachment, "anomeric": anomeric.GetIdx(),
+                      "anomeric_oxygen": None if anomeric_oxygen is None else anomeric_oxygen.GetIdx()})
+    sugar_atoms = set().union(*(unit["atoms"] for unit in units)) if units else set()
+    for unit in units:  # a glycosidic oxygen between two sugars is a link, and goes with the sugars
+        if unit["attachment"] == "O" and unit["anomeric_oxygen"] is not None and any(
+                m.GetIdx() in sugar_atoms and m.GetIdx() != unit["anomeric"]
+                for m in molecule.GetAtomWithIdx(unit["anomeric_oxygen"]).GetNeighbors()):
+            unit["attachment"] = "link"
+            unit["atoms"].add(unit["anomeric_oxygen"])
+    return units
+
+
+def _aglycone_mass(molecule, units: list[dict]) -> float | None:
+    """The monoisotopic mass of what is left when `units` are removed, their glycosidic oxygens kept on the aglycone
+    as hydroxyls (the largest piece left), or None if RDKit cannot make it"""
+    remove = set().union(*(unit["atoms"] for unit in units))
+    editable = Chem.RWMol(molecule)
+    for index in remove:
+        for n in editable.GetAtomWithIdx(index).GetNeighbors():
+            if n.GetIdx() not in remove:
+                n.SetNoImplicit(False)
+                n.SetNumExplicitHs(0)
+    for index in sorted(remove, reverse=True):
+        editable.RemoveAtom(index)
+    try:
+        rest = editable.GetMol()
+        Chem.SanitizeMol(rest)
+        pieces = Chem.GetMolFrags(rest, asMols=True)
+    except (ValueError, RuntimeError):
+        return None
+    return float(rdMolDescriptors.CalcExactMolWt(max(pieces, key=lambda m: m.GetNumAtoms()))) if pieces else None
+
+
+@lru_cache(maxsize=50_000)
+def _veto_facts(smiles: str) -> tuple | None:
+    """What ISOMER_VETOES' rules read of a structure: (whether it holds an aryl methoxy, whether it is a flavonol
+    O-glycoside, whether a sugar sits on its C3 oxygen, its aglycone's mass); None if RDKit cannot read it"""
+    molecule = Chem.MolFromSmiles(smiles)
+    if molecule is None:
+        return None
+    try:
+        molecule = Chem.RemoveAllHs(molecule)
+    except (ValueError, RuntimeError):
+        return None
+    units = _sugar_units(molecule)
+    linked = [unit for unit in units if unit["attachment"] in ("O", "link")]
+    sugar_atoms = set().union(*(unit["atoms"] for unit in units)) if units else set()
+    match = molecule.GetSubstructMatch(_veto_pattern("flavonol_3o"))
+    on_3 = bool(match) and any(n.GetIdx() in sugar_atoms for n in molecule.GetAtomWithIdx(match[9]).GetNeighbors())
+    return (molecule.HasSubstructMatch(_veto_pattern("aryl_methoxy")), bool(match) and bool(linked), on_3,
+            _aglycone_mass(molecule, linked) if linked else None)
+
+
+def _adduct_mz(adduct: str, mass: float) -> float:
+    """The precursor m/z of an `adduct` ion of a molecule of `mass` (_molecule_mass undone); NaN for another adduct"""
+    match = ADDUCT.fullmatch(adduct) if isinstance(adduct, str) else None
+    if match is None:
+        return np.nan
+    molecules, parts, charges, sign = match.groups()
+    charge = SIGNS[sign] * int(charges or 1)
+    gained = sum(SIGNS[part_sign] * int(count or 1) * _formula_mass(formula)
+                 for part_sign, count, formula in ADDUCT_PART.findall(parts))
+    return (int(molecules or 1) * mass + gained - charge * ELECTRON_MASS) / abs(charge)
+
+
+def _isomer_vetoes(members: list[str], spectra: list[tuple[np.ndarray, np.ndarray, str, str]]) -> np.ndarray:
+    """Which of a formula's members (SMILES) ISOMER_VETOES' rules move below the others, given the molecule's spectra
+    as _fragment_scores takes them; a member RDKit cannot read is never moved, and no rule moves anything unless the
+    members differ in what it reads.
+
+    The methyl rule: a peak at a spectrum's precursor less a methyl radical at ISOMER_VETO_METHYL or more moves the
+    members without an aryl methoxy. The radical-aglycone rule: for a flavonol O-glycoside whose Y0- (its aglycone less
+    a proton) reaches ISOMER_VETO_Y0 in negative mode, the radical aglycone (Y0- less a hydrogen atom) at half of Y0-
+    or more speaks for a sugar on C3's oxygen, under half against one; the members it speaks against are moved."""
+    facts = [_veto_facts(smiles) for smiles in members]
+    readable = np.array([found is not None for found in facts])
+    demoted = np.zeros(len(members), dtype=bool)
+
+    def strongest(spectrum, target: float) -> float:
+        mzs, intensities = np.asarray(spectrum[0], dtype=float), np.asarray(spectrum[1], dtype=float)
+        near = np.abs(mzs - target) <= max(ISOMER_VETO_TOLERANCE[0], target * ISOMER_VETO_TOLERANCE[1] * 1e-6)
+        return float(intensities[near].max()) if near.any() else 0.0
+
+    mass = next((found for found in map(_exact_mass, members) if found is not None), None)
+    methyl = MONOISOTOPIC_MASSES["C"] + 3 * MONOISOTOPIC_MASSES["H"]
+    if mass is not None:
+        lost = max((strongest(spectrum, _adduct_mz(spectrum[2], mass) - methyl) for spectrum in spectra
+                    if np.isfinite(_adduct_mz(spectrum[2], mass))), default=0.0)
+        methoxy = np.array([found is not None and found[0] for found in facts])
+        if lost >= ISOMER_VETO_METHYL and methoxy.any() and not methoxy[readable].all():
+            demoted |= readable & ~methoxy
+    scores = np.full(len(members), np.nan)
+    negative = [spectrum for spectrum in spectra if spectrum[3] == "negative"]
+    for index, found in enumerate(facts):
+        if found is None or not found[1] or found[3] is None:
+            continue
+        y0 = max((strongest(spectrum, found[3] - FRAGMENT_PROTON_MASS) for spectrum in negative), default=0.0)
+        if y0 < ISOMER_VETO_Y0:
+            continue
+        radical = max(strongest(spectrum, found[3] - FRAGMENT_PROTON_MASS - MONOISOTOPIC_MASSES["H"])
+                      for spectrum in negative)
+        scores[index] = (1.0 if radical >= 0.5 * y0 else -1.0) * (1.0 if found[2] else -1.0)
+    known = np.isfinite(scores)
+    if known.sum() > 1 and scores[known].max() > scores[known].min():
+        demoted |= known & (scores < scores[known].max())
+    return demoted
+
+
 def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple[np.ndarray, np.ndarray, str, str]],
                        simulated: list[dict[str, float]] | None = None, outside: str | None = None) -> list[tuple[str, str]]:
     """A molecule's fused guesses with each molecular formula's members reordered within the slots it holds, by their
@@ -3603,7 +3788,7 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
     if ISOMER_RANKER is not None and len(scored) > 1:
         return _isomers_ranked(scored, simulated or [], outside)
     scorers = [(scores, model[3] * SIMULATOR_SCALE) for scores, model in zip(simulated or [], SIMULATORS) if scores]
-    if not (FRAGMENT_RERANK or scorers) or len(scored) < 2:
+    if not (FRAGMENT_RERANK or scorers or ISOMER_VETOES) or len(scored) < 2:
         return [(smiles, key) for smiles, key, _ in scored]
     fused = np.array([score for _, _, score in scored], dtype=float)
     standard = lambda values: (values - values.mean()) / max(float(values.std()), 1e-9)
@@ -3625,7 +3810,12 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
         if len(slots) > 1 and columns:
             final = _formula_z(weight[slots]) + sum(model_weight * _formula_z(column) for column, model_weight in columns)
             rank = dict(zip(slots, np.round(final / 1e-9)))  # float noise must not break a tie two terms make
-        for slot, index in zip(slots, sorted(slots, key=lambda index: -rank[index])):
+        members = sorted(slots, key=lambda index: -rank[index])
+        if ISOMER_VETOES and len(slots) > 1:  # the vetoed members below the kept ones, each group in its order
+            vetoed = {index for index, out in zip(slots, _isomer_vetoes([scored[index][0] for index in slots], spectra))
+                      if out}
+            members = [index for index in members if index not in vetoed] + [index for index in members if index in vetoed]
+        for slot, index in zip(slots, members):
             order[slot] = index
     return [(scored[index][0], scored[index][1]) for index in order]
 
