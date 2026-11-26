@@ -67,6 +67,9 @@ print("pytest exit", code)
 '''
 
 
+ONLY_SCRIPTS: set | None = None  # --scripts: the only files of scripts/ packed
+
+
 def payload(tests: list[str] | None = None) -> dict[str, str]:
     """The working tree's files PACKED names, lzma-packed and base64-encoded, by path; of the tests only those in `tests`
     if any are named, as Kaggle refuses a notebook over 1 MiB."""
@@ -78,6 +81,8 @@ def payload(tests: list[str] | None = None) -> dict[str, str]:
         # read it, or the notebook passes Kaggle's 1 MiB
     if tests:
         files = [path for path in files if path.parent.name != "tests" or path.name == "conftest.py" or path.name in tests]
+    if ONLY_SCRIPTS is not None:  # --scripts: the study scripts left out but those the named tests read (1 MiB)
+        files = [path for path in files if path.parent.name != "scripts" or path.name in ONLY_SCRIPTS]
     return {str(path.relative_to(REPO_ROOT)): base64.b64encode(lzma.compress(path.read_bytes(), preset=9 | lzma.PRESET_EXTREME)).decode("ascii")
             for path in files}
 
@@ -113,8 +118,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--kernel", default=KERNEL, help="private Kaggle notebook to run the tests in")
     parser.add_argument("--stage-only", action="store_true", help="write the notebook without pushing it")
+    parser.add_argument("--scripts", help="comma-separated names of the only scripts/ files to pack (Kaggle's 1 MiB)")
     parser.add_argument("arguments", nargs=argparse.REMAINDER, help="pytest's arguments (default: tests/)")
     args = parser.parse_args()
+    global ONLY_SCRIPTS
+    ONLY_SCRIPTS = set(args.scripts.split(",")) if args.scripts else None
     stage(args.kernel, args.arguments)
     size = (KERNEL_DIR / "tests.ipynb").stat().st_size
     print(f"Staged {KERNEL_DIR / 'tests.ipynb'} ({size / 1e6:.2f} MB)", flush=True)
