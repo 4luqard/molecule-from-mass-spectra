@@ -442,6 +442,13 @@ ISOMER_VETO_ADDUCTS = True  # the formula re-rank moves below its other members 
 # enveda-180, 13 molecules up and none down over the seven validation splits)
 NEIGHBOUR_YIELDS = True  # test molecules leading a formula with the same structure: all but the most confident move
 # it below their formula's other members (docs/isomer-spectral-veto.md, U1: 6 up, none down over the seven splits)
+CHAIN_RERANK = 0.25  # weight, beside the simulators in the formula re-rank, of each member's fragmentation-chain
+# consistency (_chain_scores; docs/isomer-spectral-veto.md): the measured spectrum as a graph of known neutral losses
+# from the precursor, and minus the depth-weighted count of its nodes a member cannot reach, each loss taken from the
+# atoms the earlier ones left, standardized within the formula; 0 turns it off
+CHAIN_PEAK_FLOOR, CHAIN_MAX_PEAKS = 0.02, 60  # a loss graph's peaks: 2% of the base peak or more, the 60 strongest
+CHAIN_TOLERANCE = (0.005, 12.0)  # Da and ppm of the parent, the larger, within which a difference is a known neutral
+CHAIN_MAX_STATES = 48  # removed-atom sets kept per node and member
 FRAGMENT_WINDOW = 60  # fused guesses a molecule's fragment re-rank reorders, and _metric_distinct fills from
 METRIC_DISTINCT = True  # drop a test guess the metric reads as an earlier one (_metric_identity), filling the list
 # from deeper fused guesses: monotone, no molecule's first hit can move down. Off in validation, where its RDKit
@@ -455,6 +462,15 @@ SIMULATORS = (  # forward models predicting a candidate's spectra at each of a m
     ("ahmedberatozer", "casmi26-iceberg", "ice_runner.py", 1.0, 5400.0, False),
     ("ahmedberatozer", "casmi26-glacier", "gl_runner.py", 1.0, 4000.0, True),
 )
+SPECTRAL_VETO = True  # the formula re-rank moves below its other members those whose simulated spectra miss the
+# measured one (_spectral_source's "missing": the mean over a molecule's spectra of the strongest predicted peak absent
+# from it, the lesser of the two models') beyond SPECTRAL_VETO_LIMIT (docs/isomer-spectral-veto.md)
+SPECTRAL_VETO_LIMIT = 0.8571320176124573  # the panel answers' 97th percentile of that reading
+SPECTRAL_LL_RERANK = 0.0  # weight, beside the simulators, of the two models' summed calibrated
+# likelihood of the measured spectrum within the formula (_spectral_source's "ll"), formula-z; 0 turns it off
+SPECTRAL_LL_TABLES = {'ice': [[-0.03829, -3.635559, -4.726027, -6.318964, -7.535402], [-0.122357, -2.505627, -3.637071, -5.317811, -6.070489], [-0.360887, -1.770367, -2.299283, -3.737992, -4.763102], [-0.828943, -1.68984, -1.454843, -2.334138, -3.023936], [-1.615443, -2.405536, -1.514995, -1.70678, -1.17208]], 'gl': [[-0.035999, -3.682911, -4.818869, -6.469778, -7.446024], [-0.22698, -1.995522, -2.91057, -4.67486, -5.699114], [-0.560659, -1.488763, -1.873552, -3.283519, -4.386643], [-1.201153, -1.626465, -1.127928, -2.040179, -3.019602], [-1.773347, -2.728735, -1.555288, -1.567294, -1.06364]]}  # log P(measured bin | predicted bin) per runner, the panel answers' (bins: under 1%,
+# 1-5%, 5-20%, 20-50%, 50% or more of the base peak)
+_SPECTRAL_SIDE: dict = {}  # each SIMULATORS model's side readings by molecule id then SMILES: [missing, ll]
 SIMULATED_ADDUCTS = ("[M+H]+", "[M+Na]+")  # positive-mode adducts the simulators predict; other spectra are not sent
 SIMULATOR_COLUMNS = ["instrument_type", "collision_energy_orig", "collision_energy_orig_units"]  # what they read too
 SIMULATOR_SITE = Path("/tmp/simulators")  # where the runners install their wheels and keep their input and output
@@ -1492,7 +1508,9 @@ def _legacy_guesses(
             margins = {molecule_id: {} for molecule_id in windows}
             documented = {molecule_id: _fragment_reranked(window, measured.get(molecule_id, []),
                                                           simulated.get(molecule_id), (_OUTSIDE or {}).get(molecule_id),
-                                                          adducts_of.get(molecule_id), margins[molecule_id])
+                                                          adducts_of.get(molecule_id), margins[molecule_id],
+                                                          [_SPECTRAL_SIDE.get(number, {}).get(molecule_id, {})
+                                                           for number in range(len(SIMULATORS))])
                           for molecule_id, window in windows.items()}
             if NEIGHBOUR_YIELDS:
                 documented = _neighbours_yielded(documented, margins)
@@ -3830,9 +3848,320 @@ def _neighbours_yielded(documented: dict[str, list[tuple[str, str]]], margins: d
     return out
 
 
+# ---- Fragmentation-chain consistency (CHAIN_RERANK; scripts/isomer_chain_filter.py's study, copied) ----
+
+_CHAIN_MASS = {"C": 12.0, "H": 1.00782503207, "N": 14.00307400443, "O": 15.99491461957, "S": 31.97207100,
+               "P": 30.97376163, "Na": 22.98976928, "K": 38.96370649, "Cl": 34.968852682, "Br": 78.9183371,
+               "F": 18.99840322, "I": 126.904473}
+_CHAIN_LOSSES = {  # neutral: (composition, [(SMARTS, the matched atoms it removes)])
+    "H2O": ("H2O", [("[OX2H1]", (0,))]),
+    "NH3": ("NH3", [("[NX3;H2]", (0,))]),
+    "CO": ("CO", [("[#6]=[OX1]", (0, 1)), ("c[OX2H1]", (0, 1)), ("[#6;R][OX2;R]", (0, 1))]),
+    "CH3": ("CH3", [("[CH3][O,N,S]", (0,))]),
+    "CH4": ("CH4", [("[CH3]", (0,))]),
+    "CH2O": ("CH2O", [("[CH3][OX2]", (0, 1)), ("[CH2][OX2H1]", (0, 1)), ("[OX2][CH2][OX2]", (1, 0))]),
+    "CH3OH": ("CH4O", [("[CH3][OX2]", (0, 1))]),
+    "CO2": ("CO2", [("[CX3](=[OX1])[OX2]", (0, 1, 2))]),
+    "HCOOH": ("CH2O2", [("[CX3](=[OX1])[OX2H1]", (0, 1, 2))]),
+    "C2H2O": ("C2H2O", [("[CH3][CX3]=[OX1]", (0, 1, 2))]),
+    "C2H4O2": ("C2H4O2", [("[CH3][CX3](=[OX1])[OX2]", (0, 1, 2, 3))]),
+    "C2H4": ("C2H4", [("[CX4;!H0][CX4;!H0]", (0, 1))]),
+    "C4H8": ("C4H8", [("[CH3][CX3]([CH3])=[CX3][CX4]", (0, 1, 2, 3)), ("[CH3][CX4]([CH3])[CX4,CX3]", (0, 1, 2, 3))]),
+    "C5H8": ("C5H8", [("[CH3][CX3]([CH3])=[CX3][CX4]", (0, 1, 2, 3, 4))]),
+    "SO3": ("SO3", [("[OX2][SX4](=[OX1])(=[OX1])[OX2H1,OX1-]", (1, 2, 3, 4))]),
+    "HCN": ("CHN", [("[#6]~[#7]", (0, 1))]),
+}
+_CHAIN_SUGARS = {"hexose": "C6H10O5", "deoxyhexose": "C6H10O4", "pentose": "C5H8O4", "uronic": "C6H8O6"}
+_CHAIN_SUGAR_PAIRS = {"hexose+deoxyhexose": ("hexose", "deoxyhexose"), "hexose+hexose": ("hexose", "hexose"),
+                      "hexose+pentose": ("hexose", "pentose"), "pentose+pentose": ("pentose", "pentose"),
+                      "deoxyhexose+deoxyhexose": ("deoxyhexose", "deoxyhexose"), "uronic+hexose": ("uronic", "hexose")}
+_CHAIN_ADDUCTS = {  # adduct: (composition added to M, the adduct's own neutral lost free from the root)
+    "[M+H]+": ({"H": 1}, None), "[M-H2O+H]+": ({"H": -1, "O": -1}, None), "[M-2H2O+H]+": ({"H": -3, "O": -2}, None),
+    "[M+NH4]+": ({"N": 1, "H": 4}, "NH3"), "[M+Na]+": ({"Na": 1}, None), "[M+K]+": ({"K": 1}, None),
+    "[M-H]-": ({"H": -1}, None), "[M-H2O-H]-": ({"H": -3, "O": -1}, None),
+    "[M+CH2O2-H]-": ({"C": 1, "H": 1, "O": 2}, "CH2O2"), "[M+Cl]-": ({"Cl": 1}, "HCl"),
+}
+_CHAIN_PATTERNS: dict = {}  # the leaving groups' SMARTS, compiled once per process
+
+
+def _chain_composition(formula: str) -> dict:
+    out = {}
+    for element, count in re.findall(r"([A-Z][a-z]?)(\d*)", formula or ""):
+        out[element] = out.get(element, 0) + (int(count) if count else 1)
+    return out
+
+
+def _chain_mass(parts: dict) -> float:
+    return float(sum(_CHAIN_MASS[element] * count for element, count in parts.items()))
+
+
+def _chain_minus(a: dict, b: dict) -> dict | None:
+    out = dict(a)
+    for element, count in b.items():
+        out[element] = out.get(element, 0) - count
+        if out[element] < 0:
+            return None
+    return out
+
+
+@lru_cache(maxsize=1)
+def _chain_neutrals() -> tuple[list[str], np.ndarray, dict, dict]:
+    """The neutrals a loss graph links peaks by: their names, masses and compositions, and the adducts' free ones"""
+    neutrals = {name: _chain_composition(formula) for name, (formula, _) in _CHAIN_LOSSES.items()}
+    neutrals.update({name: _chain_composition(formula) for name, formula in _CHAIN_SUGARS.items()})
+    for name, (a, b) in _CHAIN_SUGAR_PAIRS.items():
+        first, second = _chain_composition(_CHAIN_SUGARS[a]), _chain_composition(_CHAIN_SUGARS[b])
+        neutrals[name] = {e: first.get(e, 0) + second.get(e, 0) for e in set(first) | set(second)}
+    names = sorted(neutrals)
+    free = {"NH3": _chain_composition("NH3"), "CH2O2": _chain_composition("CH2O2"), "HCl": _chain_composition("HCl")}
+    return names, np.array([_chain_mass(neutrals[n]) for n in names]), neutrals, free
+
+
+def _chain_graph(mz: np.ndarray, intensity: np.ndarray, precursor: float, formula: str, adduct: str):
+    """The measured loss graph of one spectrum: nodes [(m/z, depth, composition)] high m/z first, node 0 the root
+    (and node 1 the adduct's free child, if any), and edges [(parent, child, neutral or None for free)]; None if the
+    adduct or precursor is unusable"""
+    if adduct not in _CHAIN_ADDUCTS or not np.isfinite(precursor):
+        return None
+    names, masses, neutrals, free_parts = _chain_neutrals()
+    added, free = _CHAIN_ADDUCTS[adduct]
+    root = _chain_composition(formula)
+    for element, count in added.items():
+        root[element] = root.get(element, 0) + count
+    if any(v < 0 for v in root.values()):
+        return None
+    mz, intensity = np.asarray(mz, dtype=float), np.asarray(intensity, dtype=float)
+    keep = (intensity >= CHAIN_PEAK_FLOOR * intensity.max()) & (mz < precursor - 1.0) if len(intensity) \
+        else np.zeros(0, bool)
+    order = np.argsort(-intensity[keep])[:CHAIN_MAX_PEAKS]
+    peaks = np.sort(mz[keep][order])[::-1]
+    nodes = [(float(precursor), 0, root)]
+    edges = []
+    if free:
+        child = _chain_minus(root, free_parts[free])
+        if child is not None:
+            nodes.append((float(precursor - _chain_mass(free_parts[free])), 0, child))
+            edges.append((0, 1, None))
+    parents = list(range(len(nodes)))
+    for value in peaks:
+        if free and abs(value - nodes[1][0]) <= max(CHAIN_TOLERANCE[0], value * CHAIN_TOLERANCE[1] * 1e-6):
+            continue  # the adduct's free child itself ([M+H]+ of an ammonium adduct): not a structural loss
+        incoming, found = [], None
+        for parent in parents:
+            parent_mz, depth, parts = nodes[parent]
+            limit = max(CHAIN_TOLERANCE[0], parent_mz * CHAIN_TOLERANCE[1] * 1e-6)
+            for index in np.flatnonzero(np.abs(masses - (parent_mz - value)) <= limit):
+                child = _chain_minus(parts, neutrals[names[index]])
+                if child is None:
+                    continue
+                if found is None:
+                    found = (depth + 1, child)
+                elif child != found[1]:
+                    continue
+                incoming.append((parent, names[index]))
+        if found is None:
+            continue
+        nodes.append((float(value), found[0], found[1]))
+        edges.extend((parent, len(nodes) - 1, name) for parent, name in incoming)
+        parents.append(len(nodes) - 1)
+    depth = {0: 0}  # the fewest losses from the root
+    for parent, child, name in sorted(edges, key=lambda edge: -nodes[edge[0]][0]):
+        if parent in depth:
+            step = depth[parent] + (0 if name is None else 1)
+            depth[child] = min(depth.get(child, step), step)
+    return [(m, depth.get(i, 0), parts) for i, (m, _, parts) in enumerate(nodes)], edges
+
+
+def _chain_sugar_units(molecule) -> list[dict]:
+    """scripts/isomer_taxonomy.py's sugar units, as the study read them: pyranose and furanose rings (5 or 6 atoms, one
+    an oxygen, the rest sp3 carbons, with an oxygen on at least 3 or 2 ring carbons); each unit its atoms, kind,
+    anomeric carbon, its oxygen and how it is attached"""
+    rings = molecule.GetRingInfo().AtomRings()
+    units = []
+    for ring in rings:
+        if len(ring) not in (5, 6):
+            continue
+        atoms = [molecule.GetAtomWithIdx(i) for i in ring]
+        oxygens = [a for a in atoms if a.GetAtomicNum() == 8]
+        carbons = [a for a in atoms if a.GetAtomicNum() == 6]
+        if len(oxygens) != 1 or len(carbons) != len(ring) - 1:
+            continue
+        if any(a.GetHybridization() != Chem.HybridizationType.SP3 for a in carbons):
+            continue
+        ring_set = set(ring)
+        exo_oxygen = {a.GetIdx(): [n for n in a.GetNeighbors() if n.GetIdx() not in ring_set and n.GetAtomicNum() == 8]
+                      for a in carbons}
+        if sum(1 for v in exo_oxygen.values() if v) < (3 if len(ring) == 6 else 2):
+            continue
+        flank = [n for n in oxygens[0].GetNeighbors() if n.GetIdx() in ring_set]
+        if len(flank) != 2:
+            continue
+
+        def exo(atom):
+            return [n for n in atom.GetNeighbors() if n.GetIdx() not in ring_set]
+
+        def anomeric_score(atom):
+            heavy = exo(atom)
+            if any(n.GetAtomicNum() in (7, 8) for n in heavy):
+                return 2
+            if any(n.GetIsAromatic() for n in heavy):
+                return 1
+            return 0
+        anomeric, c5 = sorted(flank, key=anomeric_score, reverse=True)
+        members = set(ring)
+        for carbon in carbons:
+            if carbon.GetIdx() != anomeric.GetIdx():
+                members.update(o.GetIdx() for o in exo_oxygen[carbon.GetIdx()])
+        kind = "furanose" if len(ring) == 5 else "pentose"
+        if len(ring) == 6:
+            for n in exo(c5):
+                if n.GetAtomicNum() != 6:
+                    continue
+                if n.GetTotalNumHs() == 3:
+                    kind = "deoxyhexose"
+                    members.add(n.GetIdx())
+                elif any(b.GetBondTypeAsDouble() == 2 and b.GetOtherAtom(n).GetAtomicNum() == 8 for b in n.GetBonds()):
+                    kind = "uronic"
+                    members.add(n.GetIdx())
+                    members.update(o.GetIdx() for o in n.GetNeighbors() if o.GetAtomicNum() == 8)
+                elif n.GetTotalNumHs() == 2 and any(o.GetAtomicNum() == 8 for o in n.GetNeighbors()):
+                    kind = "hexose"
+                    members.add(n.GetIdx())
+                    members.update(o.GetIdx() for o in n.GetNeighbors() if o.GetAtomicNum() == 8)
+        attachment, anomeric_oxygen = "free", None
+        for n in exo(anomeric):
+            if n.GetAtomicNum() == 8:
+                anomeric_oxygen = n
+                others = [m for m in n.GetNeighbors() if m.GetIdx() != anomeric.GetIdx()]
+                if not others:
+                    attachment = "free"
+                elif others[0].GetAtomicNum() == 6 and any(
+                        b.GetBondTypeAsDouble() == 2 and b.GetOtherAtom(others[0]).GetAtomicNum() == 8
+                        for b in others[0].GetBonds()):
+                    attachment = "acyl"
+                else:
+                    attachment = "O"
+            elif n.GetAtomicNum() == 7:
+                attachment = "N"
+            elif n.GetAtomicNum() == 6 and attachment == "free":
+                attachment = "C"
+        units.append({"atoms": members, "kind": kind, "attachment": attachment, "anomeric": anomeric.GetIdx(),
+                      "anomeric_oxygen": None if anomeric_oxygen is None else anomeric_oxygen.GetIdx()})
+    sugar_atoms = set().union(*(u["atoms"] for u in units)) if units else set()
+    for unit in units:  # a glycosidic oxygen between two sugars is a link, and goes with the sugars
+        if unit["attachment"] == "O" and unit["anomeric_oxygen"] is not None:
+            oxygen = molecule.GetAtomWithIdx(unit["anomeric_oxygen"])
+            if any(m.GetIdx() in sugar_atoms and m.GetIdx() != unit["anomeric"] for m in oxygen.GetNeighbors()):
+                unit["attachment"] = "link"
+                unit["atoms"].add(unit["anomeric_oxygen"])
+    return units
+
+
+@lru_cache(maxsize=200_000)
+def _chain_groups(smiles: str):
+    """A member's leaving groups: {neutral: [frozenset of the heavy atoms it removes]}, sugar units and pairs
+    included; None if RDKit cannot read it"""
+    molecule = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) else None
+    if molecule is None:
+        return None
+    if not _CHAIN_PATTERNS:
+        _CHAIN_PATTERNS.update({name: [(Chem.MolFromSmarts(smarts), removed) for smarts, removed in mechanisms]
+                                for name, (_, mechanisms) in _CHAIN_LOSSES.items()})
+    found = {}
+    for name, mechanisms in _CHAIN_PATTERNS.items():
+        sets = set()
+        for pattern, removed in mechanisms:
+            for match in molecule.GetSubstructMatches(pattern, uniquify=False, maxMatches=500):
+                sets.add(frozenset(match[i] for i in removed))
+        found[name] = sorted(sets, key=sorted)
+    units = []
+    for unit in _chain_sugar_units(molecule):
+        if unit["attachment"] not in ("O", "link", "acyl", "N"):
+            continue
+        removed = set(unit["atoms"]) - ({unit["anomeric_oxygen"]} if unit["anomeric_oxygen"] is not None else set())
+        heavy = {}
+        for index in removed:
+            symbol = molecule.GetAtomWithIdx(index).GetSymbol()
+            heavy[symbol] = heavy.get(symbol, 0) + 1
+        kind = {(6, 5): "hexose", (6, 4): "deoxyhexose", (5, 4): "pentose", (6, 6): "uronic"}.get(
+            (heavy.get("C", 0), heavy.get("O", 0)))
+        if kind is None or set(heavy) - {"C", "O"}:
+            continue
+        units.append({"removed": frozenset(removed), "kind": kind, "anomeric_oxygen": unit["anomeric_oxygen"]})
+    for unit in units:  # the unit each one hangs on: the one holding an atom its glycosidic oxygen binds
+        unit["on"] = None
+        if unit["anomeric_oxygen"] is None:
+            continue
+        neighbours = {n.GetIdx() for n in molecule.GetAtomWithIdx(unit["anomeric_oxygen"]).GetNeighbors()}
+        for other_index, other in enumerate(units):
+            if other is not unit and (neighbours & other["removed"]):
+                unit["on"] = other_index
+    sugar = {name: [u["removed"] for u in units if u["kind"] == name] for name in _CHAIN_SUGARS}
+    for name, (a, b) in _CHAIN_SUGAR_PAIRS.items():
+        sugar[name] = [units[i]["removed"] | u["removed"] for u in units if u["on"] is not None
+                       for i in [u["on"]] if {units[i]["kind"], u["kind"]} == {a, b}]
+    found.update(sugar)
+    return found
+
+
+def _chain_walk(groups: dict, nodes: list, edges: list) -> np.ndarray:
+    """Which nodes a member reaches (bool per node), following the edges high m/z to low from the root"""
+    states = [set() for _ in nodes]
+    states[0].add(frozenset())
+    reached = np.zeros(len(nodes), bool)
+    reached[0] = True
+    by_child = {}
+    for parent, child, name in edges:
+        by_child.setdefault(child, []).append((parent, name))
+    for child in range(1, len(nodes)):
+        for parent, name in by_child.get(child, []):
+            for state in list(states[parent]):
+                if name is None:
+                    states[child].add(state)
+                    continue
+                for group in groups.get(name, []):
+                    if not (group & state):
+                        states[child].add(state | group)
+                        if len(states[child]) >= CHAIN_MAX_STATES:
+                            break
+                if len(states[child]) >= CHAIN_MAX_STATES:
+                    break
+        reached[child] = bool(states[child])
+    return reached
+
+
+def _chain_scores(members: list[str], formula: str, spectra: list[tuple[np.ndarray, np.ndarray, str, str]]
+                  ) -> np.ndarray | None:
+    """Each member's depth-weighted count of the loss graphs' nodes it cannot reach, over the molecule's spectra,
+    counting only nodes some member reaches (NaN for a member RDKit cannot read); None when no graph has a node"""
+    mass = next((found for found in map(_exact_mass, members) if found is not None), None)
+    if mass is None or len(members) < 2:
+        return None
+    groups = [_chain_groups(smiles) for smiles in members]
+    readable = np.array([found is not None for found in groups])
+    scores, read = np.zeros(len(members)), False
+    for mzs, intensities, adduct, _ in spectra:
+        graph = _chain_graph(mzs, intensities, _adduct_mz(adduct, mass), formula, adduct)
+        if graph is None or len(graph[0]) <= 1:
+            continue
+        nodes, edges = graph
+        depth = np.array([d for _, d, _ in nodes], dtype=float)
+        reach = np.array([_chain_walk(found, nodes, edges) if found is not None else np.zeros(len(nodes), bool)
+                          for found in groups])
+        real = depth > 0
+        anyone = reach[readable].any(axis=0)
+        scores += ((~reach) & real & anyone) @ depth
+        read = read or bool((real & anyone).any())
+    if not read:
+        return None
+    scores[~readable] = np.nan
+    return scores
+
+
 def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple[np.ndarray, np.ndarray, str, str]],
                        simulated: list[dict[str, float]] | None = None, outside: str | None = None,
-                       adducts: set[str] | None = None, margins: dict | None = None) -> list[tuple[str, str]]:
+                       adducts: set[str] | None = None, margins: dict | None = None,
+                       spectral: list[dict] | None = None) -> list[tuple[str, str]]:
     """A molecule's fused guesses with each molecular formula's members reordered within the slots it holds, by their
     fused score standardized over the guesses plus FRAGMENT_RERANK times their _fragment_scores standardized over
     those RDKit reads (an unread one adds nothing), and, for a formula at least two of whose members a simulator
@@ -3850,12 +4179,14 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
         adducts: The molecule's adducts over all its spectra, for ISOMER_VETO_ADDUCTS.
         margins: Filled, if given, with each formula of two or more members: its lead's key and the lead's margin
             over the next member in the re-rank's score, for NEIGHBOUR_YIELDS.
+        spectral: Each SIMULATORS model's side readings of the candidates by SMILES (missing, likelihood), for
+            SPECTRAL_VETO and SPECTRAL_LL_RERANK; None reads none.
     """
     if ISOMER_RANKER is not None and len(scored) > 1:
         return _isomers_ranked(scored, simulated or [], outside)
     scorers = [(scores, model[3] * SIMULATOR_SCALE) for scores, model in zip(simulated or [], SIMULATORS) if scores]
-    if not (FRAGMENT_RERANK or scorers or ISOMER_VETOES or ISOMER_VETO_ADDUCTS or margins is not None) \
-            or len(scored) < 2:
+    if not (FRAGMENT_RERANK or scorers or ISOMER_VETOES or ISOMER_VETO_ADDUCTS or CHAIN_RERANK or SPECTRAL_VETO
+            or SPECTRAL_LL_RERANK or margins is not None) or len(scored) < 2:
         return [(smiles, key) for smiles, key, _ in scored]
     fused = np.array([score for _, _, score in scored], dtype=float)
     standard = lambda values: (values - values.mean()) / max(float(values.std()), 1e-9)
@@ -3873,18 +4204,33 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
         rank = dict(zip(slots, weight[slots]))
         columns = [(np.array([scores.get(scored[index][0], np.nan) for index in slots], dtype=float), weight)
                    for scores, weight in scorers]
+        if CHAIN_RERANK and len(slots) > 1:  # the chain term beside them, alone where the simulators are silent
+            chain = _chain_scores([scored[index][0] for index in slots], formula, spectra)
+            if chain is not None:
+                columns.append((-chain, CHAIN_RERANK))
+        readings = [[(found or {}).get(scored[index][0]) for found in (spectral or [])] for index in slots]
+        both = lambda at: np.array([sum(r[at] for r in found) if len(found) == 2 and all(r is not None and r[at] is not None
+                                                                                       for r in found) else np.nan
+                                    for found in readings], dtype=float)
+        if SPECTRAL_LL_RERANK and len(slots) > 1 and spectral:  # the two models' summed likelihood beside them
+            columns.append((both(1), SPECTRAL_LL_RERANK))
         columns = [(column, weight) for column, weight in columns if np.isfinite(column).sum() > 1]
         if len(slots) > 1 and columns:
             final = _formula_z(weight[slots]) + sum(model_weight * _formula_z(column) for column, model_weight in columns)
             rank = dict(zip(slots, np.round(final / 1e-9)))  # float noise must not break a tie two terms make
         members = sorted(slots, key=lambda index: -rank[index])
-        if (ISOMER_VETOES or ISOMER_VETO_ADDUCTS) and len(slots) > 1:  # the vetoed members below the kept ones,
-            names = [scored[index][0] for index in slots]  # each group in its order
+        if (ISOMER_VETOES or ISOMER_VETO_ADDUCTS or SPECTRAL_VETO) and len(slots) > 1:  # the vetoed members below
+            names = [scored[index][0] for index in slots]  # the kept ones, each group in its order
             out_of = np.zeros(len(slots), dtype=bool)
             if ISOMER_VETOES:
                 out_of |= _isomer_vetoes(names, spectra)
             if ISOMER_VETO_ADDUCTS:
                 out_of |= _adduct_vetoes(names, adducts)
+            if SPECTRAL_VETO and spectral:  # the lesser of the two models' missing readings, where two members have both
+                missing = np.array([min(r[0] for r in found) if len(found) == 2 and all(
+                    r is not None and r[0] is not None for r in found) else np.nan for found in readings], dtype=float)
+                if np.isfinite(missing).sum() > 1:
+                    out_of |= np.isfinite(missing) & (missing > SPECTRAL_VETO_LIMIT)
             vetoed = {index for index, out in zip(slots, out_of) if out}
             members = [index for index in members if index not in vetoed] + [index for index in members if index in vetoed]
         if margins is not None and len(slots) > 1:  # in the re-rank's own units: formula-z of the fused weight plus
@@ -4029,6 +4375,12 @@ def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataF
                    str(budget * SIMULATOR_BUDGET_SCALE), "--site", str(SIMULATOR_SITE / "site")]
         if wheels:
             command += ["--wheels", str(_dataset_dir(*SIMULATORS[0][:2]) / "wheels")]
+        if SPECTRAL_VETO or SPECTRAL_LL_RERANK:  # the runner through its side readings' wrapper, the layout kept
+            wrapper = SIMULATOR_SITE / "spectral" / runner  # its runner's own name, as logs and stand-ins read it
+            wrapper.parent.mkdir(parents=True, exist_ok=True)
+            wrapper.write_text(_spectral_source(str(directory / runner),
+                                                SPECTRAL_LL_TABLES["gl" if runner.startswith("gl") else "ice"]))
+            command[1] = str(wrapper)
         if running and SIMULATORS_AT_ONCE:
             _simulator_site_installed(SIMULATOR_SITE / "site", running[0][2])
         _stage(f"Simulating {sum(len(item['cands']) for item in items):,} isomers of {len(items):,} molecules by "
@@ -4055,6 +4407,136 @@ def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataF
         pickle.dump(cached, file)
     os.replace(f"{SIMULATOR_CACHE}.partial", SIMULATOR_CACHE)
     return _simulator_scores(cached, candidates, keys)
+
+
+def _spectral_source(runner: str, table: list) -> str:
+    """A wrapper running the simulator `runner` as main runs it, its scores untouched, that writes beside its output
+    (".spectral.json") each candidate's [missing, ll] by molecule (SPECTRAL_VETO, SPECTRAL_LL_RERANK)"""
+    return f"""import importlib.util, json, sys
+import numpy as np
+spec = importlib.util.spec_from_file_location("simulator_runner", {runner!r})
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+TABLE = np.array({table!r})
+EDGES = np.array([0.01, 0.05, 0.2, 0.5])
+NB, PRESENT, FLOOR = 5, 0.01, 0.01
+TIGHT, WIDE = (0.002, 6.0), (runner.TOL, runner.PPM)
+measured_of, owner, side = {{}}, {{}}, {{}}
+planned, scored = runner.molecule_plan, runner.score_molecule
+def tolerance(mz, tol):
+    return np.maximum(tol[0], np.asarray(mz, float) * tol[1] * 1e-6)
+def nearest_within(query, targets, tol):
+    out = np.full(len(query), -1)
+    if not len(targets) or not len(query):
+        return out
+    at = np.searchsorted(targets, query)
+    left, right = np.clip(at - 1, 0, len(targets) - 1), np.clip(at, 0, len(targets) - 1)
+    pick = np.where(np.abs(targets[left] - query) <= np.abs(targets[right] - query), left, right)
+    ok = np.abs(targets[pick] - query) <= tolerance(query, tol)
+    out[ok] = pick[ok]
+    return out
+def molecule_plan(mol):
+    plan = planned(mol)
+    covered = [sp for sp in (mol.get("spectra") or []) if runner.is_covered(sp)]
+    rel = []
+    for sp, (qm, *_) in zip(covered, plan):
+        m1, i1 = runner.clean_peaks(np.asarray(sp["mz"], np.float64), np.asarray(sp["it"], np.float64),
+                                    float(sp["prec"]), 0.001, 512, 2.0)
+        cm, ci = runner.clean_peaks(m1.astype(np.float64), i1.astype(np.float64), float(sp["prec"]), 0.001, 512, 2.0)
+        cm, ci = np.asarray(cm, np.float64), np.asarray(ci, np.float64)
+        values = ci[np.clip(np.searchsorted(cm, np.asarray(qm, np.float64)), 0, len(cm) - 1)] if len(cm) else \\
+            np.zeros(len(qm))
+        rel.append(values / values.max() if len(values) and values.max() > 0 else values)
+    owner[id(plan)] = str(mol.get("mid"))
+    measured_of[str(mol.get("mid"))] = rel
+    return plan
+def predictions(plan, candidate, cache, merged):
+    out = []
+    for qm, qp, adduct, instr, ce in plan:
+        if ce == ce:
+            found = cache.get((candidate, adduct, instr, ce))
+        else:
+            key = (candidate, adduct, instr)
+            if key not in merged:
+                parts = [cache.get((candidate, adduct, instr, energy)) for energy in runner.SUM_CE]
+                parts = [part for part in parts if part is not None]
+                merged[key] = runner.merge(parts) if len(parts) == len(runner.SUM_CE) else None
+            found = merged[key]
+        if found is not None:
+            mz, it = np.asarray(found[0], float), np.asarray(found[1], float)
+            keep = np.isfinite(mz) & np.isfinite(it) & (it > 0)
+            found = None if not keep.any() else (mz[keep][np.argsort(mz[keep])], (it[keep] / it[keep].max())[np.argsort(mz[keep])])
+        out.append(found)
+    return out
+def missing(query_mz, measured, mz, it):
+    order = np.argsort(query_mz)
+    at = nearest_within(mz, np.asarray(query_mz, float)[order], TIGHT)
+    here = np.where(at >= 0, np.asarray(measured, float)[order][np.clip(at, 0, None)], 0.0) if len(query_mz) else np.zeros(len(mz))
+    gone = it[here < PRESENT]
+    return float(gone.max()) if len(gone) else 0.0
+def likelihoods(plan, measured, found, members):
+    total, read = np.zeros(len(members)), np.zeros(len(members))
+    for s, (query_mz, *_) in enumerate(plan):
+        have = [i for i, c in enumerate(members) if found[c][s] is not None]
+        if len(have) < 2 or s >= len(measured):
+            continue
+        position_mz = np.concatenate([found[members[i]][s][0][found[members[i]][s][1] >= FLOOR] for i in have])
+        position_r = np.concatenate([found[members[i]][s][1][found[members[i]][s][1] >= FLOOR] for i in have])
+        owner_of = np.concatenate([np.full(int((found[members[i]][s][1] >= FLOOR).sum()), k) for k, i in enumerate(have)])
+        by_mz = np.argsort(position_mz, kind="stable")
+        position_mz, position_r, owner_of = position_mz[by_mz], position_r[by_mz], owner_of[by_mz]
+        if not len(position_mz):
+            continue
+        cluster = np.concatenate([[0], np.cumsum(np.diff(position_mz) > tolerance(position_mz[:-1], WIDE))])
+        predicted = np.zeros((len(have), int(cluster[-1]) + 1))
+        np.maximum.at(predicted, (owner_of, cluster), position_r)
+        order = np.argsort(query_mz)
+        q, m = np.asarray(query_mz, float)[order], np.asarray(measured[s], float)[order]
+        at = nearest_within(position_mz, q, WIDE)
+        seen = np.zeros(predicted.shape[1])
+        np.maximum.at(seen, cluster, np.where(at >= 0, m[np.clip(at, 0, None)], 0.0) if len(q) else 0.0)
+        seen_bin = np.searchsorted(EDGES, seen, side="right")
+        for k, i in enumerate(have):
+            counts = np.bincount(np.searchsorted(EDGES, predicted[k], side="right") * NB + seen_bin, minlength=NB * NB)
+            total[i] += float((counts.reshape(NB, NB) * TABLE).sum())
+            read[i] += 1
+    return [float(t / r) if r else None for t, r in zip(total, read)]
+def score_molecule(plan, cands, cache):
+    result = scored(plan, cands, cache)
+    mid = owner.get(id(plan))
+    if mid is None:
+        return result
+    try:
+        from rdkit import Chem
+        from rdkit.Chem import rdMolDescriptors
+        measured, merged = measured_of.get(mid, []), {{}}
+        found = {{c: predictions(plan, c, cache, merged) for c in cands}}
+        out = {{}}
+        for c in cands:
+            values = [missing(plan[s][0], measured[s], *p) for s, p in enumerate(found[c]) if p is not None and s < len(measured)]
+            out[c] = [float(np.mean(values)) if values else None, None]
+        groups = {{}}
+        for c in cands:
+            molecule = Chem.MolFromSmiles(c)
+            if molecule is not None:
+                groups.setdefault(rdMolDescriptors.CalcMolFormula(molecule), []).append(c)
+        for members in groups.values():
+            if len(members) > 1:
+                for c, value in zip(members, likelihoods(plan, measured, found, members)):
+                    out[c][1] = value
+        side[mid] = out
+    except Exception as error:  # the side readings never cost the runner's own scores
+        side[mid] = {{"error": repr(error)[:300]}}
+    return result
+runner.molecule_plan, runner.score_molecule = molecule_plan, score_molecule
+code = runner.main(sys.argv[1:])
+try:
+    with open(sys.argv[3] + ".spectral.json", "w") as file:
+        json.dump(side, file)
+except Exception:
+    pass
+sys.exit(code)
+"""
 
 
 def _simulator_started(command: list[str]) -> tuple:
@@ -4103,6 +4585,13 @@ def _simulator_finished(number: int, command: list[str], started: tuple, scores:
     for molecule_id, by_smiles in found.items():
         scores.setdefault(ids[molecule_id], [{} for _ in SIMULATORS])[number] = {
             smiles: float(value) for smiles, value in by_smiles.items() if value is not None}
+    side = Path(f"{output}.spectral.json")
+    if side.is_file():  # the wrapper's readings (SPECTRAL_VETO, SPECTRAL_LL_RERANK)
+        readings = json.loads(side.read_text())
+        errors = sum(1 for found in readings.values() if "error" in found)
+        _SPECTRAL_SIDE[number] = {ids[molecule_id]: found for molecule_id, found in readings.items()
+                                  if molecule_id in ids and "error" not in found}
+        _stage(f"{runner}: side readings of {len(_SPECTRAL_SIDE[number]):,} molecules ({errors} errors)")
     return "stopped" if status is None and stopped else status
 
 

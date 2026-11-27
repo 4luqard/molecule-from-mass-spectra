@@ -164,7 +164,10 @@ def cell(identifier, source):
     return {"cell_type": "code", "id": identifier, "execution_count": None,
             "metadata": {}, "outputs": [], "source": source}
 
-cells = [cell("offline-files", bootstrap), cell("main", files["main.py"].decode("utf-8"))]
+# The second cell runs the main.py the first restored, in the notebook's namespace as its own source would run: one
+# copy of it in the notebook, not two (Kaggle refuses a push over 1 MiB, and main.py alone is a third of that)
+cells = [cell("offline-files", bootstrap),
+         cell("main", "exec(compile(Path(__file__).read_text(encoding='utf-8'), __file__, 'exec'))\n")]
 kernelspec = {"display_name": "Python 3", "language": "python", "name": "python3"}
 json.dump({"cells": cells, "metadata": {"kernelspec": kernelspec}, "nbformat": 4, "nbformat_minor": 5}, sys.stdout)
 PYTHON
