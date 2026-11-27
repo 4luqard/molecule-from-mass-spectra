@@ -16,6 +16,9 @@ def vetoes_only(monkeypatch):
     monkeypatch.setattr(main, "FRAGMENT_RERANK", 0.0)
     monkeypatch.setattr(main, "ISOMER_VETOES", False)
     monkeypatch.setattr(main, "ISOMER_VETO_ADDUCTS", True)
+    monkeypatch.setattr(main, "CHAIN_RERANK", 0.0)
+    monkeypatch.setattr(main, "SPECTRAL_VETO", False)
+    monkeypatch.setattr(main, "SPECTRAL_LL_RERANK", 0.0)
 
 
 def reranked(smiles: list[str], adducts: set[str] | None, margins: dict | None = None) -> list[str]:
