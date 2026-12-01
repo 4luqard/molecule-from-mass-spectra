@@ -185,22 +185,77 @@ if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
 
-def test_a_prefetched_read_of_the_parts_equals_a_direct_one(monkeypatch):
+def _write_part(directory, structures, annotations, masses):
+    """A PubChem part of these (sorted) masses in the dataset's layout: its structures' mass, off and smiles arrays,
+    then its annotations' ik14, lsid, lpmid and np arrays, each file named by its prefix"""
+    smiles = [f"C{'C' * i}O" for i in range(len(masses))]
+    (directory / structures).parent.mkdir(parents=True, exist_ok=True)
+    arrays = {f"{structures}mass": np.asarray(masses, np.float64),
+              f"{structures}off": np.cumsum([0] + [len(found) for found in smiles]).astype(np.int64),
+              f"{structures}smiles": np.frombuffer("".join(smiles).encode(), np.uint8),
+              f"{annotations}ik14": np.array([f"{structures[:4]}{i:010d}" for i in range(len(masses))], dtype="S14"),
+              f"{annotations}lsid": np.linspace(0, 3, len(masses)).astype(np.float16),
+              f"{annotations}lpmid": np.linspace(3, 0, len(masses)).astype(np.float16),
+              f"{annotations}np": (np.arange(len(masses)) % 8).astype(np.uint8)}
+    for name, array in arrays.items():
+        np.save(directory / f"{name}.npy", array)
+
+
+def test_a_prefetched_read_of_the_parts_equals_a_direct_one(tmp_path, monkeypatch):
     """_prefetched_pubchem reads the parts in a thread; the next _pubchem_parts waits for it and serves the same arrays
-    a direct read gives, read once"""
+    a direct read gives, read once: PUBCHEM_LOADED's into memory, the rest memory-mapped"""
+    for number, (structures, annotations) in enumerate(main.PUBCHEM_PARTS):
+        _write_part(tmp_path, structures, annotations, 100.0 * (number + 1) + np.arange(5) / 10)
+    monkeypatch.setattr(main, "PUBCHEM", True)
+    monkeypatch.setattr(main, "PUBCHEM_PREFETCH", True)
+    monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
     monkeypatch.setattr(main, "_PUBCHEM", None)
-    direct = main._pubchem_parts(PUBCHEM_DIR)
+    direct = main._pubchem_parts(tmp_path)
     monkeypatch.setattr(main, "_PUBCHEM", None)
-    assert main._pubchem_dir() == PUBCHEM_DIR
+    loaded, load = [], np.load
+    monkeypatch.setattr(main.np, "load", lambda path, *args, **kwargs: loaded.append(path) or load(path, *args, **kwargs))
     thread = main._prefetched_pubchem()
     assert thread is not None
-    prefetched = main._pubchem_parts(PUBCHEM_DIR)
+    prefetched = main._pubchem_parts(tmp_path)
     thread.join()
-    assert len(prefetched) == len(direct) > 0
+    assert len(prefetched) == len(direct) == len(main.PUBCHEM_PARTS)
     for ours, theirs in zip(prefetched, direct):
-        assert ours.keys() == theirs.keys()
+        assert ours.keys() == theirs.keys() == {"mass", "off", "smiles", "ik14", "lsid", "lpmid", "np"}
         assert all(np.array_equal(ours[name], theirs[name]) for name in ours)
-    assert main._pubchem_parts(PUBCHEM_DIR) is prefetched
+        assert all(isinstance(ours[name], np.memmap) == (name not in main.PUBCHEM_LOADED) for name in ours)
+    assert main._pubchem_parts(tmp_path) is prefetched
+    assert len(loaded) == len(set(loaded)) == 7 * len(main.PUBCHEM_PARTS)  # each file read once, by the thread
+
+
+def test_a_missing_part_is_left_out_locally_and_raises_on_kaggle(tmp_path, monkeypatch):
+    """Locally the dataset holds its supplements alone, so a part not there is left out; on Kaggle every part must be
+    mounted, and a read that fails leaves nothing cached"""
+    structures, annotations = main.PUBCHEM_PARTS[1]
+    _write_part(tmp_path, structures, annotations, [100.0, 100.1])
+    monkeypatch.setattr(main, "_PUBCHEM", None)
+    monkeypatch.setattr(main, "KAGGLE_INPUT", tmp_path / "not-kaggle")
+    parts = main._pubchem_parts(tmp_path)
+    assert len(parts) == 1 and parts[0]["mass"].tolist() == [100.0, 100.1]
+    monkeypatch.setattr(main, "_PUBCHEM", None)
+    monkeypatch.setattr(main, "KAGGLE_INPUT", tmp_path)  # a directory, as /kaggle/input is on Kaggle
+    with pytest.raises(FileNotFoundError, match="lacks the PubChem part"):
+        main._pubchem_parts(tmp_path)
+    assert main._PUBCHEM is None
+
+
+def test_a_dataset_is_found_where_kaggle_mounts_it_else_in_data_external(tmp_path, monkeypatch):
+    """New notebooks mount a dataset under datasets/<owner>/, old ones at the input's root, and those come first;
+    locally it is in data/external of the working directory or a parent; nowhere at all is an error"""
+    kaggle, work = tmp_path / "input", tmp_path / "repo" / "notebooks"
+    work.mkdir(parents=True)
+    monkeypatch.setattr(main, "KAGGLE_INPUT", kaggle)
+    monkeypatch.chdir(work)
+    with pytest.raises(FileNotFoundError, match="No directory holds someone/some-data"):
+        main._dataset_dir("someone", "some-data")
+    for found in (tmp_path / "repo" / "data" / "external" / "some-data", kaggle / "some-data",
+                  kaggle / "datasets" / "someone" / "some-data"):
+        found.mkdir(parents=True)
+        assert main._dataset_dir("someone", "some-data").resolve() == found.resolve()
 
 
 def test_no_prefetch_without_pubchem(monkeypatch):

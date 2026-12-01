@@ -141,11 +141,16 @@ def test_validate_saves_every_split(tmp_path, monkeypatch, processes):
     monkeypatch.setattr(main, "DENOVO", False)
     monkeypatch.setattr(main, "ANALOGS", False)  # its Morgan table is made for the guessing these ranks stand in for
     monkeypatch.setattr(main, "FITTED_RANKER", False)
+    monkeypatch.setattr(main, "PUBCHEM", False)  # its parts and FPNet's pool and peaks are read before the splits fork,
+    monkeypatch.setattr(main, "FPNET", False)  # for the guessing these ranks stand in for: datasets of gigabytes
     monkeypatch.setattr(main, "VALIDATION_PROCESSES", processes)
     for name in ("ANALOG_CACHE", "CANDIDATES", "FPNET_CACHE", "FPNET_EXTRA", "FPNET_FRAGMENT_UNTIL", "METRIC_DISTINCT",
                  "PUBCHEM_FPNET_UNTIL", "SIMULATORS", "SPEC2MOL_POOL", "SPEC2MOL_TIER", "_QUERY_PEAKS"):
         monkeypatch.setattr(main, name, getattr(main, name))  # _validate sets them for itself; later tests keep theirs
     monkeypatch.setattr(main, "_train_vectors", lambda data_dir: None)
+    pd.DataFrame({"inchikey14": pd.Series([], dtype=str), "identity_group": pd.Series([], dtype=np.int64)}).to_parquet(
+        tmp_path / main.FPNET_FOLDS[2])  # no group names these keys, so each is its own identity, as on Kaggle's folds
+    monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
     monkeypatch.setattr(main, "_cached_train_sources", lambda data_dir, train: sources)
     monkeypatch.setattr(main, "_validation_ranks", ranks)
     monkeypatch.setitem(sys.modules, "cache", types.SimpleNamespace(GlobalCache=_Cache))
@@ -165,6 +170,22 @@ def test_validate_saves_every_split(tmp_path, monkeypatch, processes):
         withheld = [np.isin(others, held_out).all() for scored, held_out in calls if np.array_equal(scored, test_like)]
         assert sorted(withheld) == [False, True, True, True]  # np's library keeps its molecules' other sources,
         # novel's, outside's and lowdoc's do not
+
+
+def test_twins_the_metric_reads_as_one_structure_are_withheld_together(tmp_path, monkeypatch):
+    """A spectrum's identity is its InChIKey14's identity group, which tautomers the metric reads as one structure share,
+    so withholding a molecule withholds every source of its twins; a key no group names is its own identity alone"""
+    pd.DataFrame({"inchikey14": ["AAAAAAAAAAAAAA", "BBBBBBBBBBBBBB", "CCCCCCCCCCCCCC"],
+                  "identity_group": [7, 7, 9]}).to_parquet(tmp_path / main.FPNET_FOLDS[2])
+    monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
+    keys = ["BBBBBBBBBBBBBB", "AAAAAAAAAAAAAA", "DDDDDDDDDDDDDD", "CCCCCCCCCCCCCC", "EEEEEEEEEEEEEE", "DDDDDDDDDDDDDD"]
+    identities = main._identities(pd.Series(keys))
+    assert identities[0] == identities[1] == 7 and identities[3] == 9  # A and B are twins, C is apart
+    assert identities[2] == identities[5] < 0 and identities[4] < 0 and identities[4] != identities[2]
+    sources = np.array([10, 11, 12, 13, 14, 15])  # one source per spectrum
+    assert main._sources_of_molecules(sources, identities, np.array([11])).tolist() == [10, 11]  # A's twin B goes too
+    assert main._sources_of_molecules(sources, identities, np.array([12])).tolist() == [12, 15]  # D's other spectrum
+    assert main._sources_of_molecules(sources, identities, np.array([13, 14])).tolist() == [13, 14]
 
 
 

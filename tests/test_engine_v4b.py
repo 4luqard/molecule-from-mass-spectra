@@ -1,9 +1,13 @@
 """ENGINE_V4B: the v4b engine's list beside main's in the fused window."""
 import json
+import subprocess
+import sys
 
 import pandas as pd
 
 import main
+
+POPEN = subprocess.Popen  # the real one, which every command but the runner's still runs with
 
 
 class _Ran:
@@ -17,6 +21,18 @@ class _Ran:
 
     def kill(self):
         pass
+
+
+def _runner(work):
+    """subprocess.Popen as a test patches it, process-wide: _Ran stands in for the runner, which main starts with this
+    interpreter, and any other command runs as ever. main imports torch only as it starts the runner, and a CUDA build of
+    torch runs ldconfig as it is imported: a stand-in given that command breaks torch's import for the whole session."""
+    def popen(command, **options):
+        if isinstance(command, (list, tuple)) and command and command[0] == sys.executable:
+            return _Ran(command, work, **options)
+        return POPEN(command, **options)
+
+    return popen
 
 
 def test_its_list_joins_the_fusion_at_its_weight(monkeypatch):
@@ -43,7 +59,7 @@ def test_its_lists_are_read_best_first(tmp_path, monkeypatch):
         assert "--molecules" in command and command[command.index("--molecules") + 1] == "16"
         return 0
 
-    monkeypatch.setattr(main.subprocess, "Popen", lambda command, **options: _Ran(command, run, **options))
+    monkeypatch.setattr(main.subprocess, "Popen", _runner(run))
     monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
     monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
     monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
@@ -63,6 +79,16 @@ def test_its_first_structure_is_never_below_second(monkeypatch):
     assert placed["m4"] == ["C"]  # no list: unchanged
 
 
+def test_a_full_list_stays_within_the_metric_s_limit_when_v4b_s_structure_joins_it(monkeypatch):
+    """The metric refuses a submission with more than TOP_K guesses for a molecule: placed second, v4b's structure
+    pushes the last of a full list out"""
+    full = [f"C{'C' * i}O" for i in range(main.TOP_K)]
+    monkeypatch.setattr(main, "_metric_identity", lambda smiles: f"KEY{smiles}")
+    monkeypatch.setattr(main, "_V4B_LISTS", {"m1": [("N", "KN")]})
+    placed = main._v4b_second({"m1": full})["m1"]
+    assert placed == [full[0], "N", *full[1:-1]] and len(placed) == main.TOP_K
+
+
 def test_the_v4b_runner_runs_beside_main_until_its_lists_are_needed(tmp_path, monkeypatch):
     order = []
 
@@ -72,7 +98,7 @@ def test_the_v4b_runner_runs_beside_main_until_its_lists_are_needed(tmp_path, mo
         pd.DataFrame({"molecule_id": ["m1"], "rank": [1], "smiles": ["X"], "key": ["KX"], "score": [1.0]}).to_parquet(out)
         return 0
 
-    monkeypatch.setattr(main.subprocess, "Popen", lambda command, **options: _Ran(command, run, **options))
+    monkeypatch.setattr(main.subprocess, "Popen", _runner(run))
     monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
     monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
     monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
@@ -98,7 +124,7 @@ def test_the_runner_is_given_the_tiers_structures(tmp_path, monkeypatch):
         seen["extra"] = command[command.index("--extra") + 1] if "--extra" in command else None
         return 1
 
-    monkeypatch.setattr(main.subprocess, "Popen", lambda command, **options: _Ran(command, run, **options))
+    monkeypatch.setattr(main.subprocess, "Popen", _runner(run))
     monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
     monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
     monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
@@ -117,7 +143,7 @@ def test_a_molecule_takes_the_tier_runs_list_where_its_gap_stands_out(tmp_path, 
                       "gap": [5.0, 1.0]}).to_parquet(out)
         return 0
 
-    monkeypatch.setattr(main.subprocess, "Popen", lambda command, **options: _Ran(command, run, **options))
+    monkeypatch.setattr(main.subprocess, "Popen", _runner(run))
     monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
     monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
     monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)

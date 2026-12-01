@@ -379,19 +379,40 @@ def test_an_unmatched_molecule_can_rank_its_tier_without_documentation(monkeypat
 def test_an_outside_tier_leaves_the_pool_s_structures_out(monkeypatch):
     """With `outside` (UNMATCHED_TIER_OUTSIDE) a tier list drops the pool's structures and keeps the rest in their
     order; in the outside split the answer counts as no pool structure"""
+    monkeypatch.setattr(main, "TIER_NP_PRIOR", 0.0)  # the prior reorders the rest by design (the test below)
+    arguments = _outside_tier(monkeypatch)
+    assert [key for _, key in main._tier_guesses(*arguments)] == ["POOLPOOLPOOLPO", "OTHEROTHEROTHE", "THIRDTHIRDTHIR"]
+    assert [key for _, key in main._tier_guesses(*arguments, True)] == ["OTHEROTHEROTHE", "THIRDTHIRDTHIR"]
+    monkeypatch.setattr(main, "_OUTSIDE", {"m_0": "POOLPOOLPOOLPO"})
+    assert [key for _, key in main._tier_guesses(*arguments, True)] == [
+        "POOLPOOLPOOLPO", "OTHEROTHEROTHE", "THIRDTHIRDTHIR"]
+
+
+def test_the_np_prior_lifts_the_outside_structure_it_favours(monkeypatch):
+    """With TIER_NP_PRIOR, each structure an outside tier list keeps gains its natural-product prior, standardized over
+    those kept, times the weight: one the prior favours passes one FPNet scores higher, and a list that is not outside
+    keeps FPNet's order"""
+    arguments = _outside_tier(monkeypatch)
+    arguments[3][2, 0] = 0b00100000  # the third structure holds bit 2, which the logits leave at 0 but the prior favours
+    monkeypatch.setattr(main, "_NP_PRIOR", np.r_[np.zeros(2, np.float32), np.ones(1, np.float32),
+                                                 np.zeros(10223, np.float32)])
+    monkeypatch.setattr(main, "TIER_NP_PRIOR", 2.0)
+    assert [key for _, key in main._tier_guesses(*arguments, True)] == ["THIRDTHIRDTHIR", "OTHEROTHEROTHE"]
+    assert [key for _, key in main._tier_guesses(*arguments)] == ["POOLPOOLPOOLPO", "OTHEROTHEROTHE", "THIRDTHIRDTHIR"]
+    monkeypatch.setattr(main, "TIER_NP_PRIOR", 0.5)  # (0 - 1.22) + 0.5 against 0 - 0.5: too light to pass it
+    assert [key for _, key in main._tier_guesses(*arguments, True)] == ["OTHEROTHEROTHE", "THIRDTHIRDTHIR"]
+
+
+def _outside_tier(monkeypatch) -> tuple:
+    """_tier_guesses' arguments for a window of three structures whose f.z are 2, 1 and 0, the first the pool's"""
     keys = np.array([b"POOLPOOLPOOLPO", b"OTHEROTHEROTHE", b"THIRDTHIRDTHIR"], dtype="S14")
     tier = {"lsid": np.zeros(3, np.float16), "lpmid": np.zeros(3, np.float16), "np": np.zeros(3, np.uint8)}
     packed = np.zeros((3, 1279), np.uint8)
     packed[0, 0], packed[1, 0] = 0b11000000, 0b10000000  # f.z 2, 1 and 0 under logits 1 on the first two bits
     logits = {"m_0": np.r_[np.ones(2, np.float32), np.zeros(10224, np.float32)]}
     monkeypatch.setattr(main, "_POOL_KEYS", np.array([b"POOLPOOLPOOLPO"], dtype="S14"))
-    arguments = ("m_0", 0, 3, packed, np.ones(3, bool), np.array([0, 3, 6, 9]), b"CCOCCNCCC", keys, tier, logits,
-                 np.zeros(0, "S14"), None, None, 0.0)
-    assert [key for _, key in main._tier_guesses(*arguments)] == ["POOLPOOLPOOLPO", "OTHEROTHEROTHE", "THIRDTHIRDTHIR"]
-    assert [key for _, key in main._tier_guesses(*arguments, True)] == ["OTHEROTHEROTHE", "THIRDTHIRDTHIR"]
-    monkeypatch.setattr(main, "_OUTSIDE", {"m_0": "POOLPOOLPOOLPO"})
-    assert [key for _, key in main._tier_guesses(*arguments, True)] == [
-        "POOLPOOLPOOLPO", "OTHEROTHEROTHE", "THIRDTHIRDTHIR"]
+    return ("m_0", 0, 3, packed, np.ones(3, bool), np.array([0, 3, 6, 9]), b"CCOCCNCCC", keys, tier, logits,
+            np.zeros(0, "S14"), None, None, 0.0)
 
 
 def test_a_documented_weight_of_zero_leaves_the_documented_list_out_of_the_order():

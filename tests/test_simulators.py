@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """main's forward-model evidence (SIMULATORS): which candidates are simulated, the runners' input, the re-rank of a
 formula's members by their scores within its own slots, and the commit run's smoke switch."""
+import hashlib
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pytest
 
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
@@ -16,6 +19,7 @@ sys.path.insert(0, parent_dir)
 import main
 
 ROOT = Path(parent_dir)
+POPEN = subprocess.Popen  # the real one, which every command but the runners' still runs with
 BENZOIC = "OC(=O)c1ccccc1"  # C7H6O2
 HYDROXYBENZALDEHYDE = "O=Cc1ccc(O)cc1"  # C7H6O2 too
 SALICYLALDEHYDE = "O=Cc1ccccc1O"  # C7H6O2 too
@@ -71,9 +75,26 @@ def test_without_simulator_scores_the_fragment_rerank_is_unchanged():
 
 def test_the_visible_placeholder_test_is_told_from_the_hidden_one(tmp_path):
     """The commit run reads the visible placeholder test; any other test is the scoring rerun's"""
+    if not (ROOT / "data" / "raw" / "test.parquet").is_file():
+        pytest.skip("the competition's test.parquet is not in data/raw")
     assert main._placeholder(ROOT / "data" / "raw")
     test = pd.read_parquet(ROOT / "data" / "raw" / "test.parquet", columns=["molecule_id", "spectrum_id"])
     test.iloc[1:].to_parquet(tmp_path / "test.parquet")
+    assert not main._placeholder(tmp_path)
+
+
+def test_a_test_is_the_placeholder_when_its_sorted_spectrum_ids_hash_to_it(tmp_path, monkeypatch):
+    """The placeholder is told by the md5 of its spectrum ids sorted, whatever their order in the file: a test one
+    spectrum short is another, and in the scoring rerun no test is the placeholder"""
+    monkeypatch.delenv("KAGGLE_IS_COMPETITION_RERUN", raising=False)
+    monkeypatch.setattr(main, "PLACEHOLDER", hashlib.md5(b"s_1,s_10,s_2").hexdigest())
+    test = pd.DataFrame({"molecule_id": ["m_2", "m_1", "m_1"], "spectrum_id": ["s_2", "s_10", "s_1"]})
+    test.to_parquet(tmp_path / "test.parquet")
+    assert main._placeholder(tmp_path)
+    test.iloc[1:].to_parquet(tmp_path / "test.parquet")
+    assert not main._placeholder(tmp_path)
+    test.to_parquet(tmp_path / "test.parquet")
+    monkeypatch.setenv("KAGGLE_IS_COMPETITION_RERUN", "1")
     assert not main._placeholder(tmp_path)
 
 
@@ -209,6 +230,19 @@ def test_a_simulator_scale_weighs_the_simulators_as_their_weights_times_it(monke
     assert main._fragment_reranked(window, [], scores)[0][0] == BENZOIC
 
 
+def _runners_only(stand_in):
+    """subprocess.Popen as a test patches it, process-wide: `stand_in` takes the runners' commands, which main starts
+    with this interpreter, and any other command runs as ever. main imports torch only as it starts the runners, and a
+    CUDA build of torch runs ldconfig as it is imported: a stand-in given that command breaks torch's import for the whole
+    session."""
+    def popen(command, **options):
+        if isinstance(command, (list, tuple)) and command and command[0] == sys.executable:
+            return stand_in(command, **options)
+        return POPEN(command, **options)
+
+    return popen
+
+
 def _popen(work):
     """subprocess.Popen's stand-in for a runner whose work `work(command)` does at once, ending with status ok"""
     def started(command, **_):
@@ -216,7 +250,7 @@ def _popen(work):
         Path(f"{command[4]}.meta.json").write_text(json.dumps({"status": "ok"}))
         return SimpleNamespace(poll=lambda: 0, wait=lambda timeout=None: 0, kill=lambda: None)
 
-    return started
+    return _runners_only(started)
 
 
 class _Runner:
@@ -250,7 +284,7 @@ def _two_runners(tmp_path, monkeypatch, statuses):
     monkeypatch.setattr(main, "SIMULATORS", (("o", "a", "a.py", 1.0, 1, None), ("o", "b", "b.py", 1.0, 1, True)))
     monkeypatch.setattr(main, "_dataset_dir", lambda *_: tmp_path)
     events = []
-    monkeypatch.setattr(main.subprocess, "Popen", lambda command, **_: _Runner(command, events, statuses))
+    monkeypatch.setattr(main.subprocess, "Popen", _runners_only(lambda command, **_: _Runner(command, events, statuses)))
     scores = main._simulated({7: [(BENZOIC, "KEY1", 3.0), (SALICYLALDEHYDE, "KEY2", 2.0)]}, _peaks())
     return events, scores
 
