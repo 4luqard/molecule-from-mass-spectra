@@ -70,6 +70,19 @@ print("pytest exit", code)
 ONLY_SCRIPTS: set | None = None  # --scripts: the only files of scripts/ packed
 
 
+def _imported(tests: list[str]) -> set[str]:
+    """The named test files and every test module they import, in turn (test_candidate_pools.py reads
+    test_guesses.py's molecules), by file name"""
+    found, named = set(), list(tests)
+    while named:
+        name = named.pop()
+        path = REPO_ROOT / "tests" / name
+        if name not in found and path.is_file():
+            named += [f"{module}.py" for module in re.findall(r"^(?:from|import) (test_\w+)", path.read_text(), re.M)]
+        found.add(name)
+    return found
+
+
 def payload(tests: list[str] | None = None) -> dict[str, str]:
     """The working tree's files PACKED names, lzma-packed and base64-encoded, by path; of the tests only those in `tests`
     if any are named, as Kaggle refuses a notebook over 1 MiB."""
@@ -79,8 +92,10 @@ def payload(tests: list[str] | None = None) -> dict[str, str]:
     if tests and not any("engine2" in name or name == "test_stage_kernel.py" for name in tests):  # Engine 2's port
         files = [path for path in files if not path.name.startswith("engine2_")]  # (28 KB) only for the tests that
         # read it, or the notebook passes Kaggle's 1 MiB
-    if tests:
-        files = [path for path in files if path.parent.name != "tests" or path.name == "conftest.py" or path.name in tests]
+    if tests:  # the helpers every test may read (conftest.py, warm_kernels.py), and the test modules a named one imports
+        tests = _imported(tests)
+        files = [path for path in files if path.parent.name != "tests" or not path.name.startswith("test_")
+                 or path.name in tests]
     if ONLY_SCRIPTS is not None:  # --scripts: the study scripts left out but those the named tests read (1 MiB)
         files = [path for path in files if path.parent.name != "scripts" or path.name in ONLY_SCRIPTS]
     return {str(path.relative_to(REPO_ROOT)): base64.b64encode(lzma.compress(path.read_bytes(), preset=9 | lzma.PRESET_EXTREME)).decode("ascii")
