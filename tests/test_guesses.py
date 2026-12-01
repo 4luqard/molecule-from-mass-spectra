@@ -13,6 +13,7 @@ sys.path.insert(0, parent_dir)
 
 import main
 from main import CATEGORICAL_COLUMNS, TOP_K, _analogs, _legacy_guesses, _placed, _row_vectors, _vectors
+from warm_kernels import main_kernels as warm_up  # noqa: F401 (conftest.py compiles these tests' kernels with it)
 
 APIGENIN = ("O=c1cc(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", "KZNIFHPLKGYRTM", "C15H10O5")
 GENISTEIN = ("O=c1c(-c2ccc(O)cc2)coc2cc(O)cc(O)c12", "TZBJGXHYKVUXJN", "C15H10O5")

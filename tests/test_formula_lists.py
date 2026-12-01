@@ -189,3 +189,9 @@ def test_decimals_read_how_many_places_an_m_z_was_recorded_with():
     """349.0 has none, 349.2 one, 349.24 two, and 349.2373 or more places read as MAX_DECIMALS"""
     found = fl._decimals(np.array([349.0, 349.2, 349.24, 349.237, 349.2373, 349.23734]))
     np.testing.assert_array_equal(found, [0, 1, 2, 3, 3, 3])
+
+
+def warm_up():
+    """Compiles formula_scoring's listing kernel, half a minute of compiling, and the enumeration the reference lists by
+    (tests/conftest.py runs this before the first test): the first case runs here, untimed"""
+    test_kernel_lists_what_the_reference_lists(*CASES[0])

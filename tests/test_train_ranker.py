@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import main
 from reranker import Candidate, ChemistryCache, Evidence, canonical_key, heuristic_scores
+from warm_kernels import main_kernels as warm_up  # noqa: F401 (conftest.py compiles these tests' kernels with it)
 from scripts.train_ranker import (
     FoldData, PENALTIES, _combined_metrics, _composition, _direct_ranks, _evaluate_cv, _identity_sources, _metrics,
     _pack_fold, _prepare_fold, _ranks, _training_arrays,

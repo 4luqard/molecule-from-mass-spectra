@@ -32,14 +32,22 @@ NOISE = (160.51233, 233.33109, 254.61871, 87.04412)  # m/z no part of the molecu
 CHARGES = {"positive": 1, "negative": -1}
 
 
-@pytest.fixture(scope="module")
-def table():
+def _table():
     """_fold_lists of a policy that adds nothing: no library, windows or hypotheses."""
     return fsc._fold_lists(fl.policy_of({}, {}, np.zeros((0, len(ffm.ELEMENTS)), np.int64), BOUNDS), BOUNDS)
 
 
 @pytest.fixture(scope="module")
+def table():
+    return _table()
+
+
+@pytest.fixture(scope="module")
 def molecule():
+    return _molecule()
+
+
+def _molecule():
     """The molecule's spectra as formula_from_spectrum reads them, and the arrays formula_scoring reads."""
     rng = np.random.default_rng(13)
     ions = fsc._reading_ions(pd.Index([adduct for adduct, _, _ in SPECTRA]))
@@ -397,3 +405,15 @@ def test_reads_a_top_cluster_bridged_by_a_weaker_peak_once():
     assert near.sum() == 1 and rank[near][0] == 0
     found = np.sort(target)
     np.testing.assert_allclose(found, np.sort(items["target"][expected]), rtol=0, atol=0)
+
+
+def warm_up():
+    """Compiles the kernels these tests call, a minute of compiling (tests/conftest.py runs this before the first test):
+    the tests that call each kernel first run here, untimed, on the module's own data"""
+    table, molecule = _table(), _molecule()
+    test_lists_the_golden_formulas_formula_from_spectrum_lists(table, "C6H12O6", [0.0], 0.0)
+    test_chooses_the_fragment_peaks_formula_from_spectrum_chooses()
+    test_scores_every_candidate_as_formula_from_spectrum_does(table, molecule)
+    test_ranks_candidates_as_formula_from_spectrum_ranks()
+    test_scores_a_block_of_molecules_as_its_parts_do(table, molecule)
+    test_measures_calibration_errors_as_formula_from_spectrum_does(molecule)

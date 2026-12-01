@@ -17,6 +17,7 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
 import main
+from warm_kernels import main_kernels as warm_up  # noqa: F401 (conftest.py compiles these tests' kernels with it)
 
 ROOT = Path(parent_dir)
 POPEN = subprocess.Popen  # the real one, which every command but the runners' still runs with

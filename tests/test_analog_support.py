@@ -13,6 +13,7 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
 import main
+from warm_kernels import main_kernels as warm_up  # noqa: F401 (conftest.py compiles these tests' kernels with it)
 
 EXTERNAL = Path(parent_dir) / "data" / "external"  # the datasets as Kaggle mounts them
 LIBRARY = EXTERNAL / main.ANALOG_LIBRARY[1]

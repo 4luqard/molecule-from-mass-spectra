@@ -97,3 +97,9 @@ def test_near_matches_every_center_s_window():
                              centers * (1 + rng.choice([-1, 1], 40) * fs.CANDIDATE_PPM * 1e-6)])
     expected = (np.abs(masses[:, None] - centers[None, :]) <= centers[None, :] * fs.CANDIDATE_PPM * 1e-6).any(axis=1)
     np.testing.assert_array_equal(fs._near(masses, centers), expected)
+
+
+def warm_up():
+    """Compiles formula_from_mass' enumerations, by its heteroatom table and by the nested loop (tests/conftest.py runs
+    this before the first test): glucose's window runs here, untimed"""
+    test_lists_the_nested_loops_formulas_in_its_order(180.0634, 10, LIBRARY_BOUNDS)

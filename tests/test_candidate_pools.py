@@ -18,6 +18,7 @@ from main import (
     CATEGORICAL_COLUMNS, _analog_records, _candidate_pools, _guesses, _row_vectors, _streamed_vectors, _vectors,
 )
 from reranker import ChemistryCache, canonical_key, rank_candidates
+from warm_kernels import main_kernels as warm_up  # noqa: F401 (conftest.py compiles these tests' kernels with it)
 from test_guesses import (
     ACACETIN, ACACETIN_SPECTRUM, APIGENIN, APIGENIN_SPECTRUM, FLAVONOIDS, FLAVONOID_SPECTRUM,
     LUTEOLIN, LUTEOLIN_SPECTRUM, _peaks,
@@ -101,13 +102,30 @@ def test_one_candidate_retains_direct_and_distinct_parent_support(chemistry_cach
     assert any(entry.modification == "hydroxy" and entry.sign == -1 for entry in evidence)
 
 
+NONANES = [  # 30 of the 35 C9H20 isomers, by InChIKey14, the order equally scored parents take: the last is the 30th
+    "CCC(C)CC(C)(C)C", "CCC(C)C(C)(C)CC", "CCCC(C)CC(C)C", "CCC(CC)(CC)CC", "CCCCCCCCC", "CCCCC(C)(C)CC",
+    "CCCC(C)C(C)(C)C", "CCC(CC)C(C)(C)C", "CCCC(C)(CC)CC", "CCCC(C)(C)C(C)C", "CCCCC(C)CCC", "CCC(C)CC(C)CC",
+    "CC(C)(C)CC(C)(C)C", "CC(C)CCC(C)(C)C", "CCC(C)CCC(C)C", "CC(C)C(C)(C)C(C)C", "CC(C)CCCC(C)C", "CCC(CC)CC(C)C",
+    "CCCC(C)C(C)CC", "CCC(C)(CC)C(C)C", "CCCC(CC)C(C)C", "CC(C)CC(C)C(C)C", "CCC(C)C(CC)CC", "CCCCCC(C)(C)C",
+    "CCCCC(CC)CC", "CCC(C)(C)C(C)(C)C", "CCC(C)C(C)C(C)C", "CCCCCC(C)CC", "CCC(C)(C)CC(C)C", "CCC(C(C)C)C(C)C",
+]
+NONANE_SPECTRUM = {57.0699: 1.0, 71.0855: 0.5}  # C4H9+ and C5H11+
+NONANOL_SPECTRUM = {57.0699: 1.0, 71.0855: 0.5, 87.0804: 0.3}  # and C5H11O+, a peak moved by the oxygen gained
+
+
 def test_analog_parent_budget_reaches_beyond_the_submission_limit(chemistry_cache):
-    """A thirtieth parent can supply new products even though only 25 guesses are emitted."""
-    train = [(molecule, "[M+H]+", 271.0601, FLAVONOID_SPECTRUM) for molecule in FLAVONOIDS]
-    inputs = _inputs(train, {"luteolin": [("[M+H]+", 287.0550, LUTEOLIN_SPECTRUM)]})
-    first = _candidate_pools(*inputs, parent_limit=25, chemistry_cache=chemistry_cache)["luteolin"]
-    expanded = _candidate_pools(*inputs, parent_limit=30, chemistry_cache=chemistry_cache)["luteolin"]
-    last_parent = canonical_key(FLAVONOIDS[-1][0])
+    """A thirtieth parent can supply new products even though only 25 guesses are emitted. The parents are alkanes:
+    their hydroxylated analogs, alcohols, have no tautomers for the metric's identity to enumerate (a polyphenol's
+    take 0.1 s each, a flavonoid parent's ten of them a second)"""
+    proton = 1.007276452321
+    mz = {smiles: rdMolDescriptors.CalcExactMolWt(Chem.MolFromSmiles(smiles)) + proton for smiles in ("C" * 9, "C" * 9 + "O")}
+    train = [(_molecule(smiles), "[M+H]+", mz["C" * 9], NONANE_SPECTRUM) for smiles in NONANES]
+    inputs = _inputs(train, {"nonanol": [("[M+H]+", mz["C" * 9 + "O"], NONANOL_SPECTRUM)]})
+    first = _candidate_pools(*inputs, parent_limit=25, chemistry_cache=chemistry_cache)["nonanol"]
+    expanded = _candidate_pools(*inputs, parent_limit=30, chemistry_cache=chemistry_cache)["nonanol"]
+    assert {entry.parent_key for candidate in first for entry in candidate.evidence} == {
+        canonical_key(smiles) for smiles in NONANES[:25]}
+    last_parent = canonical_key(NONANES[-1])
     assert all(entry.parent_key != last_parent for candidate in first for entry in candidate.evidence)
     from_last = {candidate.key for candidate in expanded if any(entry.parent_key == last_parent for entry in candidate.evidence)}
     assert from_last - {candidate.key for candidate in first}

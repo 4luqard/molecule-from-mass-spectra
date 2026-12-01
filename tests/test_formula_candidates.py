@@ -54,3 +54,9 @@ def test_lists_formulas_past_the_quantile_bounds():
     for formula in ("C11H11Br2N5O", "C10H16N5O12P3"):
         assert _listed(formula, [_formula_mass(formula)])
 
+
+
+def warm_up():
+    """Compiles formula_from_mass' enumeration (tests/conftest.py runs this before the first test): the first test runs
+    here, untimed"""
+    test_lists_a_formula_one_spectrum_weighs_though_their_median_misses()
