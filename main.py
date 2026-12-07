@@ -2596,6 +2596,11 @@ def _fpnet_folds(spectra: pd.DataFrame) -> dict[str, tuple[int, ...]]:
             for molecule_id, key in answers.items()}
 
 
+_FPNET_KEYED_FROM: int | None = None  # the first row past train's own: registered sets' and the external library's
+# rows are numbered by what a run appends, so the same rows can name other molecules in another run; _fpnet_logits keys
+# such molecules' logits by molecule too (train's rows stay keyed as before, so their cached logits stay valid)
+
+
 def _fpnet_logits(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None = None) -> dict[str, np.ndarray]:
     """_fpnet_computed's logits of each molecule, those FPNET_CACHE holds read from it and the rest kept there.
 
@@ -2615,6 +2620,8 @@ def _fpnet_logits(peaks: pd.DataFrame, models: dict[str, tuple[int, ...]] | None
     stored = pickle.loads(path.read_bytes()) if path.is_file() else {}
     every = tuple(range(len(FPNET_CHECKPOINTS)))
     keys = {molecule_id: (np.asarray(rows, np.int64).tobytes(), (models or {}).get(molecule_id, every))
+            + ((str(molecule_id),) if _FPNET_KEYED_FROM is not None and np.max(np.asarray(rows)) >= _FPNET_KEYED_FROM
+               else ())
             for molecule_id, rows in peaks.groupby("molecule_id", sort=False).groups.items()}
     missing = [molecule_id for molecule_id, key in keys.items() if key not in stored]
     if missing:
@@ -5554,7 +5561,8 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     from cache import GlobalCache  # local only, and gitignored as in the polymer prediction project
 
     global ANALOG_CACHE, CANDIDATES, FPNET_CACHE, FPNET_EXTRA, FPNET_FRAGMENT_UNTIL, METRIC_DISTINCT, \
-        PUBCHEM_FPNET_UNTIL, SIMULATOR_CACHE, SIMULATORS, SPEC2MOL_POOL, SPEC2MOL_TIER, _QUERY_PEAKS, _UNTRAINED
+        PUBCHEM_FPNET_UNTIL, SIMULATOR_CACHE, SIMULATORS, SPEC2MOL_POOL, SPEC2MOL_TIER, _QUERY_PEAKS, _UNTRAINED, \
+        _EXTERNAL_FROM, _FPNET_KEYED_FROM
     ANALOG_CACHE = data_dir.parent / "cache" / "analogs"
     FPNET_CACHE = data_dir.parent / "cache" / "fpnet"
     METRIC_DISTINCT = VALIDATION_DISTINCT  # monotone by construction, and minutes of tautomer canonicalization here
@@ -5594,6 +5602,7 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
     chosen_sets = {}  # each registered set a requested split reads: its sources and the rows they are guessed from
     external_peaks, external = None, np.empty(0, np.int64)  # a set's own spectra, past train's rows
     train_rows = len(train)
+    _FPNET_KEYED_FROM = train_rows  # rows past train's own are numbered by what a run appends: key their logits by molecule
     if requested & set_splits:
         adducts = pd.read_parquet(data_dir / "train.parquet", columns=["adduct"])["adduct"].to_numpy()
         units = pd.read_parquet(data_dir / "train.parquet", columns=["collision_energy_orig_units"])[
@@ -5625,6 +5634,14 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
                                                  np.isin(units, KNOWN_ENERGY) if spec.get("energy_known") else None)
                 console.log(f"Set {name}: {len(chosen_sets[name][0]):,} molecules, "
                             f"{int(chosen_sets[name][1].sum()):,} spectra")
+    library_sources = np.empty(0, np.int64)  # EXTERNAL_LIBRARY's sources: in every split's library, none withheld, as
+    if EXTERNAL_LIBRARY:  # the submission matches them (EXTERNAL_FIRST's lead); validation once lacked them (the 7 Dec audit)
+        base = len(train)
+        train, sources, libraries, row_vectors, _, _ = _with_external(
+            train, sources, libraries, row_vectors, np.asarray(train["adduct"].astype(str)), [_external_library()])
+        library_sources = np.unique(sources[base:])
+        _EXTERNAL_FROM = base
+        console.log(f"External library: {len(train) - base:,} spectra of {len(library_sources):,} structures")
     policy, model = _ranking_policy(data_dir) if FITTED_RANKER else ({}, None)
     if ANALOGS and ANALOG_TIES == "prior":
         _train_morgan(train)  # once, before the splits fork
@@ -5643,7 +5660,7 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
             return
     learned = _denovo_rules(data_dir, sources, holdout, folds, test_like) if DENOVO and not FITTED_RANKER else None
     identities = _identities(train["inchikey14"])
-    withheld = _sources_of_molecules(sources, identities, test_like)
+    withheld = np.setdiff1d(_sources_of_molecules(sources, identities, test_like), library_sources)
     learned_withheld = _withheld_rules(data_dir, sources, withheld, learned) if learned is not None else None
     apart = np.concatenate([holdout, test_like, external])  # in no split's library
     policy_path = Path(os.environ.get("RERANKER_POLICY", data_dir.parent / "cache/reranker/policy.json"))
@@ -5680,9 +5697,10 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
                                                test_like, row_vectors, memos, policy=policy, model=model,
                                                chemistry_cache=chemistry_cache, novel_of=_novel_of(learned_withheld, -1),
                                                label=TEST_LIKE_LOWDOC_SPLIT, lowdoc=True)
-        molecule_of = pd.Series(identities).groupby(sources).first() if chosen_sets else None
+        own_rows = ~np.isin(sources, library_sources)  # a record split's other sources are train's, as before
+        molecule_of = pd.Series(identities[own_rows]).groupby(sources[own_rows]).first() if chosen_sets else None
         for name, (picked, rows_of_set) in chosen_sets.items():
-            everything = _sources_of_molecules(sources, identities, picked)
+            everything = np.setdiff1d(_sources_of_molecules(sources, identities, picked), library_sources)
             for split, condition in registered[name]["splits"].items():
                 reach, as_outside, as_lowdoc = VERIFICATION_CONDITIONS[condition]
                 scored = picked if reach == "molecule" else \
