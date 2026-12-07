@@ -5146,6 +5146,15 @@ def _with_external(train: pd.DataFrame, sources: np.ndarray, libraries: np.ndarr
             peaks)
 
 
+def _joined_column(values: np.ndarray, frames: list[pd.DataFrame], column: str, missing: str = "None") -> np.ndarray:
+    """A per-row array of train extended as _with_external extends train: the registered sets' own rows after train's,
+    in the frames' order, each its file's `column` as text, or `missing` where a file lacks the column (as a missing
+    value of train's own reads with astype(str))"""
+    return np.concatenate([np.asarray(values, dtype=object)] + [
+        frame[column].astype(str).to_numpy(dtype=object) if column in frame else np.full(len(frame), missing, dtype=object)
+        for frame in frames])
+
+
 def _identities(keys: pd.Series) -> np.ndarray:
     """Each train spectrum's identity: FPNET_FOLDS' identity group of its InChIKey14, which the metric's tautomer
     canonicalization reads as one structure. Withholding only a molecule's InChIKey14 leaves such a twin in the library,
@@ -5594,9 +5603,14 @@ def _validate(data_dir: Path, train: pd.DataFrame, run_dir: Path | None = None) 
         if frames:
             train, sources, libraries, row_vectors, adducts, external_peaks = _with_external(
                 train, sources, libraries, row_vectors, adducts, list(frames.values()))
+            units = _joined_column(units, list(frames.values()), "collision_energy_orig_units")
             external = np.unique(sources[train_rows:])
             _UNTRAINED = set(np.asarray(train["inchikey14"][train_rows:]).astype(str)) \
                 - set(pd.read_parquet(_dataset_dir(*FPNET_FOLDS[:2]) / FPNET_FOLDS[2], columns=["inchikey14"])["inchikey14"])
+        lengths = {"train": len(train), "sources": len(sources), "libraries": len(libraries), "adducts": len(adducts),
+                   "units": len(units)}
+        if len(set(lengths.values())) != 1:  # every per-row array must follow train's rows, appended ones too
+            raise ValueError(f"per-row arrays out of step with train: {lengths}")
         answers = train["inchikey14"].to_numpy()
         panel_keys = set(np.asarray(answers).astype(str)[np.isin(sources, test_like)])
         for name, spec in registered.items():
