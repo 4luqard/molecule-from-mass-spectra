@@ -5357,6 +5357,11 @@ def _validation_ranks(
 def _set_ranks(settings: dict, *arguments, **options) -> pd.Series:
     """_validation_ranks under a registered set's `settings`, restored after: a set no spec2mol is fair to, say, turns
     it off for its own splits alone."""
+    lacked = {name: value for name, value in settings.items() if name not in globals()}
+    asked = {name: value for name, value in lacked.items() if value not in (False, 0, None)}
+    if asked:  # a setting that would turn on what this code does not have: the set cannot be read as registered
+        raise ValueError(f"a registered set asks for settings this code lacks: {asked}")
+    settings = {name: value for name, value in settings.items() if name in globals()}  # a lacked feature is off already
     kept = {name: globals()[name] for name in settings}
     globals().update(settings)
     try:
