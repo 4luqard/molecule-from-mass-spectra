@@ -59,9 +59,10 @@ KERNEL_DIR = REPO_ROOT / "build" / "validation"
 RUNS_DIR = REPO_ROOT / "runs"
 INPUT_DIR = Path("/kaggle/input")  # where Kaggle mounts the kernel's last output, holding its warm caches
 CACHE_ROOT = Path("/tmp/cache")  # main's data/cache/, data/raw/ being /tmp/raw/ on Kaggle
-KEPT_CACHES = {"halves": 3, "peaks": 3, "analogs": 30, "learned": 2, "fpnet": 2, "simulated": 6}  # CACHE_ROOT's directories carried to the next run, the newest files of each:
+KEPT_CACHES = {"halves": 3, "peaks": 3, "analogs": 30, "learned": 2, "fpnet": 2, "simulated": 12}  # CACHE_ROOT's directories carried to the next run, the newest files of each:
 # denovo.halves' splits of train molecules, denovo.learn's peaks of the rows it reads and its rules, and main's analog
-# parent rankings of each split, one per version of their code and data
+# parent rankings of each split, one per version of their code and data; simulated holds the scores and, since 7 Dec,
+# their side readings (*.side.pickle) beside them, so twice the files
 CACHE_DIR = "validation-cache"  # the output directory keeping warm caches for the next run
 SIMULATORS = ["ahmedberatozer/casmi26-iceberg", "ahmedberatozer/casmi26-glacier"]  # main.SIMULATORS' runners
 DOCKER_IMAGE = "gcr.io/kaggle-private-byod/python@sha256:37c64f7dd9c54116ecd1bcc88817c5469b88387388fade02bfa8bf3fc647d461"

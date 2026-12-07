@@ -489,6 +489,11 @@ SIMULATORS_AT_ONCE = True  # the runners run side by side, each its own process 
 # run (the placeholder's 16 molecules, 83 s and 48 s, scaled to 400); the runners cut their batches when the GPU's
 # memory runs short. False runs them in turn
 SIMULATOR_CACHED_ONLY = False  # validation: simulate nothing, a candidate SIMULATOR_CACHE lacks goes unscored and is counted
+SIMULATOR_SIDE_MISSING = True  # validation with SPECTRAL_VETO or SPECTRAL_LL_RERANK: an isomer whose scores the cache
+# holds without its side readings is simulated again, so a simulating run fills them in. The cache kept scores alone
+# until 7 Dec, so an isomer read from it had no readings and the spectral veto never acted on it: cached-only runs
+# judged the stack without its spectral veto, and a later split kept only what it simulated itself. A cached-only run
+# simulates nothing either way and reads the readings the cache holds (_simulated_side_cache)
 SIMULATOR_SHARDS = 1  # validation: kernels filling the cache side by side, a molecule's id naming the one that simulates it,
 SIMULATOR_SHARD = 0  # whatever each has done so far, so none falls between them; the files they leave are read as one
 ENGINE_V4B: str | None = "scripts/v4b_runner.py"  # scripts/v4b_runner.py (submit.sh packs it beside main.py), which ranks each test
@@ -4352,10 +4357,16 @@ def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataF
     """
     candidates = {molecule_id: _isomers(window) for molecule_id, window in windows.items()}
     cached = _simulated_cache() if SIMULATOR_CACHE else {}
+    sided = bool(SIMULATOR_CACHE) and bool(SPECTRAL_VETO or SPECTRAL_LL_RERANK)
+    side = _simulated_side_cache() if sided else {}
     keys = _simulator_keys(peaks) if SIMULATOR_CACHE else {}
-    wanted = {molecule_id: [smiles for smiles in found
-                            if None in cached.get(keys.get(molecule_id), {}).get(smiles, [None])]
-              for molecule_id, found in candidates.items()}  # one model's budget leaves an isomer with the other's score
+
+    def missing(molecule_id: str, smiles: str) -> bool:  # one model's budget leaves an isomer with the other's score
+        if None in cached.get(keys.get(molecule_id), {}).get(smiles, [None]):
+            return True
+        return sided and SIMULATOR_SIDE_MISSING and None in side.get(keys.get(molecule_id), {}).get(smiles, [None])
+    wanted = {molecule_id: [smiles for smiles in found if missing(molecule_id, smiles)]
+              for molecule_id, found in candidates.items()}
     items = [item for item in _simulator_items(peaks, {key: found for key, found in wanted.items() if found})
              if item["spectra"]][:SIMULATED_MOLECULES]
     if SIMULATOR_SHARDS > 1:
@@ -4364,10 +4375,13 @@ def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataF
         known = sum(len(found) for found in candidates.values()) - sum(len(found) for found in wanted.values())
         _stage(f"Simulator cache: {known:,} isomers known, {sum(len(item['cands']) for item in items):,} missing")
     ids = {str(molecule_id): molecule_id for molecule_id in candidates}
+    if sided:
+        _side_from_cache(side, candidates, keys)  # what the cache holds, before any runner adds to it
     if not SIMULATORS or (not items and not SIMULATOR_CACHE) or SIMULATOR_CACHED_ONLY:
         return _simulator_scores(cached, candidates, keys) if SIMULATORS else {}
     if not items:
         return _simulator_scores(cached, candidates, keys)
+    _SPECTRAL_SIDE.clear()  # the runners' readings of this run alone, merged into the cache below
     import torch
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":
@@ -4413,6 +4427,28 @@ def _simulated(windows: dict[str, list[tuple[str, str, float]]], peaks: pd.DataF
     with open(f"{SIMULATOR_CACHE}.partial", "wb") as file:
         pickle.dump(cached, file)
     os.replace(f"{SIMULATOR_CACHE}.partial", SIMULATOR_CACHE)
+    if sided:  # the readings kept beside the scores, and every molecule's rebuilt from them
+        fresh = {number: _SPECTRAL_SIDE.get(number, {}) for number in range(len(SIMULATORS))}
+        for number, by_molecule in fresh.items():
+            for molecule_id, by_smiles in by_molecule.items():
+                if molecule_id in keys:
+                    known = side.setdefault(keys[molecule_id], {})
+                    for smiles, reading in by_smiles.items():
+                        known.setdefault(smiles, [None] * len(SIMULATORS))[number] = reading
+        for molecule_id, models in scores.items():  # an isomer scored without a reading (the wrapper's error) is kept as
+            if molecule_id not in keys:  # simulated, [None, None], or every run would simulate it again
+                continue
+            known = side.setdefault(keys[molecule_id], {})
+            for number, by_smiles in enumerate(models):
+                for smiles in by_smiles:
+                    entry = known.setdefault(smiles, [None] * len(SIMULATORS))
+                    if entry[number] is None:
+                        entry[number] = [None, None]
+        path = _side_cache_path()
+        with open(f"{path}.partial", "wb") as file:
+            pickle.dump(side, file)
+        os.replace(f"{path}.partial", path)
+        _side_from_cache(side, candidates, keys)
     return _simulator_scores(cached, candidates, keys)
 
 
@@ -4614,6 +4650,8 @@ def _simulated_cache() -> dict[str, dict[str, list]]:
     first run."""
     scores = {}
     for path in sorted(SIMULATOR_CACHE.parent.glob("*.pickle")):
+        if path.name.endswith(".side.pickle"):  # _simulated_side_cache's
+            continue
         with open(path, "rb") as file:
             for molecule_id, by_smiles in pickle.load(file).items():
                 known = scores.setdefault(molecule_id, {})
@@ -4621,6 +4659,38 @@ def _simulated_cache() -> dict[str, dict[str, list]]:
                     known[smiles] = [new if new is not None else old for new, old in
                                      zip(values, known.get(smiles, [None] * len(values)))]
     return scores
+
+
+def _side_cache_path() -> Path:
+    """Where _simulated keeps the side readings beside SIMULATOR_CACHE's scores (a *.pickle, so validation runs carry it)"""
+    return SIMULATOR_CACHE.with_name(f"{SIMULATOR_CACHE.stem}.side.pickle")
+
+
+def _simulated_side_cache() -> dict[str, dict[str, list]]:
+    """The side readings of every *.side.pickle beside SIMULATOR_CACHE: each SIMULATORS model's [missing, ll] by
+    molecule key then SMILES, as _simulated_cache reads the scores; empty before a run that kept them."""
+    readings = {}
+    for path in sorted(SIMULATOR_CACHE.parent.glob("*.side.pickle")):
+        with open(path, "rb") as file:
+            for key, by_smiles in pickle.load(file).items():
+                known = readings.setdefault(key, {})
+                for smiles, values in by_smiles.items():
+                    known[smiles] = [new if new is not None else old for new, old in
+                                     zip(values, known.get(smiles, [None] * len(values)))]
+    return readings
+
+
+def _side_from_cache(side: dict[str, dict[str, list]], candidates: dict, keys: dict) -> None:
+    """_SPECTRAL_SIDE for every molecule of `candidates` from the cached readings, so an isomer read from the cache has
+    its readings as one simulated in this run has (and a split never keeps another split's)."""
+    for number in range(len(SIMULATORS)):
+        _SPECTRAL_SIDE[number] = {}
+        for molecule_id, found in candidates.items():
+            known = side.get(keys.get(molecule_id)) or {}
+            readings = {smiles: known[smiles][number] for smiles in found
+                        if smiles in known and known[smiles][number] is not None}
+            if readings:
+                _SPECTRAL_SIDE[number][molecule_id] = readings
 
 
 def _simulator_scores(cached: dict[str, dict[str, list]], candidates: dict, keys: dict) -> dict[str, list[dict[str, float]]]:

@@ -112,6 +112,7 @@ def test_a_fill_simulates_again_what_one_simulator_s_budget_left_out(tmp_path, m
     monkeypatch.setattr(main, "SIMULATOR_SITE", tmp_path / "site")
     monkeypatch.setattr(main, "SIMULATORS", (("o", "a", "a.py", 1.0, 1, None), ("o", "b", "b.py", 1.0, 1, None)))
     monkeypatch.setattr(main, "_dataset_dir", lambda *_: tmp_path)
+    monkeypatch.setattr(main, "SIMULATOR_SIDE_MISSING", False)  # the scores' fill alone (the readings': test_spectral_side_cache)
     asked = []
 
     def runner(command, **_):
