@@ -462,7 +462,9 @@ SIMULATORS = (  # forward models predicting a candidate's spectra at each of a m
     ("ahmedberatozer", "casmi26-iceberg", "ice_runner.py", 1.0, 5400.0, False),
     ("ahmedberatozer", "casmi26-glacier", "gl_runner.py", 1.0, 4000.0, True),
 )
-SPECTRAL_VETO = True  # the formula re-rank moves below its other members those whose simulated spectra miss the
+SPECTRAL_VETO = False  # off since 8 Dec (docs/audit-2026-12-07.md, the refilled dumps: its limit, the panel answers'
+# 97th percentile, removes 21-25% of the answers of structures outside the simulators' training; development -0.0050).
+# Was: the formula re-rank moves below its other members those whose simulated spectra miss the
 # measured one (_spectral_source's "missing": the mean over a molecule's spectra of the strongest predicted peak absent
 # from it, the lesser of the two models') beyond SPECTRAL_VETO_LIMIT (docs/isomer-spectral-veto.md)
 SPECTRAL_VETO_LIMIT = 0.8571320176124573  # the panel answers' 97th percentile of that reading
