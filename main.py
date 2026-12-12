@@ -2883,8 +2883,9 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
                 else features[:, :len(learned)] @ np.asarray(learned, np.float64)
             if POOL_LOTUS:
                 references = _lotus_references()
-                scores[rows] = scores[rows] + POOL_LOTUS * np.array(
-                    [references.get(key, 0.0) for key in keys[start:stop][rows].astype(str)])
+                hidden = _LOWDOC.get(molecule_id) if _LOWDOC else None  # TEST_LIKE_LOWDOC_SPLIT: its answer poorly
+                scores[rows] = scores[rows] + POOL_LOTUS * np.array(  # documented, so no LOTUS references either
+                    [0.0 if key == hidden else references.get(key, 0.0) for key in keys[start:stop][rows].astype(str)])
             if support_weight and analogs is not None and molecule_id in analogs:
                 support = _analog_support(bits[rows], *analogs[molecule_id][1:])
                 if support.std() > 0:
