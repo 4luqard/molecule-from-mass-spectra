@@ -139,7 +139,7 @@ EXTERNAL_PPM: float | None = 20.0  # an external spectrum stays only if a common
 EXTERNAL_HELD = False  # whether EXTERNAL_LIBRARY's structures count as held where penalties and the pool's features ask
 # (PUBCHEM_SEEN_PENALTY, the seen and held features): read so, ext2 lost the panel 0.02, an Orbitrap spectrum that does
 # not match a timsTOF query saying little; off, its spectra only add matches
-EXTERNAL_FIRST: float | None = 0.9  # a library match whose structure only EXTERNAL_LIBRARY's spectra hold in this
+EXTERNAL_FIRST: float | None = 0.7  # was 0.9 until 12 Dec (tuned on the full-coverage panel and development); a library match whose structure only EXTERNAL_LIBRARY's spectra hold in this
 # library leads the guesses where its cosine reaches this: such a structure is mostly outside the pool, so its match,
 # yielding its place as any library match does (PUBCHEM_BELOW), never reached the 25; None places it so
 EXTERNAL_OVER_TRAIN: float | None = None  # with EXTERNAL_FIRST, an external match leads only where its cosine beats the
@@ -278,7 +278,7 @@ PUBCHEM_BELOW = 1.01  # library cosine under which a library match yields its pl
 PUBCHEM_SEEN_PENALTY = 3.0  # documentation a structure the library holds loses unless its cosine reaches
 # PUBCHEM_SEEN_BELOW: a molecule unlike its library spectra is likely not it, and test molecules without public spectra
 # are in no library
-PUBCHEM_SEEN_BELOW = 0.5  # library cosine from which a structure keeps its documentation; PUBCHEM_BELOW's at most.
+PUBCHEM_SEEN_BELOW = 0.6  # was 0.5 until 12 Dec (tuned on the full-coverage panel and development); library cosine from which a structure keeps its documentation; PUBCHEM_BELOW's at most.
 # At 0.7, penalty 3 lost 16 of 250 enveda-np-examples molecules, answers measured on other instruments; at 0.5, none
 PUBCHEM_SUPPORT = 0.0  # documentation a PubChem structure gains per unit of support (_support): its greatest Morgan
 # Tanimoto similarity to one of the molecule's PUBCHEM_SUPPORTERS best library matches, times that match's cosine
@@ -338,7 +338,7 @@ FPNET_RANKER: str | None = None  # "owner/dataset/file" of a LightGBM ranker of 
 # with PUBCHEM_FPNET_POP 0.5 it scored 0.298 on the public leaderboard against the linear score's 0.315
 FPNET_SUPPORT = 0.7154  # weight of a pool structure's cross-mass analog support (_analog_support), standardized over
 # the structures FPNET_LEARNED scores, added to their learned score, learned with FPNET_LEARNED; 0 searches no analogs
-FPNET_FRAGMENT = 0.7377  # weight of a pool structure's fragment score (_fragment_scores of its molecule's first
+FPNET_FRAGMENT = 0.5  # was 0.7377 until 12 Dec (tuned on the full-coverage panel and development); weight of a pool structure's fragment score (_fragment_scores of its molecule's first
 # FRAGMENT_SPECTRA spectra), standardized over the structures FPNET_LEARNED scores (one RDKit cannot read scoring the
 # window's least), added to their learned score, learned with FPNET_LEARNED; 0 scores none
 FPNET_FRAGMENT_UNTIL: float | None = None  # seconds from the start after which molecules' pool lists leave the
