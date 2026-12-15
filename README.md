@@ -2,9 +2,57 @@
 
 My solution for [Enveda CASMI 2026: Molecule ID from Mass Spectra](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra):
 **rank 744 of 7,424** (top ~10%), **0.374** private MRR@25 (0.428 public). Each hidden molecule (1-16 timsTOF MS/MS
-spectra) gets 25 ranked structures, scored by MRR@25 on the metric's structure identity.
+spectra) gets 25 ranked structures, scored by MRR@25 on the metric's structure identity. Every change was judged
+offline, by a validation that could tell a better version from a worse one without spending a submission.
 
 ![Pipeline: the query goes to a library match and to candidates by mass; candidates are scored into four ranked lists, fused by weighted reciprocal rank, re-ranked within each formula, and placed into the final top 25](assets/pipeline.png)
+
+Isomers were the bottleneck: 40% of the test sits in the candidate pool but loses to same-formula isomers. Forward
+simulators (ICEBERG, GLACIER) re-rank each formula's members by simulated against measured spectra (+0.030 public, the
+largest single gain), with fragment explainability, fragmentation-chain consistency and chemistry vetoes as further
+z-scored evidence.
+
+## Validation: judging a change without submitting it
+
+The public leaderboard scores 125 molecules, about ±0.017 per reading, while most changes moved the score by 0.002 to
+0.010; over the 30 versions submitted from 10 Nov, public and private rankings correlate at only Spearman 0.25. So
+every change was accepted or rejected offline, and a submission only checked status.
+
+1. **A benchmark per test class.** Leaderboard probes measured the hidden test's mix: library-matchable 19%, in the
+   candidate pool 40%, PubChem-only 26%, in no database 15%. Registered sets (`casmi26/verification_sets/`) stand for
+   each class, and a change's per-class effects are combined at those shares: many apparent gains were trades between
+   classes.
+2. **Leak-free splits.** The answer's whole identity group is withheld from every library (a tautomer twin left behind
+   made 58 of 474 molecules score 0.93). Splits mimic each class: the answer's spectra removed, or also its pool entry,
+   so that only PubChem can supply it.
+3. **Paired statistics.** Two versions are scored on the same molecules; a paired bootstrap interval per class, a
+   sign-flip test and the molecules moved up and down give IMPROVED, WORSENS or NOT PROVEN
+   (`scripts/validation/verify_change.py`). The test caught 6 of 6 planted effects and called sign-flipped real changes
+   proven 1.15% of the time.
+4. **Choose on one half, confirm on the other.** Pass bars are written down before a result is read; choices are made
+   on a development half and confirmed once on a held-out half, where effects read 12% lower.
+5. **Exact replay.** Every candidate and feature is dumped; `scripts/validation/replay_final.py` rebuilds the final top
+   25 in seconds (1,927 of 1,927 molecules exact), so ranking ideas are swept without rerunning the pipeline.
+6. **Audits of the evaluation.** Partial simulator coverage made validation about 0.01 optimistic, a split leak
+   produced a fake +0.09, and a veto calibrated on structures the simulators had seen removed 21-25% of answers on
+   unseen ones. Each was measured and corrected.
+
+**Agreement with the leaderboard.** For changes not fitted to the validation sets, offline verdicts matched the public
+board's sign 10 times in 12, estimated and board changes correlated at r = 0.89 over nine changes, and four effects
+predicted before submitting all came out with the right sign. Validation failed for models fitted on its splits (a
+learned within-formula ranker gained offline and lost 0.027 on the board), and late changes below the board's noise
+matched its sign only 4 times in 11. In the final three decisions the public board disagreed with validation every
+time; the private board (275 molecules, about ±0.011) sided with validation twice and tied once:
+
+| submission | offline, vs its parent | public | private |
+|---|---|---|---|
+| 27 Nov pipeline (selected) | | **0.438** | 0.370 |
+| 27 Nov + simulator satellite peaks removed (not selected) | +0.004 | 0.430 | **0.376** |
+| 27 Nov + spectral veto off | +0.004 | 0.437 | 0.374 |
+| veto off + fusion settings tuned (selected, counted) | +0.005 | 0.428 | 0.374 |
+
+Benchmark design and statistics: [`docs/methodology.md`](docs/methodology.md). Every experiment and its measured
+effect, from 0.065 (1 Oct) to 0.438 (27 Nov): [`docs/results.md`](docs/results.md).
 
 ## Navigating this repo
 
@@ -25,37 +73,6 @@ docs/                 methodology, results, data guide, acknowledgements, a firs
 datasets/             cards of the Kaggle datasets this project published
 assets/               the figures, drawn by make_figures.py
 ```
-
-## Key ideas
-
-- **A benchmark per test class.** The hidden test mixes four classes, measured by leaderboard probes: library-matchable
-  (19%), in the candidate pool (40%), PubChem-only (26%), in no database (15%). Changes were judged per class on
-  registered sets built to resemble each class, with every answer withheld by identity group (a tautomer twin left in
-  the library made 58 of 474 molecules score 0.93), and combined at the measured shares.
-- **The leaderboard cannot resolve small changes.** 125 public molecules give about ±0.017 per reading, against 0.004 to
-  0.008 per molecule. Over the 30 versions submitted from 10 Nov, public and private rankings correlate at Spearman 0.25,
-  and the best private submission (0.376) read 0.430 in public and was retired by a pre-registered public rule.
-  Decisions use paired bootstrap verdicts on a confirmation half instead.
-- **Isomers are the bottleneck.** 40% of the test sits in the pool but loses to same-formula isomers. Forward
-  simulators (ICEBERG, GLACIER) re-rank within each formula (+0.030 public, the largest single gain); fragment
-  explainability, fragmentation-chain consistency and chemistry vetoes add z-scored evidence.
-- **Exact replay.** Every candidate and feature is dumped; `scripts/validation/replay_final.py` rebuilds the final
-  top 25 exactly (1,927 of 1,927 molecules) in seconds, so ranking ideas are tested without rerunning the pipeline.
-- **Audit the evaluation, not only the model.** Partial simulator coverage made cached validation about 0.01
-  optimistic on unseen structures (measured by re-simulating every candidate); a leak produced a fake +0.09; a veto
-  calibrated on structures the simulators had seen removed 21-25% of answers on unseen ones, against 3% on seen ones.
-
-## Results
-
-| submission | public | private |
-|---|---|---|
-| 27 Nov pipeline (selected) | **0.438** | 0.370 |
-| + simulator satellite peaks removed (not selected) | 0.430 | **0.376** |
-| + spectral veto off | 0.437 | 0.374 |
-| + fusion settings tuned on the full benchmark (selected, counted) | 0.428 | 0.374 |
-
-Timeline from 0.065 (1 Oct) to 0.438 (27 Nov), every experiment and its measured effect: [`docs/results.md`](docs/results.md).
-Benchmark design, statistics and the evaluation audits: [`docs/methodology.md`](docs/methodology.md).
 
 ## Data provenance
 

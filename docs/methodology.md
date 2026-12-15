@@ -9,10 +9,12 @@ The public leaderboard scores 125 molecules. Moving one molecule's answer from r
 puts the 95% interval of a reading at about ±0.017 (median width 0.034): a true gain of +0.02 on the pool class reads
 as zero or worse about a third of the time.
 
-Measured over 11 changes, offline estimates combined at the class shares agreed with the leaderboard's sign only 4
-times. That is not evidence that the offline numbers were wrong. With that much noise on the board, a single reading
-cannot tell. So the rule became: **a change is proven on our own data first, and a submission is a status check,
-not the judge.**
+On changes not fitted to the validation sets, the board mostly agreed with validation: offline verdicts matched its
+sign 10 times in 12 (9 Nov), estimated and board changes correlated at r = 0.89 over nine changes (5 Nov), and four
+effects predicted before submitting all came out with the right sign (7 Nov). On a later batch of mostly small
+changes, offline estimates combined at the class shares matched the board's sign only 4 times in 11 (29 Nov). That is
+not evidence that the offline numbers were wrong: with that much noise on the board, a single reading cannot tell. So
+the rule became: **a change is proven on our own data first, and a submission is a status check, not the judge.**
 
 The private leaderboard (the other 275 molecules), revealed at the end, measures how far the public board could be
 trusted. Over the 47 versions of the pipeline submitted from 2 November, public and private scores correlate at
