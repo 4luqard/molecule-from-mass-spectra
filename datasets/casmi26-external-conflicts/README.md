@@ -16,7 +16,7 @@ external library it matches against (`EXTERNAL_CONFLICTS` in `casmi26/pipeline.p
 | column | meaning |
 |---|---|
 | `dataset` | the external library: `casmi26-extlib` is [takumuhata/casmi26-extlib](https://www.kaggle.com/datasets/takumuhata/casmi26-extlib) |
-| `external_row` | the spectrum's row in that library, in the order the pipeline reads it (`main._external_library`) |
+| `external_row` | the spectrum's row in that library, in the order the pipeline reads it (`_external_library` in `casmi26/pipeline.py`) |
 | `inchikey14` | the external spectrum's structure (first 14 characters of its InChIKey) |
 | `conflict` | its best cosine with a training spectrum of another structure (0.95 to 1.0) |
 | `conflict_key` | that training spectrum's structure (InChIKey14) |
