@@ -124,13 +124,15 @@ Details in [`docs/results.md`](docs/results.md).
 
 | submission | public (125 molecules) | private (275 molecules) |
 |---|---|---|
-| final pipeline (27 Nov) | **0.438** | 0.370 |
+| final pipeline (27 Nov; selected) | **0.438** | 0.370 |
 | final pipeline, simulator "satellite" peaks removed (27 Nov; not selected, see below) | 0.430 | **0.376** |
 | final pipeline, spectral veto off (re-measured, 12 Dec) | 0.437 | 0.374 |
 | veto off + fusion settings tuned on the full benchmark (13 Dec; selected, the counted final) | 0.428 | 0.374 |
 
-The counted final is this repository's `main.py` with four settings changed: `SPECTRAL_VETO = False`,
-`FPNET_FRAGMENT = 0.5`, `PUBCHEM_SEEN_BELOW = 0.6`, `EXTERNAL_FIRST = 0.7` (the code keeps the 27 Nov values).
+The two selections hedged between the two kinds of evidence: the best public reading (the 27 Nov pipeline, the
+code in this repository) and the strongest offline evidence (the tuned variant, which counted). The tuned variant
+is `main.py` with four settings changed: `SPECTRAL_VETO = False`, `FPNET_FRAGMENT = 0.5`,
+`PUBCHEM_SEEN_BELOW = 0.6`, `EXTERNAL_FIRST = 0.7`.
 
 **How much the public board could tell.** Over the 47 versions of this pipeline submitted from 2 Nov, public and
 private scores correlate strongly (Pearson 0.95), because large improvements move both boards. Among the 30 versions

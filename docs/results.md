@@ -30,10 +30,13 @@ other 275 molecules:
 
 | submission | public | private |
 |---|---|---|
-| final pipeline (27 Nov) | 0.438 | 0.370 |
+| final pipeline (27 Nov; selected) | 0.438 | 0.370 |
 | final pipeline, simulator satellite peaks removed (27 Nov; retired after its public reading) | 0.430 | **0.376**, the best of all 94 submissions |
 | final pipeline, spectral veto off (12 Dec) | 0.437 | 0.374 |
 | veto off + fusion settings tuned on the full benchmark (13 Dec; selected, the counted final) | 0.428 | 0.374 |
+
+The two selections hedged between the best public reading (the 27 Nov pipeline) and the strongest offline evidence
+(the tuned variant, which counted).
 
 Over the 47 versions of the pipeline submitted from 2 Nov, public and private scores correlate at Pearson 0.95.
 Over the 30 versions submitted from 10 Nov, which mostly differ by a few molecules, the rankings correlate at only
