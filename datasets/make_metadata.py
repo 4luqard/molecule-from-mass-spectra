@@ -2,9 +2,9 @@
 """Writes each dataset folder's dataset-metadata.json, Kaggle's metadata format, from its meta.json and README.md.
 
 The README becomes the dataset's description on Kaggle; meta.json holds the rest (id, title, subtitle, license,
-sources, and a description of each file and column). "isPrivate" is always true: `kaggle datasets metadata --update`
-makes a dataset public when that field is missing or false, so publishing stays a separate, deliberate step
-(see datasets/README.md).
+sources, a description of each file and column, and "public"). "isPrivate" is written out explicitly, as the opposite
+of "public" (private when absent): `kaggle datasets metadata --update` makes a dataset public when the field is
+missing, so visibility only changes when meta.json says so.
 
 Usage: python3 datasets/make_metadata.py
 """
@@ -26,7 +26,7 @@ def metadata(folder: Path) -> dict:
         "title": meta["title"],
         "subtitle": meta["subtitle"],
         "description": (folder / "README.md").read_text().strip(),
-        "isPrivate": True,
+        "isPrivate": not meta.get("public", False),
         "licenses": [{"name": meta["license"]}],
         "keywords": [],
         "collaborators": [],

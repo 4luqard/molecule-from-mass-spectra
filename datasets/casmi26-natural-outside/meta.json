@@ -1,5 +1,6 @@
 {
   "id": "turhantas/casmi26-natural-outside",
+  "public": true,
   "title": "CASMI26 External PubChem-Only Molecules",
   "subtitle": "1,584 CC0 spectra of 1,188 structures in PubChem but not in training or pool",
   "license": "CC0-1.0",

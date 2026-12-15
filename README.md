@@ -72,6 +72,9 @@ as signals (FPNet fingerprint models, the ICEBERG and GLACIER forward simulators
 engine's list as one of the four fused lists) and public data (PubChem, COCONUT, LOTUS, NPAtlas, CC0 spectral
 libraries). None of it is included here. Sources, licenses and references: [`docs/acknowledgements.md`](docs/acknowledgements.md).
 
+Published from this work as Kaggle datasets: the natural-product prior and external-conflict list the pipeline reads,
+two external evaluation sets and the set encoder models ([`datasets/`](datasets/README.md)).
+
 ## Setup
 
 ```bash

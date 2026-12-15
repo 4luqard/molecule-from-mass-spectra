@@ -1,5 +1,6 @@
 {
   "id": "turhantas/casmi26-np-prior",
+  "public": true,
   "title": "CASMI26 Natural-Product Prior",
   "subtitle": "Linear natural-product prior over FPNet's 10,226 fingerprint bits",
   "license": "CC-BY-NC-SA-4.0",

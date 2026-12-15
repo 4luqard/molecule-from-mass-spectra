@@ -1,5 +1,6 @@
 {
   "id": "turhantas/casmi26-natural-pool",
+  "public": true,
   "title": "CASMI26 External Pool Natural Products",
   "subtitle": "1,237 CC0 spectra of 894 pool natural products absent from training",
   "license": "CC0-1.0",

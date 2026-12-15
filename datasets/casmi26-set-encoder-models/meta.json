@@ -1,5 +1,6 @@
 {
   "id": "turhantas/casmi26-set-encoder-models",
+  "public": true,
   "title": "CASMI26 Set Encoder and Ranking Models",
   "subtitle": "Attention models that read all of a molecule's MS/MS spectra jointly",
   "license": "CC-BY-NC-SA-4.0",
