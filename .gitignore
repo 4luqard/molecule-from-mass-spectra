@@ -227,11 +227,15 @@ __marimo__/
 /cache.py
 /cache.csv
 
-# Agent notes, run logs and docs written while working, kept out of the repo
+# Working notes and raw research logs (the curated write-ups live in docs/)
 /AGENTS.md
-/logs/
-/docs/
 /CLAUDE.md
+/logs/
+/docs/research-log/
+/submit_logs/
+
+# Forked public notebooks studied during the competition (not part of this project)
+/public/
 
 # Per-molecule records of validation runs (main._validate), compared by scripts/compare_runs.py
 /runs/

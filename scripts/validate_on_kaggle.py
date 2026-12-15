@@ -51,8 +51,7 @@ FPNET = ["dmitriigluzdov/casmi26-fold-safe-fpnet", "ahmedberatozer/casmi26-v2-po
          "turhantas/casmi26-xpool-engines",  # and main.ENGINE_LISTS, the engines' lists of those sets
          "sanpier/casmi-spectrum-model-v1"]  # and main.NEURAL_MODEL, read only where NEURAL_UNSEEN says it is fair
 MODULES = ("main.py", "metric.py", "reranker.py", "spectral_features.py", "denovo.py", "formula_from_mass.py",
-           "formula_from_spectrum.py", "formula_lists.py", "formula_scoring.py", "scripts/v4b_runner.py",
-           "scripts/engine2_runner.py", "scripts/engine2_pv.py")
+           "formula_from_spectrum.py", "formula_lists.py", "formula_scoring.py", "scripts/v4b_runner.py")
 SETS = "verification_sets"  # the registered sets of molecules: a version of the working tree or a directory takes its own
 RECORDS = b"def _save_run("  # what a main.py saving per-molecule records defines
 KERNEL_DIR = REPO_ROOT / "build" / "validation"
