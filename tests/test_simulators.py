@@ -13,7 +13,7 @@ import pandas as pd
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-import main
+from casmi26 import pipeline as main
 
 ROOT = Path(parent_dir)
 BENZOIC = "OC(=O)c1ccccc1"  # C7H6O2

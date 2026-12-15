@@ -118,4 +118,4 @@ In your current pipeline, these concepts connect directly:
 - **Analog expansion:** a compatible mass difference suggests a possible edit to a known structure.
 - **Prediction:** the output is a ranked list of SMILES structures for each molecule, combining evidence from its spectra.
 
-The labels—SMILES, formula, and structure identifiers—describe known reference molecules. The measured spectra provide the evidence used to identify an unknown one. [Pipeline inputs and spectrum representation](main.py#L105).
+The labels—SMILES, formula, and structure identifiers—describe known reference molecules. The measured spectra provide the evidence used to identify an unknown one. [Pipeline inputs and spectrum representation](casmi26/pipeline.py#L105).

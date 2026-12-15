@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """CANDIDATE_DUMP's record of the steps after the fused window (main._dump_windows, main._dump_final) and
-scripts/replay_final.py, which replays each molecule's final guesses from it without main or RDKit: the replay must
+scripts/validation/replay_final.py, which replays each molecule's final guesses from it without main or RDKit: the replay must
 give the pipeline's own final lists and reciprocal ranks, molecule by molecule, and the record must change nothing."""
 import sys
 import zlib
@@ -13,9 +13,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "scripts" / "validation"))
 
-import main  # noqa: E402
+from casmi26 import pipeline as main  # noqa: E402
 import replay_final  # noqa: E402
 
 FLAVONES = ["O=c1cc(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", "O=c1c(-c2ccc(O)cc2)coc2cc(O)cc(O)c12",  # C15H10O5: apigenin,

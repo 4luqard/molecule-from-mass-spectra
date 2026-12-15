@@ -8,7 +8,7 @@ import textwrap
 import numpy as np
 import pytest
 
-import main
+from casmi26 import pipeline as main
 
 ACID = "CCCCC(=O)O"  # C5H10O2
 ESTER = "CCCC(=O)OC"  # C5H10O2

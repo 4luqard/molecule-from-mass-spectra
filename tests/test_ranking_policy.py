@@ -15,8 +15,8 @@ import rdkit
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import _ranking_code_key, _ranking_policy, _store_key
-from reranker import CandidateRanker
+from casmi26.pipeline import _ranking_code_key, _ranking_policy, _store_key
+from casmi26.reranker import CandidateRanker
 from test_reranker import _methylation_queries
 
 
@@ -24,7 +24,7 @@ from test_reranker import _methylation_queries
 def local_paths(monkeypatch):
     """The policy is looked for beside the data directory, as locally; inside a Kaggle notebook (where these tests also
     run) main would otherwise look in the working directory's data/cache/reranker"""
-    import main
+    from casmi26 import pipeline as main
     monkeypatch.setattr(main, "KAGGLE_INPUT", Path("/nonexistent-kaggle-input"))
 
 def _artifacts(tmp_path):

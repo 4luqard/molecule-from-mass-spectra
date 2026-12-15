@@ -6,7 +6,7 @@ contradict what the training data already says.
 Part of my solution to the
 [Enveda CASMI 2026 competition](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra)
 (molecule identification from MS/MS spectra; rank 744 of 7,424). The final pipeline leaves these spectra out of the
-external library it matches against (`EXTERNAL_CONFLICTS` in `main.py` at
+external library it matches against (`EXTERNAL_CONFLICTS` in `casmi26/pipeline.py` at
 [github.com/4luqard/molecule-from-mass-spectra](https://github.com/4luqard/molecule-from-mass-spectra)).
 
 ## File
@@ -24,7 +24,7 @@ external library it matches against (`EXTERNAL_CONFLICTS` in `main.py` at
 
 ## How it was built
 
-By `scripts/external_conflicts.py`. Each external spectrum is compared with the training spectra whose structure's
+By `scripts/build/external_conflicts.py`. Each external spectrum is compared with the training spectra whose structure's
 mass lies within 10 ppm of its own, by the cosine of binned spectra (0.01 Da bins, as the pipeline's library matching
 compares them). Structures are compared by identity group: tautomers and other forms the competition's metric reads as
 one structure count as the same. A spectrum is listed when its best match with another structure reaches 0.95 and

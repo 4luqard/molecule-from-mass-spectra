@@ -7,7 +7,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import main
+from casmi26 import pipeline as main
 
 ETHANOL, METHOXYMETHANE, PROPANOL = "CCO", "COC", "CCCO"  # 46.04186, the same, 60.05751
 

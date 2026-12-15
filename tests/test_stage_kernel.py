@@ -14,7 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from reranker import Candidate, CandidateRanker, Evidence, candidate_features
+from casmi26.reranker import Candidate, CandidateRanker, Evidence, candidate_features
 
 
 def _stage(tmp_path, policy=None, ranker=None):
@@ -27,7 +27,7 @@ def _stage(tmp_path, policy=None, ranker=None):
         ranker.save(ranker_dir / "model.json")
     stage_dir = tmp_path / "kernel"
     result = subprocess.run(
-        ["bash", str(ROOT / "scripts/submit.sh"), "--stage-only"],
+        ["bash", str(ROOT / "scripts/kaggle/submit.sh"), "--stage-only"],
         env={**os.environ, "KERNEL_DIR": str(stage_dir), "RANKER_DIR": str(ranker_dir)},
         cwd=tmp_path, capture_output=True, text=True,
     )
@@ -45,8 +45,9 @@ def test_stages_all_local_modules_without_a_selected_policy(tmp_path):
     """A fresh setup stages runnable sources offline and leaves heuristics as the default."""
     result, stage_dir, _, working_dir = _stage(tmp_path)
     assert result.returncode == 0, result.stderr
-    for name in ("main.py", "reranker.py", "spectral_features.py", "formula_from_mass.py", "formula_from_spectrum.py",
-                 "formula_lists.py", "formula_scoring.py", "denovo.py", "scripts/v4b_runner.py"):
+    for name in ("casmi26/__init__.py", "casmi26/pipeline.py", "casmi26/reranker.py", "casmi26/spectral_features.py",
+                 "casmi26/formula_from_mass.py", "casmi26/formula_from_spectrum.py", "casmi26/formula_lists.py",
+                 "casmi26/formula_scoring.py", "casmi26/denovo.py", "casmi26/v4b_runner.py"):
         assert (working_dir / name).read_bytes() == (ROOT / name).read_bytes()
     sources = np.load(io.BytesIO(lzma.decompress((working_dir / "train_sources.npy.xz").read_bytes())))
     assert len(sources) == pq.ParquetFile(ROOT / "data/raw/train.parquet").metadata.num_rows
@@ -54,9 +55,8 @@ def test_stages_all_local_modules_without_a_selected_policy(tmp_path):
     assert not (working_dir / "data/cache/reranker/model.json").exists()
     notebook = json.loads((stage_dir / "main.ipynb").read_text())
     assert len(notebook["cells"]) == 2
-    # the second cell runs the main.py the first cell restored (checked byte for byte above), so the notebook carries
-    # main.py once and stays under Kaggle's 1 MiB
-    assert "exec(compile(Path(__file__).read_text(" in notebook["cells"][1]["source"]
+    # the second cell imports the package the first cell restored (checked byte for byte above) and runs the pipeline
+    assert notebook["cells"][1]["source"] == "from casmi26 import pipeline\npipeline.main()\n"
     metadata = json.loads((stage_dir / "kernel-metadata.json").read_text())
     assert metadata["enable_internet"] is False
     assert metadata["docker_image_pinning_type"] == "original"  # the simulators' RDKit wheels need its Python 3.12

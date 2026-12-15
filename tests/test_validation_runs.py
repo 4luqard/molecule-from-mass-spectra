@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-molecule records of validation runs, which scripts/compare_runs.py tests versions on."""
+"""Per-molecule records of validation runs, which scripts/validation/compare_runs.py tests versions on."""
 import json
 import os
 import sys
@@ -13,8 +13,8 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import main
-from main import (
+from casmi26 import pipeline as main
+from casmi26.pipeline import (
     METRIC_MEMOS, SEED, VALIDATION_MOLECULES, _Unmemoized, _molecule_records, _reciprocal_ranks, _save_run, _score,
     _splits,
 )

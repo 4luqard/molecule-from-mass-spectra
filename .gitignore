@@ -8,7 +8,7 @@ __pycache__/
 
 # Distribution / packaging
 .Python
-build/
+/build/
 develop-eggs/
 dist/
 downloads/
@@ -228,8 +228,6 @@ __marimo__/
 /cache.csv
 
 # Working notes and raw research logs (the curated write-ups live in docs/)
-/AGENTS.md
-/CLAUDE.md
 /logs/
 /docs/research-log/
 /submit_logs/

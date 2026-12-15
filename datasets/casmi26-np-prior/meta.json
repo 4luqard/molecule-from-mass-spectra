@@ -3,7 +3,7 @@
   "title": "CASMI26 Natural-Product Prior",
   "subtitle": "Linear natural-product prior over FPNet's 10,226 fingerprint bits",
   "license": "CC-BY-NC-SA-4.0",
-  "sources": "Learned by scripts/np_prior.py (github.com/4luqard/molecule-from-mass-spectra) from ahmedberatozer/casmi26-v2-pool and dmitriigluzdov/casmi26-pubchem-popularity-prior (PubChem, COCONUT, LOTUS, NPAtlas).",
+  "sources": "Learned by scripts/build/np_prior.py (github.com/4luqard/molecule-from-mass-spectra) from ahmedberatozer/casmi26-v2-pool and dmitriigluzdov/casmi26-pubchem-popularity-prior (PubChem, COCONUT, LOTUS, NPAtlas).",
   "resources": [
     {
       "path": "np_prior.npy",

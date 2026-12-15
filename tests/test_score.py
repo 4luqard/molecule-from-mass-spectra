@@ -6,7 +6,7 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import METRIC_MEMOS, _score
+from casmi26.pipeline import METRIC_MEMOS, _score
 
 GLUCOSE = "OCC1OC(O)C(O)C(O)C1O"
 FRUCTOSE = "O=C(CO)C(O)C(O)C(O)CO"

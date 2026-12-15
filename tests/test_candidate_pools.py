@@ -14,10 +14,10 @@ from rdkit.Chem import rdMolDescriptors
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import (
+from casmi26.pipeline import (
     CATEGORICAL_COLUMNS, _analog_records, _candidate_pools, _guesses, _row_vectors, _streamed_vectors, _vectors,
 )
-from reranker import ChemistryCache, canonical_key, rank_candidates
+from casmi26.reranker import ChemistryCache, canonical_key, rank_candidates
 from test_guesses import (
     ACACETIN, ACACETIN_SPECTRUM, APIGENIN, APIGENIN_SPECTRUM, FLAVONOIDS, FLAVONOID_SPECTRUM,
     LUTEOLIN, LUTEOLIN_SPECTRUM, _peaks,
@@ -27,7 +27,7 @@ from test_guesses import (
 @pytest.fixture(autouse=True)
 def analogs(monkeypatch):
     """main with ANALOGS: every candidate pool here holds analogs"""
-    import main
+    from casmi26 import pipeline as main
     monkeypatch.setattr(main, "ANALOGS", True)
 
 

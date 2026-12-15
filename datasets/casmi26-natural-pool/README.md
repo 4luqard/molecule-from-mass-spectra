@@ -22,7 +22,7 @@ common adducts are [M+H]+ (706), [M-H]- (163) and [M+NH4]+ (162).
 
 ## How it was built
 
-By `scripts/natural_pool.py`. A structure is kept when RDKit reads it as a neutral single-component molecule, the
+By `scripts/build/natural_pool.py`. A structure is kept when RDKit reads it as a neutral single-component molecule, the
 candidate pool ([ahmedberatozer/casmi26-v2-pool](https://www.kaggle.com/datasets/ahmedberatozer/casmi26-v2-pool):
 the training structures plus COCONUT) holds it, and no training structure shares its identity (tautomers and other
 forms the competition's metric reads as one structure count as one). A spectrum is kept when its adduct is one the test

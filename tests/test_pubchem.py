@@ -10,8 +10,8 @@ import pytest
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-import main
-from main import TOP_K, _documented, _documented_placed, _matched
+from casmi26 import pipeline as main
+from casmi26.pipeline import TOP_K, _documented, _documented_placed, _matched
 
 PUBCHEM_DIR = Path(parent_dir) / "data" / "external" / main.PUBCHEM_DATASET  # the dataset's supplements, as on Kaggle
 PROTON = 1.007276452321  # Da, what an [M+H]+ ion weighs more than its molecule

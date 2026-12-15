@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/compare_record.py: fresh natural products split by whether their answer has a record the library holds."""
+"""scripts/validation/compare_record.py: fresh natural products split by whether their answer has a record the library holds."""
 import sys
 from pathlib import Path
 
@@ -10,7 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.compare_record import main, with_record
+from scripts.validation.compare_record import main, with_record
 
 DUMP = ROOT / "runs" / "20261029T121148Z-nat3dump"  # 600 fresh natural products with their library matches
 
@@ -69,8 +69,8 @@ def test_the_proxy_finds_the_dump_s_library_held_answers():
     every other one has none (567 and 613 of 633 on nat3dump + nat4dump)"""
     if not (DUMP / "candidates.parquet").is_file() or not (ROOT / "data" / "raw" / "train.parquet").is_file():
         pytest.skip("the fresh set's dump or train.parquet is not here")
-    from scripts import compare_record
-    from scripts import tune_fusion as tf
+    from scripts.validation import compare_record
+    from scripts.validation import tune_fusion as tf
     candidates, records = tf.load(DUMP)
     molecules = tf.prepare(candidates, records)
     held = np.array([m.library is not None and bool(set(map(str, m.library["key"])) & m.answers) for m in molecules])

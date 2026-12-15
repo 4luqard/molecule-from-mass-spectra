@@ -8,7 +8,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import main
+from casmi26 import pipeline as main
 
 BENZOIC, SALICYLALDEHYDE, HYDROXYBENZALDEHYDE = "OC(=O)c1ccccc1", "O=Cc1ccccc1O", "O=Cc1ccc(O)cc1"  # C7H6O2
 ETHANOL = "CCO"  # alone of its formula

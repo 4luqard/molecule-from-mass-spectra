@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/compare_runs.py on synthetic validation records: real changes are proven, chance ones are not."""
+"""scripts/validation/compare_runs.py on synthetic validation records: real changes are proven, chance ones are not."""
 import json
 import sys
 from pathlib import Path
@@ -11,7 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.compare_runs import (
+from scripts.validation.compare_runs import (
     ALPHA, NOVEL_SPLIT, TEST_LIKE, TEST_LIKE_SPLIT, Comparison, bootstrap_changes, compare, lb_interval, main, paired, sign_flip_p,
     verdict,
 )
@@ -161,7 +161,7 @@ def test_runs_with_other_answers_are_refused():
 
 def test_the_test_like_split_heads_the_verdict(tmp_path):
     """A gain only on CV molecules is real overall but no gain where the test set's molecules are like"""
-    from scripts.compare_runs import report
+    from scripts.validation.compare_runs import report
     record = _record()
     cv_only = _moved(record, _cv_rows(record, 0.0, 40), 1.0)
     text = report(_save(tmp_path / "baseline", record), _save(tmp_path / "cv-only", cv_only))
@@ -222,13 +222,13 @@ def test_the_cv_decides_and_the_holdout_can_only_object(cv, holdout, expected):
 ])
 def test_changes_name_what_differs(baseline, candidate, expected):
     """Settings both runs read and differ are named, and code unless both ran one clean commit"""
-    from scripts.compare_runs import _changes
+    from scripts.validation.compare_runs import _changes
     assert _changes(baseline, candidate) == expected
 
 
 def test_de_novo_gains_show_on_the_test_like_molecules_withheld(tmp_path):
     """TEST_LIKE's molecules again, every spectrum of theirs out of train: only de novo guesses can move them"""
-    from scripts.compare_runs import report
+    from scripts.validation.compare_runs import report
     record = _record()
     withheld = record[record["split"] == TEST_LIKE_SPLIT].assign(split=NOVEL_SPLIT, reciprocal_rank=0.0)
     record = pd.concat([record, withheld], ignore_index=True)
@@ -250,7 +250,7 @@ def _save(directory: Path, record: pd.DataFrame) -> Path:
 
 def test_a_holdout_only_run_is_decided_by_its_holdout(tmp_path):
     """A frozen fitted ranker's runs score only the holdout, which then decides"""
-    from scripts.compare_runs import report
+    from scripts.validation.compare_runs import report
     record = _record()
     holdout = record[record["split"] == "holdout"].reset_index(drop=True)
     moved = _moved(holdout, holdout.index[holdout["reciprocal_rank"] == 0.0][:30], 1.0)

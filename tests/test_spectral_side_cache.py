@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import main  # noqa: E402
+from casmi26 import pipeline as main  # noqa: E402
 
 DUMMY = (("owner", "slug-a", "ice_runner.py", None, 60.0, False), ("owner", "slug-b", "gl_runner.py", None, 60.0, False))
 

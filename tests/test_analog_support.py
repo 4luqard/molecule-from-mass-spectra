@@ -12,7 +12,7 @@ from scipy import sparse
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-import main
+from casmi26 import pipeline as main
 
 EXTERNAL = Path(parent_dir) / "data" / "external"  # the datasets as Kaggle mounts them
 LIBRARY = EXTERNAL / main.ANALOG_LIBRARY[1]

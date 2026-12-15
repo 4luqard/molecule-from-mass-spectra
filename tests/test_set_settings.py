@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import main  # noqa: E402
+from casmi26 import pipeline as main  # noqa: E402
 
 
 def test_settings_turning_off_a_lacked_feature_are_skipped(monkeypatch):

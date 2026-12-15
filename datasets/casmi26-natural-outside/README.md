@@ -24,7 +24,7 @@ adducts are [M+H]+ (1,101), [M+Na]+ (217) and [M+NH4]+ (158).
 
 ## How it was built
 
-By `scripts/natural_outside.py`. A structure is kept when it is in neither the training data nor the candidate pool
+By `scripts/build/natural_outside.py`. A structure is kept when it is in neither the training data nor the candidate pool
 ([ahmedberatozer/casmi26-v2-pool](https://www.kaggle.com/datasets/ahmedberatozer/casmi26-v2-pool)), compared both by
 InChIKey14 and by the structure key the competition's metric uses; when PubChem holds it within 10 ppm of its
 formula's mass; and when RDKit reads it as a neutral single-component molecule. A spectrum is kept when its adduct is

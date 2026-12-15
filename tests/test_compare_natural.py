@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/compare_natural.py on synthetic validation records: the natural-product splits decide."""
+"""scripts/validation/compare_natural.py on synthetic validation records: the natural-product splits decide."""
 import sys
 from pathlib import Path
 
@@ -9,7 +9,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.compare_natural import main
+from scripts.validation.compare_natural import main
 
 SPLITS = {"fold1": 400, "fold2": 400, "fold3": 400, "holdout": 400, "np": 250, "novel": 250}  # molecules of each
 NATURAL = 300  # the first CV molecules' answers are natural products

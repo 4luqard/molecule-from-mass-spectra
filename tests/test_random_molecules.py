@@ -8,7 +8,7 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import SEED, _random_molecules
+from casmi26.pipeline import SEED, _random_molecules
 
 MOLECULES = pd.Series([  # train SMILES, one per InChIKey14, categorical as main reads them
     "OCC1OC(O)C(O)C(O)C1O", "O=C(CO)C(O)C(O)C(O)CO", "OC1C(O)C(O)C(O)C(O)C1O", "OCC1(O)OCC(O)C(O)C1O",

@@ -6,7 +6,7 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import _submission
+from casmi26.pipeline import _submission
 
 
 def test_matches_the_competition_example():

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/compare_unseen.py on synthetic validation records: it tests the molecules FPNet never saw apart."""
+"""scripts/validation/compare_unseen.py on synthetic validation records: it tests the molecules FPNet never saw apart."""
 import sys
 from pathlib import Path
 
@@ -9,7 +9,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.compare_unseen import main, unseen_pairs
+from scripts.validation.compare_unseen import main, unseen_pairs
 
 SPLITS = {"fold1": 400, "fold2": 400, "fold3": 400, "holdout": 400, "np": 250}  # molecules of each
 

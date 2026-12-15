@@ -3,7 +3,7 @@
   "title": "CASMI26 External Library Label Conflicts",
   "subtitle": "136 public spectra that copy a training spectrum under another structure",
   "license": "CC-BY-NC-SA-4.0",
-  "sources": "Built by scripts/external_conflicts.py (github.com/4luqard/molecule-from-mass-spectra) from takumuhata/casmi26-extlib (CC0) and the competition's training data (not included).",
+  "sources": "Built by scripts/build/external_conflicts.py (github.com/4luqard/molecule-from-mass-spectra) from takumuhata/casmi26-extlib (CC0) and the competition's training data (not included).",
   "resources": [
     {
       "path": "external_conflicts.parquet",

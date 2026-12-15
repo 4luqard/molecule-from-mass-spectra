@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-import main
+from casmi26 import pipeline as main
 
 ACID = "CCCCC(=O)O"  # C5H10O2, pentanoic acid: a strong acid's O-H
 ESTER = "CCCC(=O)OC"  # C5H10O2, methyl butanoate: none

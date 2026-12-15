@@ -9,7 +9,7 @@ from scipy import sparse
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from spectral_features import modified_cosines
+from casmi26.spectral_features import modified_cosines
 
 
 def _vectors(spectra):

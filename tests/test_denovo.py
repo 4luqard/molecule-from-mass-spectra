@@ -15,9 +15,9 @@ from rdkit.Chem import rdMolDescriptors
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-import denovo
-import formula_from_mass as ffm
-import main
+from casmi26 import denovo
+from casmi26 import formula_from_mass as ffm
+from casmi26 import pipeline as main
 
 HYDROGEN, ELECTRON = main.MONOISOTOPIC_MASSES["H"], main.ELECTRON_MASS
 LINKED = [  # an amide, a tertiary amide, a sulfonamide and a urea, cut at each of its bonds

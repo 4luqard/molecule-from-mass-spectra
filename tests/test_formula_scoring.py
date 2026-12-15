@@ -10,11 +10,11 @@ import pytest
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-import formula_from_mass as ffm
-import formula_from_spectrum as fs
-import formula_lists as fl
-import formula_scoring as fsc
-from main import ELECTRON_MASS, _formula_mass
+from casmi26 import formula_from_mass as ffm
+from casmi26 import formula_from_spectrum as fs
+from casmi26 import formula_lists as fl
+from casmi26 import formula_scoring as fsc
+from casmi26.pipeline import ELECTRON_MASS, _formula_mass
 
 LIBRARY_BOUNDS = np.array([152, 232, 15, 33, 1, 3, 6, 2, 1, 1])  # formula_from_mass's bounds, the 99.9% quantile
 BOUNDS = np.maximum(LIBRARY_BOUNDS, fs.BOUND_FLOORS)  # formula_from_spectrum's candidate bounds

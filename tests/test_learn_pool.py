@@ -1,7 +1,7 @@
-"""scripts/learn_pool.py: fresh natural products' dumps as one more scope of the GBM pool ranker's training"""
+"""scripts/validation/learn_pool.py: fresh natural products' dumps as one more scope of the GBM pool ranker's training"""
 import numpy as np
 
-from scripts import learn_pool as lp
+from scripts.validation import learn_pool as lp
 
 
 def _molecule(keys: list[str], answers: set, molecule: int, pooled: bool = True):

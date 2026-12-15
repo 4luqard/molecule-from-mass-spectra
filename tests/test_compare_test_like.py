@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/compare_test_like.py: a change weighed as the test is made, records 0.85 / 0.15 and answers' nearest train
+"""scripts/validation/compare_test_like.py: a change weighed as the test is made, records 0.85 / 0.15 and answers' nearest train
 relatives as natural products train does not hold."""
 import sys
 from pathlib import Path
@@ -11,7 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.compare_test_like import (BUCKETS, REFERENCE, bucket_of, load_runs, nearest_relatives, own_key,
+from scripts.validation.compare_test_like import (BUCKETS, REFERENCE, bucket_of, load_runs, nearest_relatives, own_key,
                                        weighed_change)
 
 POOL = ROOT / "data" / "external" / "casmi26-v2-pool" / "pool_meta.parquet"

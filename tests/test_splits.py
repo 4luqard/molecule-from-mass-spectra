@@ -7,7 +7,7 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import SEED, TEST_LIKE, VALIDATION_MOLECULES, _splits, _test_like
+from casmi26.pipeline import SEED, TEST_LIKE, VALIDATION_MOLECULES, _splits, _test_like
 
 SOURCES = np.repeat(np.arange(2_000), 3)  # sources of train spectra in train order, 2,000 of 3 spectra each
 

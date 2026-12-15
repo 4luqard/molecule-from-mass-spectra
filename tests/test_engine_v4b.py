@@ -3,7 +3,7 @@ import json
 
 import pandas as pd
 
-import main
+from casmi26 import pipeline as main
 
 
 class _Ran:
@@ -47,7 +47,7 @@ def test_its_lists_are_read_best_first(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
     monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
     monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
-    monkeypatch.setattr(main, "ENGINE_V4B", "scripts/v4b_runner.py")
+    monkeypatch.setattr(main, "ENGINE_V4B", "v4b_runner.py")
     lists = main._v4b_lists(tmp_path, 16)
     assert lists == {"m2": [("Z", "KZ")], "m1": [("X", "KX"), ("Y", "KY")]}
 
@@ -76,7 +76,7 @@ def test_the_v4b_runner_runs_beside_main_until_its_lists_are_needed(tmp_path, mo
     monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
     monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
     monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
-    monkeypatch.setattr(main, "ENGINE_V4B", "scripts/v4b_runner.py")
+    monkeypatch.setattr(main, "ENGINE_V4B", "v4b_runner.py")
     started = main._v4b_started(tmp_path)
     order.append("main's own work")
     assert main._v4b_finished(started) == {"m1": [("X", "KX")]} and order == ["started", "main's own work"]
@@ -102,7 +102,7 @@ def test_the_runner_is_given_the_tiers_structures(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
     monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
     monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
-    monkeypatch.setattr(main, "ENGINE_V4B", "scripts/v4b_runner.py")
+    monkeypatch.setattr(main, "ENGINE_V4B", "v4b_runner.py")
     main._v4b_finished(main._v4b_started(tmp_path, None, tmp_path / "tier.parquet"))
     assert seen["extra"] == str(tmp_path / "tier.parquet")
     main._v4b_finished(main._v4b_started(tmp_path))
@@ -121,7 +121,7 @@ def test_a_molecule_takes_the_tier_runs_list_where_its_gap_stands_out(tmp_path, 
     monkeypatch.setattr(main, "ENGINE_V4B_SITE", tmp_path / "v4b")
     monkeypatch.setattr(main, "_dataset_dir", lambda owner, slug: tmp_path)
     monkeypatch.setattr(main, "_pubchem_dir", lambda: tmp_path)
-    monkeypatch.setattr(main, "ENGINE_V4B", "scripts/v4b_runner.py")
+    monkeypatch.setattr(main, "ENGINE_V4B", "v4b_runner.py")
     monkeypatch.setattr(main, "_V4B_GAPS", {})
     lists = main._v4b_finished(main._v4b_started(tmp_path, None, tmp_path / "tier.parquet", "tier_lists.parquet"))
     assert lists == {"m1": [("P", "KP")], "m2": [("Q", "KQ")]} and main._V4B_GAPS == {"m1": 5.0, "m2": 1.0}

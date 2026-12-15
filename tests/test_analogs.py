@@ -8,7 +8,7 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import SUBSTITUENTS, _analogs, _formula_mass, _substituent_mass
+from casmi26.pipeline import SUBSTITUENTS, _analogs, _formula_mass, _substituent_mass
 
 BENZENE = "c1ccccc1"
 PHENOL = "Oc1ccccc1"

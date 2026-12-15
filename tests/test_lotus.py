@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-import main
+from casmi26 import pipeline as main
 
 
 def test_references_are_read_once_per_key(tmp_path, monkeypatch):

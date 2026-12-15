@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-import main
+from casmi26 import pipeline as main
 
 
 def _library(directory):

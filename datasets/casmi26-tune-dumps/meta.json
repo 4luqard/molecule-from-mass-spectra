@@ -3,7 +3,7 @@
   "title": "CASMI26 Candidate Dumps with Exact Replay",
   "subtitle": "Every candidate and feature for 1,927 validation molecules, replayable",
   "license": "CC-BY-NC-SA-4.0",
-  "sources": "Dumped by main.py (CANDIDATE_DUMP) and replayed by scripts/replay_final.py (github.com/4luqard/molecule-from-mass-spectra).",
+  "sources": "Dumped by casmi26/pipeline.py (CANDIDATE_DUMP) and replayed by scripts/validation/replay_final.py (github.com/4luqard/molecule-from-mass-spectra).",
   "resources": [
     {
       "path": "dpg/candidates.parquet",

@@ -11,7 +11,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import main  # noqa: E402
+from casmi26 import pipeline as main  # noqa: E402
 
 
 def _frame(n, units=None):

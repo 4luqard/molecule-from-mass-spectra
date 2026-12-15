@@ -3,7 +3,7 @@
   "title": "CASMI26 Set Encoder and Ranking Models",
   "subtitle": "Attention models that read all of a molecule's MS/MS spectra jointly",
   "license": "CC-BY-NC-SA-4.0",
-  "sources": "Trained by scripts/set_encoder.py and scripts/rank_lists.py (github.com/4luqard/molecule-from-mass-spectra) on the competition's training data (not included).",
+  "sources": "Trained by scripts/build/set_encoder.py and scripts/build/rank_lists.py (github.com/4luqard/molecule-from-mass-spectra) on the competition's training data (not included).",
   "resources": [
     {
       "path": "setenc_set.pt",

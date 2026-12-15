@@ -9,7 +9,7 @@ import pytest
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-import main
+from casmi26 import pipeline as main
 
 BENZOIC = "OC(=O)c1ccccc1"  # C7H6O2
 HYDROXYBENZALDEHYDE = "O=Cc1ccc(O)cc1"  # C7H6O2 too

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/compare_mixture.py on synthetic validation records: the leaderboard change the splits' changes predict."""
+"""scripts/validation/compare_mixture.py on synthetic validation records: the leaderboard change the splits' changes predict."""
 import sys
 from pathlib import Path
 
@@ -10,7 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.compare_mixture import WEIGHTS, main, predicted_change
+from scripts.validation.compare_mixture import WEIGHTS, main, predicted_change
 
 SPLITS = {"fold1": 400, "fold2": 400, "fold3": 400, "holdout": 400, "np": 250, "novel": 250}  # molecules of each
 

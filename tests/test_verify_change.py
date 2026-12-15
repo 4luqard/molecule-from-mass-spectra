@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The verdict's instrument check, scripts/verify_change.py."""
+"""The verdict's instrument check, scripts/validation/verify_change.py."""
 import json
 import os
 import sys
@@ -7,7 +7,7 @@ import sys
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "validation"))
 
 import verify_change as verdict
 

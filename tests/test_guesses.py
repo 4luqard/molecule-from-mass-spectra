@@ -11,8 +11,8 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-import main
-from main import CATEGORICAL_COLUMNS, TOP_K, _analogs, _legacy_guesses, _placed, _row_vectors, _vectors
+from casmi26 import pipeline as main
+from casmi26.pipeline import CATEGORICAL_COLUMNS, TOP_K, _analogs, _legacy_guesses, _placed, _row_vectors, _vectors
 
 APIGENIN = ("O=c1cc(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", "KZNIFHPLKGYRTM", "C15H10O5")
 GENISTEIN = ("O=c1c(-c2ccc(O)cc2)coc2cc(O)cc(O)c12", "TZBJGXHYKVUXJN", "C15H10O5")

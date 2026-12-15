@@ -11,8 +11,8 @@ import pytest
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-import metric
-from reranker import (
+from casmi26 import metric
+from casmi26.reranker import (
     Candidate, CandidateRanker, ChemistryCache, Evidence, FEATURE_NAMES, candidate_features,
     canonical_key, heuristic_scores, rank_candidates,
 )

@@ -12,8 +12,8 @@ import pytest
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-import formula_from_mass as ffm
-import main
+from casmi26 import formula_from_mass as ffm
+from casmi26 import pipeline as main
 
 
 def _sources(tmp_path, monkeypatch, sources):

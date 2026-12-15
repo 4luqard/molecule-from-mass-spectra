@@ -1,9 +1,9 @@
 """CHAIN_RERANK: the fragmentation-chain consistency term beside the simulators in _fragment_reranked
-(docs/isomer-spectral-veto.md; scripts/isomer_chain_filter.py's study)."""
+(docs/isomer-spectral-veto.md; scripts/studies/isomer_chain_filter.py's study)."""
 import numpy as np
 import pytest
 
-import main
+from casmi26 import pipeline as main
 
 DIOL = "OCCCC(O)C"  # C5H12O2, pentane-1,4-diol: two O-H, so two waters in a row
 METHOXY = "COCC(O)CC"  # C5H12O2, 1-methoxybutan-2-ol: one O-H

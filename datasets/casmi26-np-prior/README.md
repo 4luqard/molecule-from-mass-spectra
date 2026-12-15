@@ -8,7 +8,7 @@ fingerprint bits that FPNet predicts. It is part of my solution to the
 
 Besides its curated natural-product pool, the pipeline proposes for every molecule the PubChem structures of the right
 mass that the pool lacks. This prior re-ranks those PubChem-only candidates: its score, standardized within the
-molecule's candidate window, is added at weight 2.0 (`NP_PRIOR` and `TIER_NP_PRIOR` in `main.py`).
+molecule's candidate window, is added at weight 2.0 (`NP_PRIOR` and `TIER_NP_PRIOR` in `casmi26/pipeline.py`).
 
 ## Files
 
@@ -20,7 +20,7 @@ molecule's candidate window, is added at weight 2.0 (`NP_PRIOR` and `TIER_NP_PRI
 
 ## How it was trained
 
-By `scripts/np_prior.py`, in 1,553 mass windows centred on natural products of the candidate pool:
+By `scripts/build/np_prior.py`, in 1,553 mass windows centred on natural products of the candidate pool:
 
 - positives (151,446) are the window's PubChem structures flagged as natural products (in COCONUT, LOTUS or NPAtlas);
 - negatives (241,708) are the window's structures that the pool lacks and no natural-product database flags.

@@ -7,11 +7,11 @@ without re-running it. From my solution to the
 
 ## What it shows
 
-`scripts/replay_final.py` (in the repository) rebuilds each molecule's final 25 guesses from these files alone,
+`scripts/validation/replay_final.py` (in the repository) rebuilds each molecule's final 25 guesses from these files alone,
 without the pipeline or RDKit, and checks them against the run. It matches 1,927 of 1,927 molecules exactly:
 
 ```bash
-python3 scripts/replay_final.py /path/to/dataset/dpg /path/to/dataset/ddg   # from a clone of the repository
+python3 scripts/validation/replay_final.py /path/to/dataset/dpg /path/to/dataset/ddg   # from a clone of the repository
 ```
 
 `--extra NAME=WEIGHT` adds a new within-formula feature column at a given weight and reports the score with it.

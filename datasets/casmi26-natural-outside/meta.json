@@ -3,7 +3,7 @@
   "title": "CASMI26 External PubChem-Only Molecules",
   "subtitle": "1,584 CC0 spectra of 1,188 structures in PubChem but not in training or pool",
   "license": "CC0-1.0",
-  "sources": "Selected by scripts/natural_outside.py (github.com/4luqard/molecule-from-mass-spectra) from takumuhata/casmi26-extlib (CC0).",
+  "sources": "Selected by scripts/build/natural_outside.py (github.com/4luqard/molecule-from-mass-spectra) from takumuhata/casmi26-extlib (CC0).",
   "resources": [
     {
       "path": "natural_outside.parquet",

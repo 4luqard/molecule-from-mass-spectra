@@ -8,7 +8,7 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import _row_vectors, _vectors
+from casmi26.pipeline import _row_vectors, _vectors
 
 # [M+H]+ MS/MS spectra as {fragment m/z: intensity relative to the base peak}
 APIGENIN_SPECTRUM = {119.0491: 0.45, 153.0182: 1.0, 271.0601: 0.3}

@@ -8,9 +8,9 @@ import pandas as pd
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-import formula_from_mass as ffm
-from formula_from_spectrum import PROTON, _candidates
-from main import _formula_mass
+from casmi26 import formula_from_mass as ffm
+from casmi26.formula_from_spectrum import PROTON, _candidates
+from casmi26.pipeline import _formula_mass
 
 GLUCOSE = "C6H12O6"
 BOUNDS = np.array([60, 120, 15, 33, 1, 3, 6, 2, 1, 1])  # formula_from_mass's library bounds at the 99.9% quantile

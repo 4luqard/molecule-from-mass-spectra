@@ -3,7 +3,7 @@ section 11) inside _fragment_reranked, the fused order otherwise kept."""
 import numpy as np
 import pytest
 
-import main
+from casmi26 import pipeline as main
 
 NON_METHOXY = "Cc1ccc(-c2oc3cc(O)cc(O)c3c(=O)c2O)cc1"  # C16H12O5, a 4'-methyl flavonol: no aryl methoxy
 ACACETIN = "COc1ccc(-c2cc(=O)c3c(O)cc(O)cc3o2)cc1"  # C16H12O5, 4'-methoxy flavone

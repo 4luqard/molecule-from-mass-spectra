@@ -1,0 +1,35 @@
+[project]
+name = "casmi26"
+version = "1.0.0"
+description = "Structure identification from MS/MS spectra: Enveda CASMI 2026 (Kaggle), rank 744 of 7,424"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "pandas",
+    "scipy",
+    "pyarrow",
+    "numba",
+    "rich",
+    "rdkit==2026.3.3",  # the competition metric's RDKit
+    "lightgbm==4.7.0",
+    "dill",
+    "torch",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["casmi26"]
+
+[tool.setuptools.package-data]
+casmi26 = ["verification_sets/*", "verification_sets/archive/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

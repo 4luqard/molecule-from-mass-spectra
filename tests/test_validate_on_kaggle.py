@@ -12,9 +12,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-import main
-from scripts.validate_on_kaggle import Run, budget_stops, collect, module_files, parse_run, stage
-from scripts.validation_driver import apply_settings
+from casmi26 import pipeline as main
+from scripts.validation.validate_on_kaggle import Run, budget_stops, collect, module_files, parse_run, stage
+from scripts.validation.validation_driver import apply_settings
 
 
 @pytest.mark.parametrize("spec, expected", [
@@ -38,13 +38,14 @@ def test_parse_run_refuses_malformed_specs(spec):
 def test_module_files_of_the_working_tree():
     """Without a source, a run stages the working tree's modules as they are"""
     files = module_files(None)
-    assert files["main.py"] == (ROOT / "main.py").read_bytes()
-    assert {"metric.py", "denovo.py"} <= files.keys()
+    assert files["casmi26/pipeline.py"] == (ROOT / "casmi26/pipeline.py").read_bytes()
+    assert {"casmi26/metric.py", "casmi26/denovo.py"} <= files.keys()
 
 
 def test_module_files_refuse_a_version_without_records(tmp_path):
-    """A version of main.py that saves no per-molecule records cannot be compared"""
-    (tmp_path / "main.py").write_text("def _validate(data_dir, train):\n    pass\n")
+    """A version of pipeline.py that saves no per-molecule records cannot be compared"""
+    (tmp_path / "casmi26").mkdir()
+    (tmp_path / "casmi26/pipeline.py").write_text("def _validate(data_dir, train):\n    pass\n")
     with pytest.raises(ValueError, match="per-molecule records"):
         module_files(str(tmp_path))
 
@@ -55,7 +56,8 @@ def test_stage_restores_every_run(tmp_path):
     np.save(sources, np.arange(10))
     other = tmp_path / "other"
     other.mkdir()
-    (other / "main.py").write_bytes((ROOT / "main.py").read_bytes() + b"# another version\n")
+    (other / "casmi26").mkdir()
+    (other / "casmi26/pipeline.py").write_bytes((ROOT / "casmi26/pipeline.py").read_bytes() + b"# another version\n")
     runs = [parse_run("incumbent"), parse_run(f"other@{other}:DENOVO=False")]
     kernel_dir = tmp_path / "kernel"
     stage(runs, kernel_dir, sources, "owner/slug")
@@ -65,10 +67,10 @@ def test_stage_restores_every_run(tmp_path):
     working = tmp_path / "working"
     working.mkdir()
     subprocess.run([sys.executable, "-"], input=notebook["cells"][0]["source"], text=True, cwd=working, check=True)
-    assert (working / "code/incumbent/main.py").read_bytes() == (ROOT / "main.py").read_bytes()
-    assert (working / "code/other/main.py").read_bytes() == (other / "main.py").read_bytes()
-    assert not (working / "code/other/denovo.py").exists()
-    assert (working / "driver.py").read_bytes() == (ROOT / "scripts/validation_driver.py").read_bytes()
+    assert (working / "code/incumbent/casmi26/pipeline.py").read_bytes() == (ROOT / "casmi26/pipeline.py").read_bytes()
+    assert (working / "code/other/casmi26/pipeline.py").read_bytes() == (other / "casmi26/pipeline.py").read_bytes()
+    assert not (working / "code/other/casmi26/denovo.py").exists()
+    assert (working / "driver.py").read_bytes() == (ROOT / "scripts/validation/validation_driver.py").read_bytes()
     assert (working / "cache.py").is_file()
     assert np.load(lzma.open(working / "train_sources.npy.xz")).tolist() == list(range(10))
     assert '"DENOVO": false' in notebook["cells"][1]["source"]
@@ -80,7 +82,7 @@ def _run_cell(source: str, working: Path) -> None:
 
 def test_caches_pass_from_one_run_to_the_next(tmp_path, monkeypatch):
     """A run reads the memos and caches its kernel's last output kept, and keeps them, the newest of each, again"""
-    import scripts.validate_on_kaggle as runner
+    import scripts.validation.validate_on_kaggle as runner
 
     sources = tmp_path / "sources.npy"
     np.save(sources, np.arange(3))
@@ -137,7 +139,7 @@ def test_apply_settings():
 
 def test_download_retries_while_kaggle_fails_to_serve_the_output(tmp_path, monkeypatch):
     """A 502 right after a run ends is retried; only repeated failures give up"""
-    import scripts.validate_on_kaggle as runner
+    import scripts.validation.validate_on_kaggle as runner
 
     replies = iter([1, 1, 0])
     calls = []
@@ -180,7 +182,7 @@ def test_a_simulator_stopped_by_its_budget_is_named_once_however_often_the_log_p
 
 
 def test_a_kaggle_call_that_hangs_counts_as_failed_instead_of_stopping_the_wait(monkeypatch):
-    import scripts.validate_on_kaggle as runner
+    import scripts.validation.validate_on_kaggle as runner
 
     def hangs(command, **kwargs):
         raise subprocess.TimeoutExpired(command, kwargs["timeout"])
@@ -192,7 +194,7 @@ def test_a_kaggle_call_that_hangs_counts_as_failed_instead_of_stopping_the_wait(
 
 
 def test_a_wait_backs_off_while_kaggle_refuses_and_returns_to_its_pace_once_it_answers(monkeypatch):
-    import scripts.validate_on_kaggle as runner
+    import scripts.validation.validate_on_kaggle as runner
 
     pauses, codes = [], iter([1, 1, 1, 0, 1, 0])
     monkeypatch.setattr(runner.time, "sleep", pauses.append)

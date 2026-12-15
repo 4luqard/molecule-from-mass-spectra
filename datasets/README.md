@@ -18,19 +18,19 @@ anyone who did not take part in the competition (4.b). So:
 
 | dataset | contents | license | built by |
 |---|---|---|---|
-| [casmi26-np-prior](https://www.kaggle.com/datasets/turhantas/casmi26-np-prior) | the natural-product prior the final pipeline uses | CC BY-NC-SA 4.0 | `scripts/np_prior.py` |
-| [casmi26-external-conflicts](https://www.kaggle.com/datasets/turhantas/casmi26-external-conflicts) | external spectra that contradict a training label, which the final pipeline leaves out | CC BY-NC-SA 4.0 | `scripts/external_conflicts.py` |
-| [casmi26-natural-pool](https://www.kaggle.com/datasets/turhantas/casmi26-natural-pool) | 1,237 spectra of 894 pool natural products absent from training (evaluation set `xpool`) | CC0 1.0 | `scripts/natural_pool.py` |
-| [casmi26-natural-outside](https://www.kaggle.com/datasets/turhantas/casmi26-natural-outside) | 1,584 spectra of 1,188 PubChem-only structures (evaluation set `xout`) | CC0 1.0 | `scripts/natural_outside.py` |
-| [casmi26-set-encoder-models](https://www.kaggle.com/datasets/turhantas/casmi26-set-encoder-models) | the set encoder, its averaging control and the ranking model (a new dataset) | CC BY-NC-SA 4.0 | `scripts/set_encoder.py`, `scripts/rank_lists.py` |
-| [casmi26-tune-dumps](https://www.kaggle.com/datasets/turhantas/casmi26-tune-dumps) (optional) | the candidate dumps that `scripts/replay_final.py` replays exactly | CC BY-NC-SA 4.0 | `main.py` (`CANDIDATE_DUMP`) |
+| [casmi26-np-prior](https://www.kaggle.com/datasets/turhantas/casmi26-np-prior) | the natural-product prior the final pipeline uses | CC BY-NC-SA 4.0 | `scripts/build/np_prior.py` |
+| [casmi26-external-conflicts](https://www.kaggle.com/datasets/turhantas/casmi26-external-conflicts) | external spectra that contradict a training label, which the final pipeline leaves out | CC BY-NC-SA 4.0 | `scripts/build/external_conflicts.py` |
+| [casmi26-natural-pool](https://www.kaggle.com/datasets/turhantas/casmi26-natural-pool) | 1,237 spectra of 894 pool natural products absent from training (evaluation set `xpool`) | CC0 1.0 | `scripts/build/natural_pool.py` |
+| [casmi26-natural-outside](https://www.kaggle.com/datasets/turhantas/casmi26-natural-outside) | 1,584 spectra of 1,188 PubChem-only structures (evaluation set `xout`) | CC0 1.0 | `scripts/build/natural_outside.py` |
+| [casmi26-set-encoder-models](https://www.kaggle.com/datasets/turhantas/casmi26-set-encoder-models) | the set encoder, its averaging control and the ranking model (a new dataset) | CC BY-NC-SA 4.0 | `scripts/build/set_encoder.py`, `scripts/build/rank_lists.py` |
+| [casmi26-tune-dumps](https://www.kaggle.com/datasets/turhantas/casmi26-tune-dumps) (optional) | the candidate dumps that `scripts/validation/replay_final.py` replays exactly | CC BY-NC-SA 4.0 | `casmi26/pipeline.py` (`CANDIDATE_DUMP`) |
 
 `casmi26-tune-dumps` holds no spectra, but it does pair each validation molecule (from the training data) with its
 answer structure, so publishing it is a judgement call under rule 4.b.
 
 The final pipeline reads three of my datasets: `casmi26-np-prior`, `casmi26-external-conflicts`, and
 `casmi26-analog-library`, which stays private (below). Anyone with the competition's data can rebuild that one with
-`scripts/build_analog_library.py`. `scripts/submit.sh` also mounts two private models the final settings do not read
+`scripts/build/build_analog_library.py`. `scripts/kaggle/submit.sh` also mounts two private models the final settings do not read
 (`casmi26-pool-ranker`, `casmi26-isomer-ranker`), so to run the submission notebook from a fork, rebuild the analog
 library and drop those two mounts.
 
@@ -38,7 +38,7 @@ library and drop those two mounts.
 
 | dataset(s) | why |
 |---|---|
-| casmi26-analog-library | a compressed copy of every training spectrum (rebuild with `scripts/build_analog_library.py`) |
+| casmi26-analog-library | a compressed copy of every training spectrum (rebuild with `scripts/build/build_analog_library.py`) |
 | casmi26-train-enriched, casmi26-train-source-metadata | one row per training spectrum, joined to its public source record |
 | casmi26-rank-lists, casmi26-rank-lists-clean | per-molecule training lists of the training data's answers and their candidates |
 | casmi-approved-raw-peak-lists, casmi-autoencoder-development, casmi-complete-analog-pairs, casmi-pair-discovery-input | training spectra, or pairs of them (October experiments) |

@@ -12,9 +12,9 @@ from rdkit.Chem import rdMolDescriptors
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import main
-from reranker import Candidate, ChemistryCache, Evidence, canonical_key, heuristic_scores
-from scripts.train_ranker import (
+from casmi26 import pipeline as main
+from casmi26.reranker import Candidate, ChemistryCache, Evidence, canonical_key, heuristic_scores
+from scripts.build.train_ranker import (
     FoldData, PENALTIES, _combined_metrics, _composition, _direct_ranks, _evaluate_cv, _identity_sources, _metrics,
     _pack_fold, _prepare_fold, _ranks, _training_arrays,
 )

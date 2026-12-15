@@ -7,7 +7,7 @@ import sys
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
-from main import CATEGORICAL_COLUMNS, MZ_TOLERANCE_PCT, _matchers, _shortlist
+from casmi26.pipeline import CATEGORICAL_COLUMNS, MZ_TOLERANCE_PCT, _matchers, _shortlist
 
 GLUCOSE = ("OCC1OC(O)C(O)C(O)C1O", "WQZGKKKJIJFFOK", "C6H12O6")
 FRUCTOSE = ("O=C(CO)C(O)C(O)C(O)CO", "BJHIKXHVCXFQLS", "C6H12O6")

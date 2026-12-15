@@ -28,7 +28,7 @@ The test is a hidden mix of four kinds of molecule (see the README), and they re
 directions. A higher weight on the forward simulators, for example, helped the pool class (+0.021) and hurt the
 PubChem-only class (-0.017). A single held-out average hides such trades, so the benchmark is built per class:
 
-- **Registered verification sets** (`verification_sets/`). Each is a list of molecule identities chosen to resemble
+- **Registered verification sets** (`casmi26/verification_sets/`). Each is a list of molecule identities chosen to resemble
   one class of test molecule, with its profile compared with the test's (documentation level, nearest relatives,
   mass, spectral coverage) in `profile.csv`. Sets are registered before they are read, and `fresh` / `freshrec` were
   not read by any version until a change had been chosen.
@@ -44,7 +44,7 @@ PubChem-only class (-0.017). A single held-out average hides such trades, so the
 ## 3. Statistics and decision rules
 
 - **Paired comparisons.** Two versions are scored on the same molecules, so each molecule's change is compared
-  directly. `scripts/compare_runs.py` and `scripts/verify_change.py` report a paired bootstrap interval (resampling
+  directly. `scripts/validation/compare_runs.py` and `scripts/validation/verify_change.py` report a paired bootstrap interval (resampling
   molecules within each split), a sign-flip test, and the count of molecules up and down.
 - **Two halves.** Molecules are split by a hash into a development half (where choices are made) and a confirmation
   half (read once, for the verdict). Effects read on the half they were chosen on overstated the confirmation
@@ -61,7 +61,7 @@ PubChem-only class (-0.017). A single held-out average hides such trades, so the
 
 A full validation run takes one to two hours on Kaggle. To test an idea that only changes the final ranking, the
 pipeline can instead dump every candidate of every molecule with all its features (`CANDIDATE_DUMP=True`).
-`scripts/replay_final.py` then rebuilds the final 25 guesses from the dump, without RDKit or the pipeline:
+`scripts/validation/replay_final.py` then rebuilds the final 25 guesses from the dump, without RDKit or the pipeline:
 - the within-formula re-rank (the same z-scores, weights and vetoes);
 - the cross-molecule yields;
 - the top-25 cut;
