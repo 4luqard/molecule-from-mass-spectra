@@ -1,0 +1,176 @@
+# Molecule identification from mass spectra
+
+My end-to-end pipeline for the Kaggle competition
+[**Enveda CASMI 2026: Molecule ID from Mass Spectra**](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra):
+given the MS/MS spectra of an unknown molecule, rank candidate chemical structures so that the true one comes first.
+
+| | |
+|---|---|
+| **Final result** | private leaderboard MRR@25 **0.374**, rank **TODO: _rank_ / _teams_** |
+| **Task** | ~400 hidden molecules, 1-16 spectra each; return 25 ranked structures per molecule |
+| **Metric** | MRR@25: mean of 1 / rank of the first correct structure (0 if absent from the 25) |
+| **Scale** | 2.5M training spectra, candidates drawn from all of PubChem by mass, 9-hour offline run limit |
+| **Code** | one pipeline file (`main.py`, ~6.6k lines), 60+ analysis and tooling scripts, 424 tests |
+
+The interesting part of this project is less the model than the **measurement problem**: the public leaderboard scores
+only 125 molecules, so a change worth one molecule (+0.004 to +0.008) is buried in about ±0.017 of sampling noise.
+Most of the work went into building an offline evaluation that could be trusted more than the leaderboard, and into
+finding the ways it could not be. See [Research methodology](#research-methodology).
+
+---
+
+## The problem in one picture
+
+A mass spectrometer breaks a molecule into charged fragments and records their masses (m/z) and intensities. The
+spectrum constrains the structure strongly but not uniquely: the molecular formula is usually recoverable from the
+precursor mass, but many **isomers** (same formula, different structure) produce similar spectra.
+
+```mermaid
+flowchart LR
+    S["MS/MS spectra<br/>of an unknown molecule"] --> F["formula<br/>(from precursor mass)"]
+    F --> C["thousands of candidate<br/>structures with that mass"]
+    C --> R["rank them"]
+    R --> O["top 25 structures"]
+```
+
+The hidden test mixes four kinds of molecule, in shares I estimated from leaderboard probes:
+
+| kind of answer | share | difficulty |
+|---|---|---|
+| has public reference spectra (a library match exists) | ~19% | mostly solved by spectral matching |
+| no public spectra, but in a curated natural-product pool | ~40% | **found but out-ranked by its own isomers** |
+| no public spectra, only in PubChem | ~26% | often never reaches the top 25 |
+| in no database | ~15% | essentially unsolvable by retrieval |
+
+## Pipeline
+
+`main.py` is a retrieve-then-rank system. Each stage is a function, and every behaviour is a module-level setting, so
+validation can override any of them:
+
+```mermaid
+flowchart TD
+    Q[query spectra] --> L["1. Library matching<br/>binned cosine vs 2.5M train + public spectra"]
+    Q --> M["2. Retrieval by mass<br/>PubChem + curated pool, ±10 ppm"]
+    M --> P["3. Candidate scoring<br/>FPNet fingerprint prediction + learned linear score<br/>(documentation priors, analog support, fragment fit)"]
+    L --> FU
+    P --> FU["4. Weighted reciprocal-rank fusion<br/>of 4 ranked lists"]
+    FU --> I["5. Isomer re-rank within each formula<br/>forward-simulated spectra, fragment explainability,<br/>fragmentation-chain consistency, chemistry vetoes"]
+    I --> PL["6. Placement<br/>confident library matches lead; mass-error band"]
+    PL --> OUT[25 structures per molecule]
+```
+
+| stage | function(s) in `main.py` | idea |
+|---|---|---|
+| Library matching | `_library_guesses` | cosine similarity of binned spectra; a near-identical spectrum is usually the answer |
+| Retrieval | `_documented`, `_fingerprinted`, `_pubchem_fingerprinted` | every structure of the right mass, from PubChem and a natural-product pool |
+| Scoring | `_fpnet_logits`, `_pool_features`, `_spectral_analogs`, `_fragment_scores` | a network predicts the molecule's fingerprint from the spectrum; a learned linear model adds priors |
+| Fusion | `_fused_scored` | weighted reciprocal-rank fusion: `score = Σ wᵢ / (k + rankᵢ)` |
+| Isomer re-rank | `_fragment_reranked`, `_simulated` | within a formula, z-scored evidence from forward spectrum simulators and fragment chemistry |
+| Placement | `_neighbours_yielded`, `_mass_banded`, `_documented_placed` | final ordering rules |
+
+Design choices worth noting:
+- **Ranking, not classification.** Every signal is turned into a rank or a z-score within the candidate set, so signals
+  with different scales combine without calibration.
+- **Within-formula standardization.** The hardest errors are isomers, so isomer evidence is standardized inside each
+  formula group, where it can only reorder structures the earlier stages already rated alike.
+- **Hard time budgets.** Each expensive stage (simulators, PubChem reads) has a deadline inside the 9-hour limit and
+  degrades gracefully when it is reached.
+
+## Research methodology
+
+The full write-up is in [`docs/methodology.md`](docs/methodology.md). In short:
+
+1. **An offline benchmark built to resemble the test.** No held-out split looks like the hidden test, so I built
+   registered *verification sets*, one per kind of test molecule (`verification_sets/`). Each answer is withheld
+   together with its whole **identity group** (tautomers and other forms the metric treats as the same structure).
+   Without that, 58 of 474 development molecules scored 0.93 because a twin was still in the library.
+2. **Decisions by class mixture, not by average.** A change is scored per class, then combined at the class shares
+   measured on the leaderboard. Most rejected ideas turned out to be *trades*: they helped one class and hurt another.
+3. **Paired statistics with fixed rules.** Changes are compared molecule by molecule: paired bootstrap intervals,
+   sign-flip tests, split-half consistency, and a confirmation half not used to choose the change. Pass/fail bars
+   were written down before results were read. The verdict tool was calibrated on constructed controls (6 of 6
+   detected) and on sign-flipped real changes (1.15% false "proven" rate, against 1.67% allowed).
+4. **An exact replay harness.** The pipeline can dump every candidate with all its features. `scripts/replay_final.py`
+   reproduces the final ranking from the dump *exactly* (1,927 of 1,927 molecules), so a new setting or feature can
+   be evaluated in seconds instead of a multi-hour run.
+5. **Auditing the evaluation itself.** Finding leaks and mismatches between validation and the real test was where
+   the largest corrections came from. Examples:
+   - Partial simulator coverage made validation **optimistic by about 0.01**. I measured this exactly by
+     re-simulating every candidate.
+   - A validation split hid an answer's documentation but not its natural-product reference count. That produced a
+     **fake +0.09** gain for a weight that actually hurts.
+   - A learned ranker's training lists contained the evaluation answers as negatives.
+   - A feature (the "spectral veto") had been selected as the best of 264 variants. Re-measured fairly, its effect
+     reversed sign.
+
+## Results
+
+Details in [`docs/results.md`](docs/results.md).
+
+**Public leaderboard over time**
+
+| date | change | public MRR@25 |
+|---|---|---|
+| 2 Nov | own pipeline baseline (library matching + PubChem + FPNet) | 0.318 |
+| 3 Nov | forward spectrum simulators re-rank isomers | 0.374 |
+| 4 Nov | simulator weight and window tuned | 0.402 |
+| 8 Nov | PubChem tier for matched molecules; mass-error band | 0.420 |
+| 10-12 Nov | a public ranking engine's list fused as a fourth signal; its PubChem tier gated | 0.435 |
+| 19-27 Nov | chemistry-based isomer vetoes, fragmentation-chain term | **0.438** |
+
+**Final submissions (public vs private)**
+
+| submission | public (125 molecules) | private (275 molecules) |
+|---|---|---|
+| final pipeline (27 Nov) | **0.438** | 0.370 |
+| + spectral veto off (re-measured, 12 Dec) | 0.437 | **0.374** |
+| + fusion settings tuned on the full benchmark (13 Dec) | 0.428 | **0.374** |
+
+The last two rows illustrate the methodology point. Turning the veto off looked flat on the public board (-0.001),
+but gained +0.004 on the private board, as the offline benchmark had predicted (+0.004 at the class mix). The tuned
+settings looked worse in public (-0.010) and also reached +0.004 in private; their further offline gain (+0.005 on
+held-out splits) did not show. With 125 molecules, the public board could not resolve effects of this size.
+
+**What did not work** (and why it was informative): learned rankers (LambdaRank, gradient boosting) gained in-sample
+and lost on the leaderboard, because they learned how the validation splits were constructed. A set-encoder network
+and a contrastive isomer scorer had real held-out skill but did not transfer to natural products. Chemistry-rule
+scorers had the right signs but too little ranking power. The full table, with numbers, is in `docs/results.md`.
+
+## Repository layout
+
+```
+main.py                 the pipeline: submission (_submit) and validation (_validate) in one file
+reranker.py             candidate model and ranking policy
+spectral_features.py    modified cosine and spectral similarity features
+metric.py               the competition metric (MRR@25 with the organiser's structure identity)
+denovo.py, formula_*.py formula enumeration from mass/spectrum and de novo candidate generation (studied, off)
+scripts/                evaluation and statistics tooling, Kaggle orchestration, research analyses (see scripts/README.md)
+tests/                  424 unit tests (pytest)
+verification_sets/      the registered benchmark sets and their protocol (see verification_sets/README.md)
+docs/                   methodology, results, and a guide to the data
+notebooks/spectra.ipynb a first look at the spectra
+```
+
+## Running it
+
+```bash
+pip install -r requirements.txt          # RDKit is pinned to the competition metric's version
+pytest tests/                             # unit tests (some need the competition data in data/raw/)
+python main.py                            # locally: validation on held-out molecules; on Kaggle: writes submission.csv
+python scripts/replay_final.py runs/<run> # exact replay of a validation run's candidate dump
+```
+
+The full pipeline expects the competition data in `data/raw/` and several public Kaggle datasets (pretrained models,
+PubChem tables). At full scale it ran as Kaggle notebooks, staged by `scripts/validate_on_kaggle.py` (validation) and
+`scripts/submit.sh` (submission).
+
+## Attribution
+
+The pipeline, its evaluation framework and the analyses are my own. As the competition allowed, the pipeline uses
+public pretrained models and public data as signals:
+- **FPNet** fingerprint models (public Kaggle datasets by dmitriigluzdov and ahmedberatozer);
+- the **ICEBERG** and **GLACIER** forward spectrum simulators (Coley group's ms-pred, MassSpecGym checkpoints),
+  run through Ahmed Berat Özer's runners;
+- **spec2mol** (dmitriigluzdov);
+- the **v4b** ranking engine (ahmedberatozer), whose ranked list is one of the four fused lists;
+- PubChem, COCONUT, LOTUS and NPAtlas structure tables, and a public external spectral library (takumuhata).
