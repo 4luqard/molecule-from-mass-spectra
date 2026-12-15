@@ -40,8 +40,9 @@ every change was accepted or rejected offline, and a submission only checked sta
 **Agreement with the leaderboard.** For changes not fitted to the validation sets, offline verdicts matched the public
 board's sign 10 times in 12, estimated and board changes correlated at r = 0.89 over nine changes, and four effects
 predicted before submitting all came out with the right sign. Validation failed for models fitted on its splits (a
-learned within-formula ranker gained offline and lost 0.027 on the board), and late changes below the board's noise
-matched its sign only 4 times in 11. In the final three decisions the public board disagreed with validation every
+learned within-formula ranker gained offline and lost 0.027 on the board), and a 29 Nov retrospective that summed
+recorded per-class numbers at the test shares matched the board's sign only 4 times in 11, most of its misses within the
+board's ±0.017. In the final three decisions the public board disagreed with validation every
 time; the private board (275 molecules, about ±0.011) sided with validation twice and tied once:
 
 | submission | offline, vs its parent | public | private |
