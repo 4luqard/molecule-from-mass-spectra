@@ -4,16 +4,7 @@ My solution for [Enveda CASMI 2026: Molecule ID from Mass Spectra](https://www.k
 **rank 744 of 7,424** (top ~10%), **0.374** private MRR@25 (0.428 public). Each hidden molecule (1-16 timsTOF MS/MS
 spectra) gets 25 ranked structures, scored by MRR@25 on the metric's structure identity.
 
-```mermaid
-flowchart LR
-    Q[MS/MS spectra] --> L["library match<br/>cosine vs 2.5M train + public spectra"]
-    Q --> C["candidates by mass<br/>PubChem + natural-product pool"]
-    C --> S["scoring<br/>FPNet fingerprints + learned linear prior"]
-    L --> F["weighted reciprocal-rank fusion<br/>of 4 ranked lists"]
-    S --> F
-    F --> I["isomer re-rank within each formula<br/>simulated spectra, fragments, vetoes"]
-    I --> P[placement: top 25]
-```
+![Pipeline: the query goes to a library match and to candidates by mass; candidates are scored into four ranked lists, fused by weighted reciprocal rank, re-ranked within each formula, and placed into the final top 25](assets/pipeline.png)
 
 ## Navigating this repo
 
@@ -32,6 +23,7 @@ scripts/kaggle/       submission (submit.sh) and Kaggle job and test runners
 tests/                424 tests
 docs/                 methodology, results, data guide, acknowledgements, a first look at the spectra
 datasets/             cards of the Kaggle datasets this project published
+assets/               the figures, drawn by make_figures.py
 ```
 
 ## Key ideas

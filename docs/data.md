@@ -8,13 +8,7 @@ Imagine having many copies of an unknown LEGO model. You weigh the intact model,
 
 In chemistry, those “models” are molecules, and the pieces detected by the instrument are **charged particles called ions**. The technique is **tandem mass spectrometry**, written **MS/MS** or **MS²**. When liquid chromatography separates the mixture first, it is called **LC-MS/MS**. Collisions with gas can make the selected ions fragment—called **collision-induced dissociation (CID)**. [Waters introduction](https://www.waters.com/nextgen/en/education/primers/the-mass-spectrometry-primer/what-is-ms-and-how-does-it-work.html), [IUPAC definition of CID](https://goldbook.iupac.org/terms/view/C01167).
 
-```mermaid
-flowchart LR
-    A["Separate the mixture<br/>Liquid chromatography"] --> B["Make charged particles<br/>Ionization"]
-    B --> C["Select an ion to investigate<br/>Precursor selection"]
-    C --> D["Make it break apart<br/>Fragmentation"]
-    D --> E["Measure the resulting ions<br/>MS/MS spectrum"]
-```
+![Separate the mixture (liquid chromatography), make charged particles (ionization), select an ion to investigate (precursor selection), make it break apart (fragmentation), measure the resulting ions (MS/MS spectrum)](../assets/msms.png)
 
 A spectrum combines signals from many ions undergoing different fragmentation pathways. Its peaks are not a complete pile of pieces from one broken molecule.
 
