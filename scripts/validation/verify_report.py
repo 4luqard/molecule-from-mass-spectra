@@ -30,7 +30,7 @@ import board_ledger as ledger  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNS = ROOT / "runs"
-SETS = ROOT / "verification_sets"
+SETS = ROOT / "casmi26" / "verification_sets"
 REGISTRY = json.loads((SETS / "registry.json").read_text())
 CLASSES = {name: tuple(spec["splits"]) for name, spec in REGISTRY["classes"].items()}
 SPLITS = tuple(split for spec in REGISTRY["sets"].values() for split in spec["splits"])

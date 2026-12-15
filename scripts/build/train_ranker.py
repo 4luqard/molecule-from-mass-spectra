@@ -28,7 +28,7 @@ import rdkit
 from rdkit import Chem
 from rich.progress import track
 
-import main as pipeline
+from casmi26 import pipeline
 from casmi26.reranker import CandidateRanker, ChemistryCache, FEATURE_NAMES, candidate_features, heuristic_scores
 
 SCHEMA_VERSION = 1

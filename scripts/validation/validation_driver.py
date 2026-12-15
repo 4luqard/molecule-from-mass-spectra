@@ -27,7 +27,7 @@ def apply_settings(settings: dict) -> None:
     """
     for name, value in settings.items():
         module_name, _, constant = name.rpartition(".")
-        module = importlib.import_module(module_name or "main")
+        module = importlib.import_module("casmi26.pipeline" if module_name in ("", "main") else f"casmi26.{module_name}")
         if not hasattr(module, constant):
             raise AttributeError(f"{name}: {module.__name__} has no {constant} to set")
         setattr(module, constant, value)

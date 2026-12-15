@@ -92,7 +92,7 @@ def molecules():
     panel = set(split.loc[split["fold"] == "np", "inchikey14"].astype(str))
     judged = set(panel)
     for name in JUDGE_FILES:
-        path = Path("verification_sets") / name
+        path = Path("casmi26/verification_sets") / name
         if path.is_file():
             judged |= {line.split()[0] for line in path.read_text().splitlines() if line.strip()}
     judge_groups = {group_of[k] for k in judged if k in group_of}
@@ -561,7 +561,7 @@ def main_final() -> int:
     split = pd.read_parquet(find("split.parquet", "fold-safe"), columns=["inchikey14", "fold"])
     judged = set(split.loc[split["fold"] == "np", "inchikey14"].astype(str))
     for name in JUDGE_FILES:
-        path = Path("verification_sets") / name
+        path = Path("casmi26/verification_sets") / name
         if path.is_file():
             judged |= {line.split()[0] for line in path.read_text().splitlines() if line.strip()}
     judge_groups = {group_of[k] for k in judged if k in group_of}

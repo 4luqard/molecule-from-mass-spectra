@@ -5674,13 +5674,15 @@ def _run_jobs(jobs: dict[str, Callable], memos: dict[str, dict], processes: int)
 
 
 def _local_modules() -> dict:
-    """This module, as "main", and every other module loaded from its directory, by name."""
+    """This module, as "main", and every other module loaded from its directory, by its bare name (as runs record them)."""
     directory = Path(__file__).resolve().parent
-    modules = {"main": sys.modules[__name__]}
+    this = sys.modules[__name__]
+    modules = {"main": this}
     for name, module in list(sys.modules.items()):
         path = getattr(module, "__file__", None)
-        if name not in ("__main__", "main") and path and Path(path).resolve().parent == directory:
-            modules[name] = module
+        if (module is not this and name not in ("__main__", "main") and path and Path(path).name != "__init__.py"
+                and Path(path).resolve().parent == directory):
+            modules[name.rpartition(".")[2]] = module
     return dict(sorted(modules.items()))
 
 

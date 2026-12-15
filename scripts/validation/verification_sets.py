@@ -22,7 +22,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
 EXTERNAL = ROOT / "data" / "external"
-SETS = ROOT / "verification_sets"
+SETS = ROOT / "casmi26" / "verification_sets"
 LOW_DOCUMENTATION = 4.0  # documentation (ln(1 + substances) + ln(1 + articles)) at or under which 88% of COCONUT-only
 # structures lie, and 27% of the natural products MassSpecGym holds
 LOW_MOLECULES = 400  # poorly documented seen molecules drawn

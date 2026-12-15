@@ -150,8 +150,8 @@ def module_files(source: str | None) -> dict[str, bytes]:
             shown = subprocess.run(["git", "-C", str(REPO_ROOT), "show", f"{source}:{name}"], capture_output=True)
             if not shown.returncode:
                 files[name] = shown.stdout
-    if "pipeline.py" not in files:
-        raise ValueError(f"{source} is neither a directory nor a git ref holding pipeline.py")
+    if "casmi26/pipeline.py" not in files:
+        raise ValueError(f"{source} is neither a directory nor a git ref holding casmi26/pipeline.py")
     if RECORDS not in files["casmi26/pipeline.py"]:
         raise ValueError(f"pipeline.py of {source} saves no per-molecule records: cherry-pick the commit adding "
                          f"_save_run onto it first")

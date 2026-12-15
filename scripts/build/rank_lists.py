@@ -40,7 +40,7 @@ def leave_out(structures_path: str, split_path: str) -> tuple[dict, set]:
     split = pd.read_parquet(split_path, columns=["inchikey14", "fold"])
     judged = set(split.loc[split["fold"] == "np", "inchikey14"].astype(str))
     for name in JUDGE_FILES:
-        judged |= {line.split()[0] for line in (Path("verification_sets") / name).read_text().splitlines() if line.strip()}
+        judged |= {line.split()[0] for line in (Path("casmi26/verification_sets") / name).read_text().splitlines() if line.strip()}
     judge_groups = {group_of[k] for k in judged if k in group_of}
     groups = structures.groupby("inchikey14")["identity_group"].agg(lambda g: frozenset(int(x) for x in g)).to_dict()
     return groups, judge_groups
