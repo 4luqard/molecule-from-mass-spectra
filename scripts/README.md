@@ -40,6 +40,9 @@ notebooks staged from the working tree.
 | `np_prior.py` | Learns a natural-product prior over fingerprint bits for ranking PubChem structures. |
 | `build_analog_library.py` | Builds the compressed spectral library used by the cross-mass analog search. |
 | `build_extlib_fraghub.py` | Builds an external spectral library from public FragHub references. |
+| `external_conflicts.py` | Lists external-library spectra that copy a training spectrum under another structure; the final pipeline leaves them out (dataset `casmi26-external-conflicts`). |
+| `set_encoder.py` | The set encoder (attention over all of a molecule's spectra), its averaging control and the ranking model: architecture, training and evaluation (dataset `casmi26-set-encoder-models`). Its `--class-loss` variant also needs `window_keys.py`, which is not included. |
+| `rank_lists.py` | Builds the ranking model's training lists from validation dumps, with the evaluation molecules removed from the negatives. |
 | `sim_dump.py`, `sim_enveda.py` | Run the forward spectrum simulators (ICEBERG, GLACIER) as the pipeline does, keeping their predictions for study. |
 | `v4b_runner.py`, `v4b_job.py` | Runner for the public "v4b" ranking engine (by ahmedberatozer), whose list the pipeline fuses as one signal. |
 
@@ -59,5 +62,6 @@ One-off studies, each answering one question; their findings are summarized in `
   instrument leave a measurable pattern on spectra?).
 - **Data curation and external data:** `curation_library.py`, `curation_isomers.py`, `curation_hard.py`,
   `curation_dreams.py`, `extlib_false_leads.py`, `mass_band.py`, `adduct_prior.py`, `natural_pool.py`,
-  `natural_outside.py`, `v4b_pubchem_probe.py`, `v4b_tier_probe.py`.
+  `natural_outside.py` (the last two build the evaluation sets published as `casmi26-natural-pool` and
+  `casmi26-natural-outside`), `v4b_pubchem_probe.py`, `v4b_tier_probe.py`.
 - **Other comparisons:** `compare_natural.py`, `compare_record.py`, `compare_test_like.py`, `compare_unseen.py`.
