@@ -12,7 +12,6 @@
   "keywords": [],
   "collaborators": [],
   "userSpecifiedSources": "Dumped by main.py (CANDIDATE_DUMP) and replayed by scripts/replay_final.py (github.com/4luqard/molecule-from-mass-spectra).",
-  "expectedUpdateFrequency": "never",
   "resources": [
     {
       "path": "dpg/candidates.parquet",

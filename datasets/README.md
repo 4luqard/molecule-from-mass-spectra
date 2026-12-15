@@ -28,9 +28,11 @@ anyone who did not take part in the competition (4.b). So:
 `casmi26-tune-dumps` holds no spectra, but it does pair each validation molecule (from the training data) with its
 answer structure, so publishing it is a judgement call under rule 4.b.
 
-The final pipeline reads three of these datasets: `casmi26-np-prior`, `casmi26-external-conflicts`, and
+The final pipeline reads three of my datasets: `casmi26-np-prior`, `casmi26-external-conflicts`, and
 `casmi26-analog-library`, which stays private (below). Anyone with the competition's data can rebuild that one with
-`scripts/build_analog_library.py`.
+`scripts/build_analog_library.py`. `scripts/submit.sh` also mounts two private models the final settings do not read
+(`casmi26-pool-ranker`, `casmi26-isomer-ranker`), so to run the submission notebook from a fork, rebuild the analog
+library and drop those two mounts.
 
 ## Kept private
 
@@ -44,6 +46,7 @@ The final pipeline reads three of these datasets: `casmi26-np-prior`, `casmi26-e
 | casmi26-simdump, casmi26-devsim, casmi26-ensim, casmi26-specveto-members, casmi26-tims-isomer, casmi26-verify-outside, casmi26-probe-tier | per-molecule study data of validation and training molecules |
 | casmi26-xpool-engines | rankings produced by other participants' public engines |
 | casmi26-extlib-fraghub | 88,560 FragHub spectra whose upstream licenses vary by record |
+| casmi26-natural-pubchem | the first PubChem-only evaluation set (125 spectra of 50 structures), superseded by casmi26-natural-outside: it was built before the conflict check, and 94 of the 154 PubChem-only molecules in its source library copy a training spectrum under another structure |
 | casmi26-pool-ranker, -pool-ranker2, -isomer-ranker, -meta-ranker, -v3-ranker, -rank-model, -rank-cls-model, -rank-np-model, -neural-twin | models of experiments that were not adopted, or were superseded; shareable under CC BY-NC-SA 4.0 but of little use alone (neural-twin follows Dmitrii Gluzdov's CC BY-NC-SA 4.0 recipe) |
 | casmi26-setenc-model, casmi26-rank-model-clean | superseded by casmi26-set-encoder-models; the latter's source also holds per-molecule evaluation files, which stay private |
 | six casmi-*-code-* bundles | October code snapshots, superseded by this repository |
@@ -69,6 +72,8 @@ The final pipeline reads three of these datasets: `casmi26-np-prior`, `casmi26-e
    ```bash
    kaggle datasets create -p build/kaggle-datasets/casmi26-set-encoder-models
    ```
+
+   Creating it also sets its title, subtitle, description, license and file descriptions.
 
    To stage it again, download those files from `turhantas/casmi26-setenc-model` and `rank_set.pt`,
    `rank_set_config.json` and `rank_set_report.json` from `turhantas/casmi26-rank-model-clean` into the folder, and

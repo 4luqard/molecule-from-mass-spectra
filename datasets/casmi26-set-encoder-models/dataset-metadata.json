@@ -12,7 +12,6 @@
   "keywords": [],
   "collaborators": [],
   "userSpecifiedSources": "Trained by scripts/set_encoder.py and scripts/rank_lists.py (github.com/4luqard/molecule-from-mass-spectra) on the competition's training data (not included).",
-  "expectedUpdateFrequency": "never",
   "resources": [
     {
       "path": "setenc_set.pt",

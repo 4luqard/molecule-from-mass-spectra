@@ -31,7 +31,6 @@ def metadata(folder: Path) -> dict:
         "keywords": [],
         "collaborators": [],
         "userSpecifiedSources": meta["sources"],
-        "expectedUpdateFrequency": "never",
         "resources": meta["resources"],
     }
 

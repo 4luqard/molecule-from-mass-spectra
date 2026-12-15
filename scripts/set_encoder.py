@@ -8,6 +8,12 @@ among its formula's pool structures by cosine of predicted fingerprint probabili
 Usage (Kaggle, GPU): python3 scripts/job_on_kaggle.py --gpu --kernel turhantas/casmi26-job-setenc
     --only scripts/set_encoder.py --only 'verification_sets/*.txt' scripts/set_encoder.py [--smoke]
 Writes job/set_encoder.json.
+
+Modes: the default is the proof of concept above (folds 0-3 against fold 4); --final trains the set encoder and its
+averaging control on every training molecule outside the evaluation sets (setenc_set.pt, setenc_average.pt,
+setenc_config.json); --rank fine-tunes one of them with the ranking objective on scripts/rank_lists.py's lists
+(rank_<kind>.pt, a dict of the encoder's and the candidate head's state dicts). The published weights are
+turhantas/casmi26-set-encoder-models on Kaggle.
 """
 import glob
 import json

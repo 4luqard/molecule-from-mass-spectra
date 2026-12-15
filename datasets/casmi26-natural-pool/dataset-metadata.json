@@ -12,7 +12,6 @@
   "keywords": [],
   "collaborators": [],
   "userSpecifiedSources": "Selected by scripts/natural_pool.py (github.com/4luqard/molecule-from-mass-spectra) from takumuhata/casmi26-extlib (CC0).",
-  "expectedUpdateFrequency": "never",
   "resources": [
     {
       "path": "natural_pool.parquet",

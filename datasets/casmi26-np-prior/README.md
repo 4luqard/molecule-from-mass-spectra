@@ -6,8 +6,8 @@ fingerprint bits that FPNet predicts. It is part of my solution to the
 
 ## How the pipeline uses it
 
-For a molecule with a spectral-library match, the pipeline also proposes PubChem structures of the right mass that
-its curated natural-product pool lacks. This prior re-ranks those candidates: its score, standardized within the
+Besides its curated natural-product pool, the pipeline proposes for every molecule the PubChem structures of the right
+mass that the pool lacks. This prior re-ranks those PubChem-only candidates: its score, standardized within the
 molecule's candidate window, is added at weight 2.0 (`NP_PRIOR` and `TIER_NP_PRIOR` in `main.py`).
 
 ## Files
