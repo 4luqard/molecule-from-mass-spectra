@@ -93,6 +93,9 @@ def excluded_metric_keys(meta: pd.DataFrame, report: dict) -> set:
 # ---------------------------------------------------------------- the runners' scoring, copied
 
 @njit(cache=False)
+# clean_peaks, prep_query and entropy_sim below are copied from the simulator runners (ice_runner.py, gl_runner.py)
+# of Ahmed Berat Ozer's public Kaggle datasets ahmedberatozer/casmi26-iceberg and casmi26-glacier, so that the
+# re-scoring here matches the pipeline's exactly; they remain their author's code.
 def clean_peaks(mz, it, prec_mz, floor, topk, max_over_prec):
     n = len(mz)
     if n == 0:

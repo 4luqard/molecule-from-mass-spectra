@@ -6,7 +6,7 @@ given the MS/MS spectra of an unknown molecule, rank candidate chemical structur
 
 | | |
 |---|---|
-| **Final result** | private leaderboard MRR@25 **0.374**, rank **TODO: _rank_ / _teams_** |
+| **Final result** | **rank 744 of 7,424 teams (top 10%)**, private leaderboard MRR@25 **0.374** |
 | **Task** | ~400 hidden molecules, 1-16 spectra each; return 25 ranked structures per molecule |
 | **Metric** | MRR@25: mean of 1 / rank of the first correct structure (0 if absent from the 25) |
 | **Scale** | 2.5M training spectra, candidates drawn from all of PubChem by mass, 9-hour offline run limit |
@@ -142,13 +142,14 @@ scorers had the right signs but too little ranking power. The full table, with n
 main.py                 the pipeline: submission (_submit) and validation (_validate) in one file
 reranker.py             candidate model and ranking policy
 spectral_features.py    modified cosine and spectral similarity features
-metric.py               the competition metric (MRR@25 with the organiser's structure identity)
+metric.py               the competition metric, verbatim from Kaggle (MRR@25 with its structure identity)
 denovo.py, formula_*.py formula enumeration from mass/spectrum and de novo candidate generation (studied, off)
 scripts/                evaluation and statistics tooling, Kaggle orchestration, research analyses (see scripts/README.md)
 tests/                  424 unit tests (pytest)
 verification_sets/      the registered benchmark sets and their protocol (see verification_sets/README.md)
 docs/                   methodology, results, and a guide to the data
 notebooks/spectra.ipynb a first look at the spectra
+LICENSE                 MIT, with the third-party pieces named
 ```
 
 ## Running it
@@ -164,13 +165,49 @@ The full pipeline expects the competition data in `data/raw/` and several public
 PubChem tables). At full scale it ran as Kaggle notebooks, staged by `scripts/validate_on_kaggle.py` (validation) and
 `scripts/submit.sh` (submission).
 
-## Attribution
+## Acknowledgements and references
 
-The pipeline, its evaluation framework and the analyses are my own. As the competition allowed, the pipeline uses
-public pretrained models and public data as signals:
-- **FPNet** fingerprint models (public Kaggle datasets by dmitriigluzdov and ahmedberatozer);
-- the **ICEBERG** and **GLACIER** forward spectrum simulators (Coley group's ms-pred, MassSpecGym checkpoints),
-  run through Ahmed Berat Özer's runners;
-- **spec2mol** (dmitriigluzdov);
-- the **v4b** ranking engine (ahmedberatozer), whose ranked list is one of the four fused lists;
-- PubChem, COCONUT, LOTUS and NPAtlas structure tables, and a public external spectral library (takumuhata).
+The pipeline architecture, the evaluation framework, the analyses and the code in this repository are my own, except
+the two pieces named in [`LICENSE`](LICENSE). As the competition rules allowed, the pipeline also uses public
+pretrained models and public data as signals. None of them is included in this repository: they are loaded at run time
+from the public Kaggle datasets below, each under its own terms.
+
+| resource | used for | source | license |
+|---|---|---|---|
+| FPNet fingerprint models | candidate scoring | Kaggle datasets [dmitriigluzdov/casmi26-fold-safe-fpnet](https://www.kaggle.com/datasets/dmitriigluzdov/casmi26-fold-safe-fpnet), [ahmedberatozer/casmi26-fpnet-full1](https://www.kaggle.com/datasets/ahmedberatozer/casmi26-fpnet-full1) | not stated ("other") |
+| ICEBERG and GLACIER forward simulators, with Ahmed Berat Özer's runners | isomer re-rank | Kaggle datasets [ahmedberatozer/casmi26-iceberg](https://www.kaggle.com/datasets/ahmedberatozer/casmi26-iceberg), [ahmedberatozer/casmi26-glacier](https://www.kaggle.com/datasets/ahmedberatozer/casmi26-glacier); models from [ms-pred](https://github.com/coleygroup/ms-pred) [1], trained on MassSpecGym [2] | not stated ("other") |
+| spec2mol | candidate scoring | Kaggle dataset [dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets](https://www.kaggle.com/datasets/dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets) | CC BY-NC-SA 4.0 |
+| v4b ranking engine (its ranked list is one fused signal) | rank fusion | Kaggle datasets [ahmedberatozer/casmi26-v4b-models](https://www.kaggle.com/datasets/ahmedberatozer/casmi26-v4b-models), [ahmedberatozer/casmi26-v2-pool](https://www.kaggle.com/datasets/ahmedberatozer/casmi26-v2-pool); includes DreaMS [3] | not stated ("other") |
+| PubChem documentation table | candidates by mass, documentation prior | Kaggle dataset [dmitriigluzdov/casmi26-pubchem-popularity-prior](https://www.kaggle.com/datasets/dmitriigluzdov/casmi26-pubchem-popularity-prior), built from PubChem [4] | not stated ("other") |
+| natural-product knowledge table | natural-product prior | Kaggle dataset [dmitriigluzdov/casmi26-natural-product-knowledge-table](https://www.kaggle.com/datasets/dmitriigluzdov/casmi26-natural-product-knowledge-table), from COCONUT [5], LOTUS [6] and NPAtlas [7] | not stated ("other") |
+| external spectral library | library matching | Kaggle dataset [takumuhata/casmi26-extlib](https://www.kaggle.com/datasets/takumuhata/casmi26-extlib), from GNPS [8], MassBank [9] and MoNA | CC0 1.0 |
+| identity-disjoint validation folds | cross-validation splits | Kaggle dataset [dmitriigluzdov/casmi26-identity-disjoint-validation-folds](https://www.kaggle.com/datasets/dmitriigluzdov/casmi26-identity-disjoint-validation-folds) | not stated ("other") |
+| competition data and metric | training, scoring | [the competition](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra) (data not included here), [metric notebook](https://www.kaggle.com/code/metric/casmi-mean-reciprocal-rank) | competition rules |
+| RDKit | cheminformatics | [rdkit.org](https://www.rdkit.org) | BSD 3-Clause |
+
+The CC BY-NC-SA 4.0 dataset restricts commercial use: anyone reusing this pipeline commercially would need to replace
+that component.
+
+**References**
+
+1. S. Goldman, J. Li, C. W. Coley. Generating molecular fragmentation graphs with autoregressive neural networks.
+   *Analytical Chemistry* 96, 3419-3428 (2024).
+2. R. Bushuiev et al. MassSpecGym: a benchmark for the discovery and identification of molecules. *NeurIPS 2024
+   Datasets and Benchmarks Track* (2024).
+3. R. Bushuiev et al. Self-supervised learning of molecular representations from millions of tandem mass spectra
+   using DreaMS. *Nature Biotechnology* (2025).
+4. S. Kim et al. PubChem 2023 update. *Nucleic Acids Research* 51, D1373-D1380 (2023).
+5. M. Sorokina, P. Merseburger, K. Rajan, M. A. Yirik, C. Steinbeck. COCONUT online: Collection of Open Natural
+   Products database. *Journal of Cheminformatics* 13, 2 (2021).
+6. A. Rutz et al. The LOTUS initiative for open knowledge management in natural products research. *eLife* 11, e70780
+   (2022).
+7. J. A. van Santen et al. The Natural Products Atlas 2.0: a database of microbially-derived natural products.
+   *Nucleic Acids Research* 50, D1317-D1323 (2022).
+8. M. Wang et al. Sharing and community curation of mass spectrometry data with Global Natural Products Social
+   Molecular Networking. *Nature Biotechnology* 34, 828-837 (2016).
+9. H. Horai et al. MassBank: a public repository for sharing mass spectral data for life sciences. *Journal of Mass
+   Spectrometry* 45, 703-714 (2010).
+
+## License
+
+The code is released under the MIT License ([`LICENSE`](LICENSE)), except the third-party pieces it names.
