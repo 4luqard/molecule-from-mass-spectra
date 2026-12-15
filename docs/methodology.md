@@ -14,6 +14,14 @@ times. That is not evidence that the offline numbers were wrong. With that much 
 cannot tell. So the rule became: **a change is proven on our own data first, and a submission is a status check,
 not the judge.**
 
+The private leaderboard (the other 275 molecules), revealed at the end, measures how far the public board could be
+trusted. Over the 47 versions of the pipeline submitted from 2 November, public and private scores correlate at
+Pearson 0.95: large improvements move both boards. Over the 30 versions submitted from 10 November, which mostly
+differ by a few molecules, public and private rankings correlate at only Spearman 0.25. The best public version
+(0.438) scored 0.370 in private; the best private version (0.376) had read 0.430 in public and been retired on that
+reading. Scaled to 275 molecules, the private board's own noise is about ±0.011, so it too separates versions this
+close only weakly.
+
 ## 2. A benchmark that resembles the test
 
 The test is a hidden mix of four kinds of molecule (see the README), and they respond to changes in opposite

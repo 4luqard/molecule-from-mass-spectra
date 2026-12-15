@@ -6,7 +6,7 @@ given the MS/MS spectra of an unknown molecule, rank candidate chemical structur
 
 | | |
 |---|---|
-| **Final result** | **rank 744 of 7,424 teams (top 10%)**, private leaderboard MRR@25 **0.374** |
+| **Final result** | **rank 744 of 7,424 teams** (top ~10%), private leaderboard MRR@25 **0.374** |
 | **Task** | ~400 hidden molecules, 1-16 spectra each; return 25 ranked structures per molecule |
 | **Metric** | MRR@25: mean of 1 / rank of the first correct structure (0 if absent from the 25) |
 | **Scale** | 2.5M training spectra, candidates drawn from all of PubChem by mass, 9-hour offline run limit |
@@ -111,7 +111,9 @@ Details in [`docs/results.md`](docs/results.md).
 
 | date | change | public MRR@25 |
 |---|---|---|
-| 2 Nov | own pipeline baseline (library matching + PubChem + FPNet) | 0.318 |
+| 1 Oct | first baseline: training molecules of the right mass, ranked by spectral cosine | 0.143 |
+| 28-29 Oct | PubChem candidates by mass; candidate pool scored by FPNet; learned pool score | 0.193 → 0.315 |
+| 2 Nov | calibration run of that pipeline, the base for November's changes | 0.318 |
 | 3 Nov | forward spectrum simulators re-rank isomers | 0.374 |
 | 4 Nov | simulator weight and window tuned | 0.402 |
 | 8 Nov | PubChem tier for matched molecules; mass-error band | 0.420 |
@@ -123,13 +125,30 @@ Details in [`docs/results.md`](docs/results.md).
 | submission | public (125 molecules) | private (275 molecules) |
 |---|---|---|
 | final pipeline (27 Nov) | **0.438** | 0.370 |
-| + spectral veto off (re-measured, 12 Dec) | 0.437 | **0.374** |
-| + fusion settings tuned on the full benchmark (13 Dec) | 0.428 | **0.374** |
+| final pipeline, simulator "satellite" peaks removed (27 Nov; not selected, see below) | 0.430 | **0.376** |
+| final pipeline, spectral veto off (re-measured, 12 Dec) | 0.437 | 0.374 |
+| veto off + fusion settings tuned on the full benchmark (13 Dec; selected, the counted final) | 0.428 | 0.374 |
 
-The last two rows illustrate the methodology point. Turning the veto off looked flat on the public board (-0.001),
-but gained +0.004 on the private board, as the offline benchmark had predicted (+0.004 at the class mix). The tuned
-settings looked worse in public (-0.010) and also reached +0.004 in private; their further offline gain (+0.005 on
-held-out splits) did not show. With 125 molecules, the public board could not resolve effects of this size.
+The counted final is this repository's `main.py` with four settings changed: `SPECTRAL_VETO = False`,
+`FPNET_FRAGMENT = 0.5`, `PUBCHEM_SEEN_BELOW = 0.6`, `EXTERNAL_FIRST = 0.7` (the code keeps the 27 Nov values).
+
+**How much the public board could tell.** Over the 47 versions of this pipeline submitted from 2 Nov, public and
+private scores correlate strongly (Pearson 0.95), because large improvements move both boards. Among the 30 versions
+submitted from 10 Nov, which mostly differ by a few molecules, the two rankings barely agree (Spearman 0.25): the best
+public version (0.438) scored 0.370 in private, and the best private version (0.376) had read 0.430 in public. One
+molecule is worth 0.004 to 0.008, while a reading carries about ±0.017 of noise in public and ±0.011 in private, so
+changes of this size had to be decided offline.
+
+**The 0.376 submission that was not selected.** It tested a hypothesis about the forward simulators: most of their
+predicted peaks (52 to 64 of the 100 in the predictions examined) are small "hydrogen-shift satellites" of a stronger
+peak, and removing them before comparing predicted with measured spectra should sharpen the isomer ranking. Offline it
+gained +0.0044 on the three benchmark sets it was judged on (np, novel, mnovel), just short of its pre-registered bar
+(+0.005). It was then submitted as a probe under a rule fixed in advance: keep it only if it reads 0.439 or more in
+public. It read 0.430 (-0.008) and was retired, so it was not among the candidates for the final pair. On the private
+board it scored 0.376, the best of all 94 submissions and +0.006 above the pipeline it modified: the same sign as the
+offline estimate, the opposite of the public reading. Both differences are within one reading's noise, so this
+illustrates the measurement problem rather than proving the change better. The lesson I took from it: for effects this
+small, a rule that lets a single public reading override positive offline evidence is the wrong tool.
 
 **What did not work** (and why it was informative): learned rankers (LambdaRank, gradient boosting) gained in-sample
 and lost on the leaderboard, because they learned how the validation splits were constructed. A set-encoder network
