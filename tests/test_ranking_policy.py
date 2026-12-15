@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -18,6 +19,13 @@ from main import _ranking_code_key, _ranking_policy, _store_key
 from reranker import CandidateRanker
 from test_reranker import _methylation_queries
 
+
+@pytest.fixture(autouse=True)
+def local_paths(monkeypatch):
+    """The policy is looked for beside the data directory, as locally; inside a Kaggle notebook (where these tests also
+    run) main would otherwise look in the working directory's data/cache/reranker"""
+    import main
+    monkeypatch.setattr(main, "KAGGLE_INPUT", Path("/nonexistent-kaggle-input"))
 
 def _artifacts(tmp_path):
     """Fit a real model and select it alongside a real, small training parquet."""

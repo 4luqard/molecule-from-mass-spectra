@@ -54,7 +54,9 @@ def test_stages_all_local_modules_without_a_selected_policy(tmp_path):
     assert not (working_dir / "data/cache/reranker/model.json").exists()
     notebook = json.loads((stage_dir / "main.ipynb").read_text())
     assert len(notebook["cells"]) == 2
-    assert notebook["cells"][1]["source"] == (ROOT / "main.py").read_text()
+    # the second cell runs the main.py the first cell restored (checked byte for byte above), so the notebook carries
+    # main.py once and stays under Kaggle's 1 MiB
+    assert "exec(compile(Path(__file__).read_text(" in notebook["cells"][1]["source"]
     metadata = json.loads((stage_dir / "kernel-metadata.json").read_text())
     assert metadata["enable_internet"] is False
     assert metadata["docker_image_pinning_type"] == "original"  # the simulators' RDKit wheels need its Python 3.12
