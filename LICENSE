@@ -28,9 +28,9 @@ Third-party code in this repository, which this license does not cover:
   (https://www.kaggle.com/code/metric/casmi-mean-reciprocal-rank), included
   verbatim under the terms of that notebook.
 - The functions clean_peaks, prep_query and entropy_sim in
-  scripts/sim_correction.py are copied from the simulator runners of the public
+  scripts/studies/sim_correction.py are copied from the simulator runners of the public
   Kaggle datasets ahmedberatozer/casmi26-iceberg and ahmedberatozer/casmi26-glacier.
 
 No third-party model weights or data are included in this repository; the
 pipeline loads them from their public sources at run time, each under its own
-terms (see README.md, "Acknowledgements and references").
+terms (see docs/acknowledgements.md).
