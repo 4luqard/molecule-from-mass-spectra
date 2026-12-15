@@ -1,49 +1,33 @@
 #!/usr/bin/env python3
-"""Mass-shortlist baseline for the Enveda CASMI 2026 competition, ranked by spectral cosine similarity (no ML).
+"""Structure identification from MS/MS spectra (Enveda CASMI 2026, Kaggle): the full pipeline.
 
-Every test molecule is guessed as the TOP_K distinct shortlisted train
-molecules whose spectra are the most cosine-similar to its own. Train spectra
-are shortlisted by each condition separately and the lists merged:
-- measured under one of the molecule's adducts at a precursor m/z within
-  MZ_TOLERANCE_PCT percent of its own;
-- of a molecule, under any adduct, whose formula's mass is within
-  MZ_TOLERANCE_PCT percent of the molecule's total mass, which its adducts
-  and precursor m/z give.
-With ANALOGS, analogs of train molecules that would have that mass with one
-of the SUBSTITUENTS gained or lost in place of a hydrogen rank among them, by
-spectra predicted from those molecules' by fixed transfer, half of each peak
-moved by the substituent's mass; only when no library molecule's cosine
-reaches ANALOGS_BELOW, else in the places the library leaves free. Analogs
-tied on their parent's cosine are ordered by ANALOG_TIES, by default by how
-common their Morgan environments are among the library's molecules. A
-molecule with no guess gets TOP_K random train molecules instead.
+For each test molecule (1-16 MS/MS spectra from one timsTOF instrument) the pipeline returns 25 candidate structures,
+best first, scored by MRR@25. It is a retrieve-then-rank system; every stage below is a function of this file.
 
-With DENOVO, each molecule also gets a few de novo guesses (denovo.py):
-molecules of its first candidate formulas, each made of two halves of
-library molecules, the few whose spectra, predicted from library spectra of
-molecules holding their halves, are most cosine-similar to its own. They
-come right after the library guesses holding a copy of its spectrum
-(COPY_COSINE), first when there is none, when their cosine beats the next
-library guess's, and otherwise only in places the library leaves free
-(PLACEMENT): a library guess whose spectrum a de novo guess's predicted one
-beats was right for none of 117 such CV molecules, and on test every other
-library guess displaced costs.
+1. Library matching (_library_guesses): binned spectra (BIN_WIDTH) compared by cosine with the training library and
+   with a public external library (EXTERNAL_LIBRARY); a confident match is usually the answer.
+2. Candidate retrieval by mass: every structure of the molecule's neutral mass (PUBCHEM_PPM) from PubChem and from a
+   curated candidate pool (_documented, _fingerprinted, _pubchem_fingerprinted).
+3. Candidate scoring: FPNet, a public network predicting a molecular fingerprint from the spectrum (_fpnet_logits),
+   scores each structure; a learned linear score (FPNET_LEARNED, _pool_features) adds documentation priors (PubChem
+   records, natural-product databases), cross-mass analog support (_spectral_analogs), fragment explainability
+   (_fragment_scores) and a second spectrum-to-structure model (_spec2mol_scores).
+4. Rank fusion (_fused_scored): weighted reciprocal-rank fusion of the documented list, the pool list, the PubChem
+   tier and a public ranking engine's list (ENGINE_V4B), each weight with an offset (FPNET_OFFSET).
+5. Isomer re-rank (_fragment_reranked): within each molecular formula, members are reordered by the fused score plus
+   fragment explainability, the similarity of forward-simulated spectra (_simulated: ICEBERG and GLACIER) to the
+   measured ones, and a fragmentation-chain term, standardized within the formula; chemically implausible members
+   (ISOMER_VETOES, adduct vetoes, SPECTRAL_VETO) go below the rest.
+6. Placement (_neighbours_yielded, _mass_banded, _documented_placed): duplicate leads across molecules yield,
+   guesses outside the instrument's mass-error band drop, and confident library matches lead the final 25.
 
-With FITTED_RANKER, the candidates are instead merged by the competition's
-identity and ranked by the policy scripts/train_ranker.py fits offline
-(reranker.py), loaded from data/cache/reranker/.
+Every behaviour is a module-level setting (the constants below), so validation runs can override any of them.
 
-Train spectra are streamed a row group at a time and only shortlisted ones
-are embedded, so their 400M peaks never sit in memory at once. Locally,
-every train spectrum is embedded once into a memory-mapped store in
-data/cache/, so a run reads only the embedded spectra it needs.
-
-Runs unchanged as a Kaggle notebook, writing submission.csv to the working
-directory, and locally (data in data/raw/), where it instead scores a
-holdout and N_FOLDS CV folds of train with the competition's metric
-(metric.py). Train is split by source, a molecule's spectra from one library
-merged with those of every library holding a copy of one, so no score sees
-the spectra it guesses.
+Running: as a Kaggle notebook (scripts/submit.sh) it writes submission.csv for the hidden test (_submit). Locally,
+or through scripts/validate_on_kaggle.py, _validate scores held-out molecules instead: identity-disjoint splits of the
+training data and registered verification sets (verification_sets/), each standing for one class of test molecule,
+with per-molecule records saved to runs/ for the paired statistics of scripts/verify_change.py and
+scripts/compare_runs.py.
 """
 import hashlib
 import importlib
@@ -186,7 +170,8 @@ VALIDATION_LOGITS_ONLY = False  # _validate only computes FPNet's logits of the 
 ANALOG_CACHE: Path | None = None  # where _analog_rankings keeps its rankings between runs; _validate sets it
 FPNET_CACHE: Path | None = None  # where _fpnet_logits keeps validation molecules' logits between runs; _validate sets it
 CANDIDATE_DUMP = False  # validation: keep every scored molecule's candidates with their features (CANDIDATES), saved
-# beside its records as candidates.parquet, to tune their ranking offline
+# beside its records as candidates.parquet, to tune their ranking offline; with each molecule's fused window as the
+# re-rank read it, the steps after it and its final guesses, which scripts/replay_final.py replays (_dump_windows)
 CANDIDATE_DEPTH = 300  # most pool structures by f.z, and PubChem ones by documentation, a molecule's dump keeps
 CANDIDATES: list | None = None  # the dump's rows while _validate collects them; None collects none
 _CANDIDATE_SPLIT: str | None = None  # the split _validation_ranks is guessing, labelling the dump's rows
@@ -1511,36 +1496,46 @@ def _legacy_guesses(
             adducts_of = {molecule_id: set(group["adduct"].astype(str))
                           for molecule_id, group in peaks.groupby("molecule_id", sort=False)}
             margins = {molecule_id: {} for molecule_id in windows}
+            records = {molecule_id: {} for molecule_id in windows} if CANDIDATES is not None else {}  # the dump's
             documented = {molecule_id: _fragment_reranked(window, measured.get(molecule_id, []),
                                                           simulated.get(molecule_id), (_OUTSIDE or {}).get(molecule_id),
                                                           adducts_of.get(molecule_id), margins[molecule_id],
                                                           [_SPECTRAL_SIDE.get(number, {}).get(molecule_id, {})
-                                                           for number in range(len(SIMULATORS))])
+                                                           for number in range(len(SIMULATORS))],
+                                                          records.get(molecule_id))
                           for molecule_id, window in windows.items()}
+            stages = {"reranked": documented}  # each step's lists, which the dump records places in
             if NEIGHBOUR_YIELDS:
                 documented = _neighbours_yielded(documented, margins)
+            stages["yielded"] = documented
             if FRAGMENT_RERANK:
                 _stage(f"Reranked {len(documented):,} molecules' formula groups by fragments")
             documented = {molecule_id: _metric_distinct(found) if METRIC_DISTINCT else found[:TOP_K]
                           for molecule_id, found in documented.items()}
+            stages["kept"] = documented
             if METRIC_DISTINCT:
                 _stage(f"Kept {len(documented):,} molecules' guesses of distinct metric identities")
             if MASS_BAND and peaks is not None:
                 documented = _mass_banded(documented, peaks)
                 _stage(f"Moved guesses outside their instrument's mass band below the rest for {len(documented):,} molecules")
+            stages["banded"] = documented
         best = {molecule_id: max((score for _, _, score in found), default=0.0) for molecule_id, (_, found) in made.items()}
         lead = {molecule_id: [(smiles, key) for smiles, key, score in found if score >= EXTERNAL_FIRST
                               and key not in library_keys  # a structure no train spectrum of this library holds,
                               and (EXTERNAL_OVER_TRAIN is None  # matched better than train's best
                                    or score >= best.get(molecule_id, 0.0) + EXTERNAL_OVER_TRAIN)]
                 for molecule_id, (_, found) in made_external.items()}
+        placements = {molecule_id: {} for molecule_id in guesses} if CANDIDATES is not None else {}  # the dump's
         guesses = {molecule_id: _documented_placed([] if POOL_ONLY == "unlisted" else smiles,
                                                    [] if POOL_ONLY == "unlisted" else made[molecule_id][1],
                                                    documented.get(molecule_id, []), library_keys,
-                                                   lead.get(molecule_id, []))
+                                                   lead.get(molecule_id, []), placements.get(molecule_id))
                    for molecule_id, smiles in guesses.items()}
         if POOL_ONLY:  # the metric refuses an empty list, and ethanol is no test molecule's answer
             guesses = {molecule_id: found or ["CCO"] for molecule_id, found in guesses.items()}
+        if CANDIDATES is not None and fingerprinting:
+            _dump_windows(windows, records, stages, _mass_bands(peaks) if MASS_BAND and peaks is not None else {},
+                          placements)
         led = sum(bool(found) and guesses[molecule_id][0] == found[0][0] for molecule_id, found in documented.items())
         console.log(f"A PubChem structure leads the guesses of {led:,} molecules")
     fallbacks = sum(not scored for _, scored in made.values())
@@ -2215,7 +2210,7 @@ def _documented(spectra: pd.DataFrame, directory: Path | None = None, library_ke
 
 
 def _documented_placed(guesses: list[str], scored: list[tuple[str, str, float]], documented: list[tuple[str, str]],
-                       library_keys: set, external: list[tuple[str, str]] = ()) -> list[str]:
+                       library_keys: set, external: list[tuple[str, str]] = (), record: dict | None = None) -> list[str]:
     """A molecule's guesses with its PubChem ones placed among them by PUBCHEM_PLACEMENT, at most TOP_K.
 
     Args:
@@ -2224,12 +2219,18 @@ def _documented_placed(guesses: list[str], scored: list[tuple[str, str, float]],
         documented: Its PubChem guesses as _documented gives them.
         library_keys: The library's InChIKey14s, which tell its matches from analogs.
         external: External matches that lead every other guess (EXTERNAL_FIRST), as SMILES and InChIKey14, best first.
+        record: Filled, if given (CANDIDATE_DUMP), with what the placement reads besides `documented`: "external",
+            "guesses" (each with the key it is told apart by, and whether its library match is confident) and "gate"
+            (whether any match is).
 
     Returns:
         Its guesses, each InChIKey14 once, in the first of its places.
     """
     keys = {smiles: key for smiles, key, _ in scored}
     confident = {key for _, key, score in scored if key in library_keys and score >= PUBCHEM_BELOW}
+    if record is not None:
+        record.update(external=list(external), gate=bool(confident), guesses=[
+            (smiles, keys.get(smiles) or _inchikey14(smiles), keys.get(smiles) in confident) for smiles in guesses])
     if PUBCHEM_PLACEMENT == "gate":
         lead = guesses if confident else []
     else:  # "confident"
@@ -2881,8 +2882,9 @@ def _fingerprinted(spectra: pd.DataFrame, peaks: pd.DataFrame, models: dict[str,
                 else features[:, :len(learned)] @ np.asarray(learned, np.float64)
             if POOL_LOTUS:
                 references = _lotus_references()
-                scores[rows] = scores[rows] + POOL_LOTUS * np.array(
-                    [references.get(key, 0.0) for key in keys[start:stop][rows].astype(str)])
+                hidden = _LOWDOC.get(molecule_id) if _LOWDOC else None  # TEST_LIKE_LOWDOC_SPLIT: its answer poorly
+                scores[rows] = scores[rows] + POOL_LOTUS * np.array(  # documented, so no LOTUS references either
+                    [0.0 if key == hidden else references.get(key, 0.0) for key in keys[start:stop][rows].astype(str)])
             if support_weight and analogs is not None and molecule_id in analogs:
                 support = _analog_support(bits[rows], *analogs[molecule_id][1:])
                 if support.std() > 0:
@@ -3341,6 +3343,137 @@ def _dump_pooled(molecule_id: str, keys: np.ndarray, fz: np.ndarray, scores: np.
     CANDIDATES.extend({"split": _CANDIDATE_SPLIT, "molecule_id": molecule_id, "source": "pool", "key": str(keys[row]),
                        "fz": float(fz[row]), "documentation": float(documentation[row]),
                        "natural": bool(_POOL_NATURAL[start + row]), "seen": bool(seen[row])} for row in rows)
+
+
+RERANK_COLUMNS = ("weight", "fragment", "chain", "spectral_missing", "spectral_ll", "score", "rounded", "margin")  # the
+# float terms _rerank_record keeps, dumped by those names; "sim<n>", "missing<n>" and "ll<n>" are per SIMULATORS model
+VETO_COLUMNS = ("isomer_veto", "adduct_veto", "spectral_veto")  # and the vetoes it keeps, each rule's own
+
+
+def _dump_windows(windows: dict[str, list[tuple[str, str, float]]], records: dict[str, dict],
+                  stages: dict[str, dict[str, list[tuple[str, str]]]], bands: dict, placements: dict[str, dict]) -> None:
+    """Adds to CANDIDATES what scripts/replay_final.py replays each molecule's final guesses from: a "window" row per
+    member of its fused window, a "placed" row per guess _documented_placed puts around it, and a "molecule" row.
+
+    A window row holds the member's place in the window (from 1), SMILES, key, formula and fused score, the re-rank's
+    record of it (_rerank_record: "weight", "fragment", "sim<n>", "chain", the vetoes, "score", "rounded", "margin",
+    "position"), its place after each later step ("reranked", "yielded", "kept", "banded"; NaN where the step left it
+    out), and its exact mass and ppm error from the molecule's band mass (NaN where RDKit cannot read it or the
+    molecule has no band) with whether MASS_BAND moves it ("out_of_band"). A placed row is an external lead
+    ("part" "external") or one of the molecule's own guesses ("part" "library", with the key _documented_placed tells
+    it apart by, None where RDKit cannot read it, and whether its library match is "confident"), each with its "rank" in
+    its part. The molecule row holds its place among the split's molecules ("order", which NEIGHBOUR_YIELDS breaks ties
+    by), its window's size ("members"), its band ("band_mass", "band_low", "band_high"; NaN without one), "gate"
+    (whether any library match of it is confident), how many of its members the re-rank recorded ("recorded") and how
+    many have side readings ("readings").
+
+    Args:
+        windows: Each molecule's fused window, as _fused_scored gives it.
+        records: Each molecule's _fragment_reranked record.
+        stages: Each step's lists by molecule: "reranked", "yielded", "kept" and "banded".
+        bands: _mass_bands of the molecules, empty when MASS_BAND does not run.
+        placements: Each molecule's _documented_placed record.
+    """
+    def number(value) -> float:
+        return np.nan if value is None else float(value)
+
+    models = range(len(SIMULATORS))
+    for order, (molecule_id, window) in enumerate(windows.items()):
+        record = records.get(molecule_id) or {}
+        places = {name: {key: place for place, (_, key) in enumerate(found.get(molecule_id, []), 1)}
+                  for name, found in stages.items()}
+        mass, (low, high) = bands.get(molecule_id, (np.nan, (np.nan, np.nan)))
+        floats = [*RERANK_COLUMNS, *(f"{name}{model}" for model in models for name in ("sim", "missing", "ll"))]
+        for index, (smiles, key, score) in enumerate(window):
+            exact = _exact_mass(smiles)
+            error = None if exact is None or molecule_id not in bands else (exact - mass) / mass * 1e6
+            CANDIDATES.append({
+                "split": _CANDIDATE_SPLIT, "molecule_id": molecule_id, "source": "window", "place": index + 1,
+                "smiles": smiles, "key": key, "formula": _formula(smiles), "fused": float(score),
+                **{name: float(record[name][index]) if name in record else np.nan for name in floats},
+                **{name: bool(record[name][index]) if name in record else False for name in VETO_COLUMNS},
+                "position": int(record["position"][index]) if "position" in record else index + 1,
+                **{name: places[name].get(key, np.nan) for name in ("reranked", "yielded", "kept", "banded")},
+                "exact_mass": number(exact), "band_error": number(error),
+                "out_of_band": error is not None and not low <= error <= high})
+        placement = placements.get(molecule_id) or {}
+        CANDIDATES.extend({"split": _CANDIDATE_SPLIT, "molecule_id": molecule_id, "source": "placed", "part": "external",
+                           "rank": rank, "smiles": smiles, "key": key}
+                          for rank, (smiles, key) in enumerate(placement.get("external", []), 1))
+        CANDIDATES.extend({"split": _CANDIDATE_SPLIT, "molecule_id": molecule_id, "source": "placed", "part": "library",
+                           "rank": rank, "smiles": smiles, "key": key, "confident": bool(confident)}
+                          for rank, (smiles, key, confident) in enumerate(placement.get("guesses", []), 1))
+        readings = sum(any(np.isfinite(record.get(f"{name}{model}", [np.nan] * len(window))[index])
+                           for model in models for name in ("missing", "ll")) for index in range(len(window)))
+        CANDIDATES.append({"split": _CANDIDATE_SPLIT, "molecule_id": molecule_id, "source": "molecule", "order": order,
+                           "members": len(window), "band_mass": float(mass), "band_low": float(low),
+                           "band_high": float(high), "gate": bool(placement.get("gate", False)),
+                           "recorded": len(record.get("position", [])), "readings": int(readings)})
+
+
+def _dump_settings() -> str:
+    """What scripts/replay_final.py replays a split by, as JSON: the constants of the steps after the windows, as the
+    split runs them (a registered set may set some for its own splits), and each SIMULATORS model's weight"""
+    names = ("TOP_K", "FRAGMENT_WINDOW", "FRAGMENT_RERANK", "CHAIN_RERANK", "SPECTRAL_LL_RERANK", "SPECTRAL_VETO",
+             "SPECTRAL_VETO_LIMIT", "ISOMER_VETOES", "ISOMER_VETO_ADDUCTS", "NEIGHBOUR_YIELDS", "METRIC_DISTINCT",
+             "MASS_BAND", "PUBCHEM", "FPNET", "PUBCHEM_PLACEMENT", "PUBCHEM_BELOW", "POOL_ONLY", "ISOMER_RANKER",
+             "EXTERNAL_FIRST", "EXTERNAL_OVER_TRAIN", "VALIDATION_SIMULATORS", "SIMULATOR_CACHED_ONLY", "SIMULATOR_SCALE")
+    return json.dumps({**{name: globals()[name] for name in names},
+                       "SIMULATOR_WEIGHTS": [model[3] * SIMULATOR_SCALE for model in SIMULATORS]})
+
+
+def _metric_values(name: str, smiles: list[str]) -> dict:
+    """metric.py's `name`, one of METRIC_MEMOS, of each SMILES (in a process of _metric_memos_filled's)"""
+    import metric  # local only, as in _memoized_score
+
+    metric.install_dependencies()
+    function = getattr(metric, name)
+    return {text: function(text) for text in smiles}
+
+
+def _metric_memos_filled(memos: dict[str, dict], smiles: set[str]) -> None:
+    """Adds to `memos` each METRIC_MEMOS function's result for every SMILES it lacks: here for a few, else on N_JOBS
+    spawned processes, as _score does (the metric canonicalizes ~50 SMILES/s)"""
+    for name in METRIC_MEMOS:
+        missing = sorted(text for text in smiles if text not in memos[name])
+        if len(missing) < 200 or N_JOBS < 2:
+            memos[name].update(_metric_values(name, missing) if missing else {})
+            continue
+        with ProcessPoolExecutor(N_JOBS, mp_context=multiprocessing.get_context("spawn")) as pool:
+            for found in pool.map(_metric_values, repeat(name), [missing[start::N_JOBS] for start in range(N_JOBS)]):
+                memos[name].update(found)
+
+
+def _dump_final(start: int, guesses: dict[str, list[str]], answers: dict[str, str], answer_keys: dict[str, str],
+                memos: dict[str, dict]) -> None:
+    """Adds each molecule's final guesses to CANDIDATES ("final" rows, by "rank"), and to every row of the split (those
+    from `start` on) of a window member, a placed guess or a final guess the metric's reading of it: its
+    tautomer-canonical InChIKey14 ("metric_key") and whether metric.score reads it as the molecule's answer
+    ("correct": the same heavy atoms and the same metric key, the guess stripped as the metric strips it); and to each
+    molecule's row its answer ("answer_smiles", "answer_key", "answer_metric_key") and whether the metric reads its
+    final guesses as they are joined ("parsed": none holds a semicolon or is blank)."""
+    CANDIDATES.extend({"split": _CANDIDATE_SPLIT, "molecule_id": molecule_id, "source": "final", "rank": rank,
+                       "smiles": smiles} for molecule_id, found in guesses.items() for rank, smiles in enumerate(found, 1))
+    read = [row for row in CANDIDATES[start:] if row["source"] in ("window", "placed", "final")]
+    accepted = {molecule_id: [text for text in answer.split(",") if text]  # as metric.score reads a solution
+                for molecule_id, answer in answers.items()}
+    _metric_memos_filled(memos, {row["smiles"].strip() for row in read} | {text for found in accepted.values()
+                                                                          for text in found})
+    canonical, heavy = memos["canonicalize_smiles_to_ik14"], memos["heavy_atom_composition"]
+    acceptable = {molecule_id: ({canonical[text] for text in found if canonical[text]},
+                                {heavy[text] for text in found if heavy[text]})
+                  for molecule_id, found in accepted.items()}
+    for row in read:
+        text = row["smiles"].strip()
+        keys, compositions = acceptable.get(row["molecule_id"], (set(), set()))
+        row["metric_key"] = canonical[text]
+        row["correct"] = heavy[text] in compositions and canonical[text] in keys
+    for row in CANDIDATES[start:]:
+        if row["source"] == "molecule" and row["molecule_id"] in answers:
+            molecule_id = row["molecule_id"]
+            row.update(answer_smiles=answers[molecule_id], answer_key=answer_keys.get(molecule_id),
+                       answer_metric_key=canonical[accepted[molecule_id][0]] if accepted[molecule_id] else None,
+                       parsed=all(";" not in smiles and smiles.strip() for smiles in guesses.get(molecule_id, [])))
 
 
 def _dump_documented(molecule_id: str, keys: np.ndarray, documentation: np.ndarray, cited: np.ndarray,
@@ -4173,7 +4306,7 @@ def _chain_scores(members: list[str], formula: str, spectra: list[tuple[np.ndarr
 def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple[np.ndarray, np.ndarray, str, str]],
                        simulated: list[dict[str, float]] | None = None, outside: str | None = None,
                        adducts: set[str] | None = None, margins: dict | None = None,
-                       spectral: list[dict] | None = None) -> list[tuple[str, str]]:
+                       spectral: list[dict] | None = None, record: dict | None = None) -> list[tuple[str, str]]:
     """A molecule's fused guesses with each molecular formula's members reordered within the slots it holds, by their
     fused score standardized over the guesses plus FRAGMENT_RERANK times their _fragment_scores standardized over
     those RDKit reads (an unread one adds nothing), and, for a formula at least two of whose members a simulator
@@ -4193,6 +4326,8 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
             over the next member in the re-rank's score, for NEIGHBOUR_YIELDS.
         spectral: Each SIMULATORS model's side readings of the candidates by SMILES (missing, likelihood), for
             SPECTRAL_VETO and SPECTRAL_LL_RERANK; None reads none.
+        record: Filled, if given (CANDIDATE_DUMP), with what the re-rank read and decided, an array per term over
+            `scored`'s places (_rerank_record); left empty where the re-rank returns `scored` as it is.
     """
     if ISOMER_RANKER is not None and len(scored) > 1:
         return _isomers_ranked(scored, simulated or [], outside)
@@ -4211,6 +4346,8 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
             weight[known] += FRAGMENT_RERANK * standard(fragments[known])
     formulas = [_formula(smiles) for smiles, _, _ in scored]
     order = list(range(len(scored)))
+    if record is not None:
+        _rerank_record(record, scored, weight, fragments if FRAGMENT_RERANK else None, simulated, spectral)
     for formula in set(formulas) - {None}:
         slots = [index for index, found in enumerate(formulas) if found == formula]
         rank = dict(zip(slots, weight[slots]))
@@ -4220,38 +4357,88 @@ def _fragment_reranked(scored: list[tuple[str, str, float]], spectra: list[tuple
             chain = _chain_scores([scored[index][0] for index in slots], formula, spectra)
             if chain is not None:
                 columns.append((-chain, CHAIN_RERANK))
+                if record is not None:
+                    record["chain"][slots] = chain
         readings = [[(found or {}).get(scored[index][0]) for found in (spectral or [])] for index in slots]
         both = lambda at: np.array([sum(r[at] for r in found) if len(found) == 2 and all(r is not None and r[at] is not None
                                                                                        for r in found) else np.nan
                                     for found in readings], dtype=float)
+        lesser = lambda at: np.array([min(r[at] for r in found) if len(found) == 2 and all(
+            r is not None and r[at] is not None for r in found) else np.nan for found in readings], dtype=float)
+        if record is not None:
+            record["spectral_missing"][slots], record["spectral_ll"][slots] = lesser(0), both(1)
         if SPECTRAL_LL_RERANK and len(slots) > 1 and spectral:  # the two models' summed likelihood beside them
             columns.append((both(1), SPECTRAL_LL_RERANK))
         columns = [(column, weight) for column, weight in columns if np.isfinite(column).sum() > 1]
         if len(slots) > 1 and columns:
             final = _formula_z(weight[slots]) + sum(model_weight * _formula_z(column) for column, model_weight in columns)
             rank = dict(zip(slots, np.round(final / 1e-9)))  # float noise must not break a tie two terms make
+        if record is not None:
+            record["score"][slots] = final if len(slots) > 1 and columns else weight[slots]
+            record["rounded"][slots] = [rank[index] for index in slots]
         members = sorted(slots, key=lambda index: -rank[index])
         if (ISOMER_VETOES or ISOMER_VETO_ADDUCTS or SPECTRAL_VETO) and len(slots) > 1:  # the vetoed members below
             names = [scored[index][0] for index in slots]  # the kept ones, each group in its order
             out_of = np.zeros(len(slots), dtype=bool)
             if ISOMER_VETOES:
-                out_of |= _isomer_vetoes(names, spectra)
+                ruled = _isomer_vetoes(names, spectra)
+                out_of |= ruled
+                if record is not None:
+                    record["isomer_veto"][slots] = ruled
             if ISOMER_VETO_ADDUCTS:
-                out_of |= _adduct_vetoes(names, adducts)
+                ruled = _adduct_vetoes(names, adducts)
+                out_of |= ruled
+                if record is not None:
+                    record["adduct_veto"][slots] = ruled
             if SPECTRAL_VETO and spectral:  # the lesser of the two models' missing readings, where two members have both
-                missing = np.array([min(r[0] for r in found) if len(found) == 2 and all(
-                    r is not None and r[0] is not None for r in found) else np.nan for found in readings], dtype=float)
+                missing = lesser(0)
                 if np.isfinite(missing).sum() > 1:
                     out_of |= np.isfinite(missing) & (missing > SPECTRAL_VETO_LIMIT)
+                    if record is not None:
+                        record["spectral_veto"][slots] = np.isfinite(missing) & (missing > SPECTRAL_VETO_LIMIT)
             vetoed = {index for index, out in zip(slots, out_of) if out}
             members = [index for index in members if index not in vetoed] + [index for index in members if index in vetoed]
         if margins is not None and len(slots) > 1:  # in the re-rank's own units: formula-z of the fused weight plus
             score = dict(zip(slots, final if len(slots) > 1 and columns else _formula_z(weight[slots])))  # the terms
             others = max(float(score[index]) for index in members[1:])
             margins[formula] = (scored[members[0]][1], float(score[members[0]]) - others)
+            if record is not None:
+                record["margin"][members[0]] = margins[formula][1]
         for slot, index in zip(slots, members):
             order[slot] = index
+    if record is not None:
+        record["position"][order] = np.arange(1, len(order) + 1)
     return [(scored[index][0], scored[index][1]) for index in order]
+
+
+def _rerank_record(record: dict, scored: list[tuple[str, str, float]], weight: np.ndarray,
+                   fragments: np.ndarray | None, simulated: list[dict[str, float]] | None,
+                   spectral: list[dict] | None) -> None:
+    """Sets up `record` for _fragment_reranked to fill (CANDIDATE_DUMP): an array per term over the places of `scored`,
+    the terms it reads set here, those of each formula NaN or False until it reads them.
+
+    "weight" is the fused score standardized over the window plus FRAGMENT_RERANK times the standardized fragment
+    score; "fragment" the _fragment_scores (NaN where RDKit cannot read a guess, or FRAGMENT_RERANK is off); "sim<n>"
+    each SIMULATORS model's score (NaN where it has none); "missing<n>" and "ll<n>" each model's side readings; then,
+    per formula of two or more members, "chain" (_chain_scores, NaN where it reads nothing), "spectral_missing" (the
+    lesser of the two models' missing readings) and "spectral_ll" (their summed likelihood), the vetoes each rule casts,
+    "score" (the value the formula's members are ordered by before the 1e-9 rounding: the formula-z sum, or the weight
+    where no column speaks), "rounded" (the value it ranks by), "margin" (on the formula's lead: its margin for
+    NEIGHBOUR_YIELDS) and "position" (where the re-rank puts each guess, from 1)."""
+    count = len(scored)
+    missing = lambda: np.full(count, np.nan)
+    record.update(weight=weight.copy(), fragment=missing() if fragments is None else fragments.copy(),
+                  chain=missing(), spectral_missing=missing(), spectral_ll=missing(), score=missing(),
+                  rounded=missing(), margin=missing(), position=np.zeros(count, dtype=int),
+                  **{name: np.zeros(count, dtype=bool) for name in ("isomer_veto", "adduct_veto", "spectral_veto")})
+    for number in range(len(SIMULATORS)):
+        scores = (simulated[number] if simulated and number < len(simulated) else None) or {}
+        readings = (spectral[number] if spectral and number < len(spectral) else None) or {}
+        record[f"sim{number}"] = np.array([scores.get(smiles, np.nan) for smiles, _, _ in scored], dtype=float)
+        for at, name in enumerate(("missing", "ll")):
+            record[f"{name}{number}"] = np.array([
+                np.nan if readings.get(smiles) is None or readings[smiles][at] is None else readings[smiles][at]
+                for smiles, _, _ in scored], dtype=float)
 
 
 _ISOMER_MODEL = None  # ISOMER_RANKER's booster, read once per process
@@ -4833,10 +5020,10 @@ def _exact_mass(smiles: str) -> float | None:
     return None if molecule is None else float(rdMolDescriptors.CalcExactMolWt(molecule))
 
 
-def _mass_banded(documented: dict[str, list[tuple[str, str]]], peaks: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
-    """Each molecule's guesses with those whose exact mass lies outside its instrument's MASS_BAND moved below the rest,
-    both in their order. A molecule's neutral mass is the median of its spectra's, as their adducts give it, and its
-    instrument the one most of them name; a molecule without a band, or a guess RDKit cannot read, keeps its place."""
+def _mass_bands(peaks: pd.DataFrame) -> dict:
+    """Each molecule's neutral mass and its instrument's MASS_BAND, (mass, (low ppm, high ppm)), of the molecules that
+    have both, as _mass_banded reads them: the median of its spectra's masses, as their adducts give them, and the band
+    of the instrument most of them name."""
     banded = {}
     for molecule_id, rows in peaks.groupby("molecule_id", sort=False):
         masses = [mass for mass in (_molecule_mass(adduct, mz) for adduct, mz in zip(
@@ -4845,6 +5032,15 @@ def _mass_banded(documented: dict[str, list[tuple[str, str]]], peaks: pd.DataFra
         band = MASS_BAND.get(named.iat[0]) if len(named) else None
         if masses and band is not None:
             banded[molecule_id] = (float(np.median(masses)), band)
+    return banded
+
+
+def _mass_banded(documented: dict[str, list[tuple[str, str]]], peaks: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
+    """Each molecule's guesses with those whose exact mass lies outside its instrument's MASS_BAND moved below the rest,
+    both in their order. A molecule's neutral mass is the median of its spectra's, as their adducts give it, and its
+    instrument the one most of them name (_mass_bands); a molecule without a band, or a guess RDKit cannot read, keeps
+    its place."""
+    banded = _mass_bands(peaks)
     moved = {}
     for molecule_id, found in documented.items():
         if molecule_id not in banded:
@@ -5396,6 +5592,9 @@ def _validation_ranks(
     """
     global _CANDIDATE_SPLIT, _LOWDOC, _OUTSIDE
     _CANDIDATE_SPLIT = label
+    start = len(CANDIDATES) if CANDIDATES is not None else 0  # the dump's first row of this split
+    if CANDIDATES is not None:
+        CANDIDATES.append({"split": label, "source": "settings", "settings": _dump_settings()})
     library = train[~np.isin(sources, held_out)]
     rows = np.flatnonzero(np.isin(sources, scored))
     if only is not None:
@@ -5421,6 +5620,8 @@ def _validation_ranks(
     ranks = _reciprocal_ranks(guesses, answers, memos)
     if not np.isclose(ranks.mean(), score, rtol=0, atol=1e-12):
         raise RuntimeError(f"Reciprocal ranks average {ranks.mean()}, but the metric scores them {score}")
+    if CANDIDATES is not None and chemistry_cache is None:
+        _dump_final(start, guesses, answers, answer_keys, memos)
     return ranks
 
 
