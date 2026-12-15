@@ -169,6 +169,7 @@ scripts/                evaluation and statistics tooling, Kaggle orchestration,
 tests/                  424 unit tests (pytest)
 verification_sets/      the registered benchmark sets and their protocol (see verification_sets/README.md)
 docs/                   methodology, results, and a guide to the data
+datasets/               the Kaggle datasets this project built: descriptions, licenses, what stays private and why
 notebooks/spectra.ipynb a first look at the spectra
 LICENSE                 MIT, with the third-party pieces named
 ```

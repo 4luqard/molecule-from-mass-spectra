@@ -1,0 +1,17 @@
+{
+  "id": "turhantas/casmi26-np-prior",
+  "title": "CASMI26 Natural-Product Prior",
+  "subtitle": "Linear natural-product prior over FPNet's 10,226 fingerprint bits",
+  "license": "CC-BY-NC-SA-4.0",
+  "sources": "Learned by scripts/np_prior.py (github.com/4luqard/molecule-from-mass-spectra) from ahmedberatozer/casmi26-v2-pool and dmitriigluzdov/casmi26-pubchem-popularity-prior (PubChem, COCONUT, LOTUS, NPAtlas).",
+  "resources": [
+    {
+      "path": "np_prior.npy",
+      "description": "10,227 float32 values: one weight per FPNet fingerprint bit (10,226), then the bias."
+    },
+    {
+      "path": "np_prior.json",
+      "description": "Fit report: windows, positive and negative structures, AUC on fitting windows, held-out windows and within held-out windows."
+    }
+  ]
+}

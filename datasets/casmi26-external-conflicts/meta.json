@@ -1,0 +1,41 @@
+{
+  "id": "turhantas/casmi26-external-conflicts",
+  "title": "CASMI26 External Library Label Conflicts",
+  "subtitle": "136 public spectra that copy a training spectrum under another structure",
+  "license": "CC-BY-NC-SA-4.0",
+  "sources": "Built by scripts/external_conflicts.py (github.com/4luqard/molecule-from-mass-spectra) from takumuhata/casmi26-extlib (CC0) and the competition's training data (not included).",
+  "resources": [
+    {
+      "path": "external_conflicts.parquet",
+      "description": "One row per conflicting external spectrum.",
+      "schema": {
+        "fields": [
+          {
+            "name": "dataset",
+            "description": "the external library (casmi26-extlib is takumuhata/casmi26-extlib)"
+          },
+          {
+            "name": "external_row",
+            "description": "the spectrum's row in that library, in the order the pipeline reads it"
+          },
+          {
+            "name": "inchikey14",
+            "description": "the external spectrum's structure (first 14 characters of its InChIKey)"
+          },
+          {
+            "name": "conflict",
+            "description": "best cosine with a training spectrum of another structure"
+          },
+          {
+            "name": "conflict_key",
+            "description": "that training spectrum's structure (InChIKey14)"
+          },
+          {
+            "name": "own",
+            "description": "best cosine with a training spectrum of its own structure; 0 where training has none"
+          }
+        ]
+      }
+    }
+  ]
+}

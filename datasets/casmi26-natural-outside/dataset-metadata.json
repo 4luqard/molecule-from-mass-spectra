@@ -1,0 +1,150 @@
+{
+  "id": "turhantas/casmi26-natural-outside",
+  "title": "CASMI26 External PubChem-Only Molecules",
+  "subtitle": "1,584 CC0 spectra of 1,188 structures in PubChem but not in training or pool",
+  "description": "Public MS/MS spectra of 1,188 structures that PubChem holds but neither the competition's training data nor its\ncandidate pool does: 1,584 spectra from\n[takumuhata/casmi26-extlib](https://www.kaggle.com/datasets/takumuhata/casmi26-extlib) (CC0).\n\nAbout a quarter of the hidden test molecules are of this kind (\"PubChem-only\"): the answer can only come from PubChem's\nmuch larger candidate lists. No model trained on the competition's data has seen these structures, so methods can be\ncompared on them fairly. I used them as the registered evaluation set `xout` in my solution to the\n[Enveda CASMI 2026 competition](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra)\n(rank 744 of 7,424; code at [github.com/4luqard/molecule-from-mass-spectra](https://github.com/4luqard/molecule-from-mass-spectra)).\n\n## Files\n\n- `natural_outside.parquet`: one row per spectrum, in the column layout of the competition's `train.parquet`\n  (`normalized_smiles`, `inchikey`, `inchikey14`, `molecular_formula`, `adduct`, `precursor_mz`, `ms2_mzs`,\n  `ms2_normalized_intensities`, collision energy, instrument, ...) plus `spectrum_id` and `external_row`, the\n  spectrum's row in the source library.\n- `xout_queries.parquet`: the same spectra as queries, in the column layout of the competition's `test.parquet`, with\n  the structure's InChIKey14 as `molecule_id`.\n- `natural_outside.json`: the selection summary, including the structures' PubChem documentation levels (records and\n  PubMed articles): most are poorly documented (793 of 1,188 in the lowest of four levels).\n\nAlmost all Orbitrap spectra (LC-ESI-Orbitrap 1,582 of 1,584); 1,544 positive and 40 negative mode. The most common\nadducts are [M+H]+ (1,101), [M+Na]+ (217) and [M+NH4]+ (158).\n\n## How it was built\n\nBy `scripts/natural_outside.py`. A structure is kept when it is in neither the training data nor the candidate pool\n([ahmedberatozer/casmi26-v2-pool](https://www.kaggle.com/datasets/ahmedberatozer/casmi26-v2-pool)), compared both by\nInChIKey14 and by the structure key the competition's metric uses; when PubChem holds it within 10 ppm of its\nformula's mass; and when RDKit reads it as a neutral single-component molecule. A spectrum is kept when its adduct is\none the test uses and its precursor m/z lies within 10 ppm of the structure's mass; spectra listed in\n[casmi26-external-conflicts](https://www.kaggle.com/datasets/turhantas/casmi26-external-conflicts) are left out.\nStructures were drawn by a hash of their key, natural products first (by PubChem's natural-product flags). None of\nthem is in MassSpecGym (the forward simulators' training data), so the set is unseen by every model used.\n\n## License\n\nCC0 1.0, as its source library. The selection was made against the competition's training data, the candidate pool\nand PubChem, none of which is included.",
+  "isPrivate": true,
+  "licenses": [
+    {
+      "name": "CC0-1.0"
+    }
+  ],
+  "keywords": [],
+  "collaborators": [],
+  "userSpecifiedSources": "Selected by scripts/natural_outside.py (github.com/4luqard/molecule-from-mass-spectra) from takumuhata/casmi26-extlib (CC0).",
+  "expectedUpdateFrequency": "never",
+  "resources": [
+    {
+      "path": "natural_outside.parquet",
+      "description": "One row per spectrum, in the competition's train.parquet layout.",
+      "schema": {
+        "fields": [
+          {
+            "name": "ingest_lib",
+            "description": "source label set by the builder"
+          },
+          {
+            "name": "normalized_smiles",
+            "description": "the structure, as SMILES"
+          },
+          {
+            "name": "inchikey",
+            "description": "the structure's InChIKey"
+          },
+          {
+            "name": "inchikey14",
+            "description": "its first 14 characters (the connectivity layer)"
+          },
+          {
+            "name": "molecular_formula",
+            "description": "the neutral structure's formula"
+          },
+          {
+            "name": "ionization_mode",
+            "description": "positive or negative"
+          },
+          {
+            "name": "instrument_type",
+            "description": "as the source library recorded it"
+          },
+          {
+            "name": "adduct",
+            "description": "the precursor ion, in the competition's spelling"
+          },
+          {
+            "name": "adduct_orig",
+            "description": "the adduct as the source library recorded it"
+          },
+          {
+            "name": "precursor_mz",
+            "description": "precursor m/z"
+          },
+          {
+            "name": "precursor_error_ppm",
+            "description": "ppm between the precursor m/z and the structure's mass with its adduct"
+          },
+          {
+            "name": "ms2_mzs",
+            "description": "fragment m/z values"
+          },
+          {
+            "name": "ms2_normalized_intensities",
+            "description": "their intensities, the largest 1.0"
+          },
+          {
+            "name": "num_peaks",
+            "description": "number of fragment peaks"
+          },
+          {
+            "name": "base_peak_intensity",
+            "description": "the source's base-peak intensity, where recorded"
+          },
+          {
+            "name": "collision_energy_ev",
+            "description": "collision energy in eV, where known"
+          },
+          {
+            "name": "collision_energy_orig",
+            "description": "collision energy as recorded"
+          },
+          {
+            "name": "collision_energy_orig_units",
+            "description": "its units as recorded"
+          },
+          {
+            "name": "spectrum_id",
+            "description": "the spectrum's identifier in the source library"
+          },
+          {
+            "name": "external_row",
+            "description": "the spectrum's row in the source library, in the order the pipeline reads it"
+          }
+        ]
+      }
+    },
+    {
+      "path": "xout_queries.parquet",
+      "description": "The same spectra as queries, in the competition's test.parquet layout.",
+      "schema": {
+        "fields": [
+          {
+            "name": "molecule_id",
+            "description": "the structure's InChIKey14, standing in for a test molecule id"
+          },
+          {
+            "name": "adduct",
+            "description": "the precursor ion"
+          },
+          {
+            "name": "precursor_mz",
+            "description": "precursor m/z"
+          },
+          {
+            "name": "ionization_mode",
+            "description": "positive or negative"
+          },
+          {
+            "name": "collision_energy_ev",
+            "description": "collision energy in eV, where known"
+          },
+          {
+            "name": "ms2_mzs",
+            "description": "fragment m/z values"
+          },
+          {
+            "name": "ms2_normalized_intensities",
+            "description": "their intensities, the largest 1.0"
+          },
+          {
+            "name": "instrument_type",
+            "description": "as recorded"
+          }
+        ]
+      }
+    },
+    {
+      "path": "natural_outside.json",
+      "description": "Selection summary: structures and spectra kept, documentation levels."
+    }
+  ]
+}

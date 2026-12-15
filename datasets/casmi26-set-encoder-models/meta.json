@@ -1,0 +1,41 @@
+{
+  "id": "turhantas/casmi26-set-encoder-models",
+  "title": "CASMI26 Set Encoder and Ranking Models",
+  "subtitle": "Attention models that read all of a molecule's MS/MS spectra jointly",
+  "license": "CC-BY-NC-SA-4.0",
+  "sources": "Trained by scripts/set_encoder.py and scripts/rank_lists.py (github.com/4luqard/molecule-from-mass-spectra) on the competition's training data (not included).",
+  "resources": [
+    {
+      "path": "setenc_set.pt",
+      "description": "Set encoder state dict (2.75M parameters): attention over a molecule's spectra."
+    },
+    {
+      "path": "setenc_average.pt",
+      "description": "Control state dict (2.16M parameters): the same spectrum encoder, predictions averaged."
+    },
+    {
+      "path": "setenc_config.json",
+      "description": "Shared configuration: adducts, instrument classes, sizes, training counts."
+    },
+    {
+      "path": "set_encoder_set_report.json",
+      "description": "Training report of the set encoder."
+    },
+    {
+      "path": "set_encoder_average_report.json",
+      "description": "Training report of the control."
+    },
+    {
+      "path": "rank_set.pt",
+      "description": "Ranking model: a dict with the encoder ('base') and the candidate head ('head') state dicts."
+    },
+    {
+      "path": "rank_set_config.json",
+      "description": "Ranking model configuration: candidate fingerprints, ranking dimension, negatives, warm start."
+    },
+    {
+      "path": "rank_set_report.json",
+      "description": "Ranking model training report, with its held-out evaluation summary."
+    }
+  ]
+}

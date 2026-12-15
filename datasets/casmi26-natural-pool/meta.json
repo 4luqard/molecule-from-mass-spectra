@@ -1,0 +1,141 @@
+{
+  "id": "turhantas/casmi26-natural-pool",
+  "title": "CASMI26 External Pool Natural Products",
+  "subtitle": "1,237 CC0 spectra of 894 pool natural products absent from training",
+  "license": "CC0-1.0",
+  "sources": "Selected by scripts/natural_pool.py (github.com/4luqard/molecule-from-mass-spectra) from takumuhata/casmi26-extlib (CC0).",
+  "resources": [
+    {
+      "path": "natural_pool.parquet",
+      "description": "One row per spectrum, in the competition's train.parquet layout.",
+      "schema": {
+        "fields": [
+          {
+            "name": "ingest_lib",
+            "description": "source label set by the builder"
+          },
+          {
+            "name": "normalized_smiles",
+            "description": "the structure, as SMILES"
+          },
+          {
+            "name": "inchikey",
+            "description": "the structure's InChIKey"
+          },
+          {
+            "name": "inchikey14",
+            "description": "its first 14 characters (the connectivity layer)"
+          },
+          {
+            "name": "molecular_formula",
+            "description": "the neutral structure's formula"
+          },
+          {
+            "name": "ionization_mode",
+            "description": "positive or negative"
+          },
+          {
+            "name": "instrument_type",
+            "description": "as the source library recorded it"
+          },
+          {
+            "name": "adduct",
+            "description": "the precursor ion, in the competition's spelling"
+          },
+          {
+            "name": "adduct_orig",
+            "description": "the adduct as the source library recorded it"
+          },
+          {
+            "name": "precursor_mz",
+            "description": "precursor m/z"
+          },
+          {
+            "name": "precursor_error_ppm",
+            "description": "ppm between the precursor m/z and the structure's mass with its adduct"
+          },
+          {
+            "name": "ms2_mzs",
+            "description": "fragment m/z values"
+          },
+          {
+            "name": "ms2_normalized_intensities",
+            "description": "their intensities, the largest 1.0"
+          },
+          {
+            "name": "num_peaks",
+            "description": "number of fragment peaks"
+          },
+          {
+            "name": "base_peak_intensity",
+            "description": "the source's base-peak intensity, where recorded"
+          },
+          {
+            "name": "collision_energy_ev",
+            "description": "collision energy in eV, where known"
+          },
+          {
+            "name": "collision_energy_orig",
+            "description": "collision energy as recorded"
+          },
+          {
+            "name": "collision_energy_orig_units",
+            "description": "its units as recorded"
+          },
+          {
+            "name": "spectrum_id",
+            "description": "the spectrum's identifier in the source library"
+          },
+          {
+            "name": "external_row",
+            "description": "the spectrum's row in the source library, in the order the pipeline reads it"
+          }
+        ]
+      }
+    },
+    {
+      "path": "xpool_queries.parquet",
+      "description": "The same spectra as queries, in the competition's test.parquet layout.",
+      "schema": {
+        "fields": [
+          {
+            "name": "molecule_id",
+            "description": "the structure's InChIKey14, standing in for a test molecule id"
+          },
+          {
+            "name": "adduct",
+            "description": "the precursor ion"
+          },
+          {
+            "name": "precursor_mz",
+            "description": "precursor m/z"
+          },
+          {
+            "name": "ionization_mode",
+            "description": "positive or negative"
+          },
+          {
+            "name": "collision_energy_ev",
+            "description": "collision energy in eV, where known"
+          },
+          {
+            "name": "ms2_mzs",
+            "description": "fragment m/z values"
+          },
+          {
+            "name": "ms2_normalized_intensities",
+            "description": "their intensities, the largest 1.0"
+          },
+          {
+            "name": "instrument_type",
+            "description": "as recorded"
+          }
+        ]
+      }
+    },
+    {
+      "path": "natural_pool.json",
+      "description": "Selection summary: structures kept and left out, adducts, instruments, documentation levels."
+    }
+  ]
+}

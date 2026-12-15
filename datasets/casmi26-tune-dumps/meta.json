@@ -1,0 +1,41 @@
+{
+  "id": "turhantas/casmi26-tune-dumps",
+  "title": "CASMI26 Candidate Dumps with Exact Replay",
+  "subtitle": "Every candidate and feature for 1,927 validation molecules, replayable",
+  "license": "CC-BY-NC-SA-4.0",
+  "sources": "Dumped by main.py (CANDIDATE_DUMP) and replayed by scripts/replay_final.py (github.com/4luqard/molecule-from-mass-spectra).",
+  "resources": [
+    {
+      "path": "dpg/candidates.parquet",
+      "description": "The timsTOF panel: one row per candidate and pipeline step; 'source' names the step."
+    },
+    {
+      "path": "dpg/molecules.parquet",
+      "description": "The timsTOF panel: each molecule's split, structure (InChIKey14), library and reciprocal rank."
+    },
+    {
+      "path": "dpg/run.json",
+      "description": "The timsTOF panel: the run's code version and settings."
+    },
+    {
+      "path": "ddg/candidates.parquet",
+      "description": "The development set: one row per candidate and pipeline step; 'source' names the step."
+    },
+    {
+      "path": "ddg/molecules.parquet",
+      "description": "The development set: each molecule's split, structure (InChIKey14), library and reciprocal rank."
+    },
+    {
+      "path": "ddg/run.json",
+      "description": "The development set: the run's code version and settings."
+    },
+    {
+      "path": "code/replay_final.py",
+      "description": "The exact replay, as of 12 Dec 2026."
+    },
+    {
+      "path": "code/fast.py",
+      "description": "A cached replay used for the final tuning sweeps."
+    }
+  ]
+}
