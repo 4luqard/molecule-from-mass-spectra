@@ -1,7 +1,7 @@
 # CASMI 2026: Molecule Identification from MS/MS Spectra
 
 My solution for [Enveda CASMI 2026: Molecule ID from Mass Spectra](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra):
-**rank 744 of 7,424** (top ~10%), **0.374** private MRR@25 (0.428 public). Each hidden molecule (1-16 timsTOF MS/MS
+a **bronze medal**, **rank 714 of 7,275** (top 10%), **0.374** private MRR@25 (0.428 public). Each hidden molecule (1-16 timsTOF MS/MS
 spectra) gets 25 ranked structures, scored by MRR@25 on the metric's structure identity. Every change was judged
 offline, by a validation that could tell a better version from a worse one without spending a submission.
 

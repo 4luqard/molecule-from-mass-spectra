@@ -1,7 +1,7 @@
 [project]
 name = "casmi26"
 version = "1.0.0"
-description = "Structure identification from MS/MS spectra: Enveda CASMI 2026 (Kaggle), rank 744 of 7,424"
+description = "Structure identification from MS/MS spectra: Enveda CASMI 2026 (Kaggle), bronze medal, rank 714 of 7,275"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"

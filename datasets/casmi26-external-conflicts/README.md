@@ -5,7 +5,7 @@ contradict what the training data already says.
 
 Part of my solution to the
 [Enveda CASMI 2026 competition](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra)
-(molecule identification from MS/MS spectra; rank 744 of 7,424). The final pipeline leaves these spectra out of the
+(molecule identification from MS/MS spectra; bronze medal, rank 714 of 7,275). The final pipeline leaves these spectra out of the
 external library it matches against (`EXTERNAL_CONFLICTS` in `casmi26/pipeline.py` at
 [github.com/4luqard/molecule-from-mass-spectra](https://github.com/4luqard/molecule-from-mass-spectra)).
 

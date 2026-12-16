@@ -6,7 +6,7 @@ About a quarter of the hidden test molecules are of this kind ("PubChem-only"): 
 much larger candidate lists. No model trained on the competition's data has seen these structures, so methods can be
 compared on them fairly. I used them as the registered evaluation set `xout` in my solution to the
 [Enveda CASMI 2026 competition](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra)
-(rank 744 of 7,424; code at [github.com/4luqard/molecule-from-mass-spectra](https://github.com/4luqard/molecule-from-mass-spectra)).
+(bronze medal, rank 714 of 7,275; code at [github.com/4luqard/molecule-from-mass-spectra](https://github.com/4luqard/molecule-from-mass-spectra)).
 
 ## Files
 

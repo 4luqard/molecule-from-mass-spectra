@@ -25,7 +25,8 @@
 
 ## Final standing
 
-**Rank 744 of 7,424 teams, private MRR@25 0.374** (the winning score was 0.509). The private leaderboard scores the
+**Bronze medal, rank 714 of 7,275 teams, private MRR@25 0.374** (the winning score was 0.509). At the deadline it
+read 744 of 7,424, before Kaggle removed teams in its post-deadline review. The private leaderboard scores the
 other 275 molecules:
 
 | submission | public | private |

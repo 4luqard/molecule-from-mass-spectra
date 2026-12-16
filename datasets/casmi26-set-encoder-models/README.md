@@ -1,7 +1,7 @@
 Neural models that read all of a molecule's MS/MS spectra jointly to predict its structure's fingerprint, and a
 version fine-tuned to rank candidate structures. They were built and tested for my solution to the
 [Enveda CASMI 2026 competition](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra)
-(molecule identification from MS/MS spectra; rank 744 of 7,424). The code is `scripts/build/set_encoder.py` at
+(molecule identification from MS/MS spectra; bronze medal, rank 714 of 7,275). The code is `scripts/build/set_encoder.py` at
 [github.com/4luqard/molecule-from-mass-spectra](https://github.com/4luqard/molecule-from-mass-spectra), with a
 summary of the study in its `docs/results.md`.
 

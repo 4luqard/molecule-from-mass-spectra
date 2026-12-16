@@ -25,12 +25,12 @@ DPI = 200  # about 2,400 px wide: sharp at GitHub's ~850 px README width and whe
 
 INK, TEXT, MUTED, FAINT = "#0F172A", "#334155", "#64748B", "#94A3B8"
 CANVAS, CARD, BORDER = "#F8FAFC", "#FFFFFF", "#E2E8F0"
-SLATE, TEAL, INDIGO, AMBER, VIOLET, ROSE, EMERALD, GREY = (
-    "#475569", "#0D9488", "#4F46E5", "#D97706", "#7C3AED", "#E11D48", "#059669", "#94A3B8")
+SLATE, TEAL, INDIGO, AMBER, VIOLET, ROSE, EMERALD, GREY, BRONZE = (
+    "#475569", "#0D9488", "#4F46E5", "#D97706", "#7C3AED", "#E11D48", "#059669", "#94A3B8", "#B87333")
 TINT = {SLATE: "#F1F5F9", TEAL: "#F0FDFA", INDIGO: "#EEF2FF", AMBER: "#FFFBEB", VIOLET: "#F5F3FF",
-        ROSE: "#FFF1F2", EMERALD: "#ECFDF5", GREY: "#F1F5F9"}
+        ROSE: "#FFF1F2", EMERALD: "#ECFDF5", GREY: "#F1F5F9", BRONZE: "#FBF1E8"}
 DEEP = {SLATE: "#334155", TEAL: "#0F766E", INDIGO: "#4338CA", AMBER: "#B45309", VIOLET: "#6D28D9",
-        ROSE: "#BE123C", EMERALD: "#047857", GREY: "#475569"}
+        ROSE: "#BE123C", EMERALD: "#047857", GREY: "#475569", BRONZE: "#8C5523"}
 STYLES = {"regular": "Regular", "medium": "Medium", "semibold": "SemiBold", "bold": "Bold"}
 
 
@@ -301,10 +301,11 @@ def pipeline(fonts: dict[str, FontProperties], scale: float) -> Canvas:
     ow = right[0] + right[1] - ox
     c.card(ox, out_y, ow, out_h, accent=EMERALD, fill=TINT[EMERALD], edge="#A7F3D0")
     c.text(ox + 0.22, top - 0.37, "Top 25 structures", size=head, weight="semibold", color=INK)
+    c.chip(ox + ow - 0.15, top - 0.31, "Bronze medal", BRONZE, size=small, align="right")
     c.text(ox + 0.22, out_y + 0.19, "0.374", size=26, weight="bold", color=DEEP[EMERALD])
     nx = ox + 0.22 + c.width("0.374", 26, "bold") + 0.14
     c.text(nx, out_y + 0.44, "private MRR@25", size=body, weight="semibold", color=TEXT)
-    c.text(nx, out_y + 0.19, "0.428 public · rank 744 of 7,424", size=note, color=MUTED)
+    c.text(nx, out_y + 0.19, "0.428 public · rank 714 of 7,275", size=note, color=MUTED)
 
     # connectors
     seam = mid[0] + mid[1]

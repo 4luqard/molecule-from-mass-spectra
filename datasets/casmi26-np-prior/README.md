@@ -1,7 +1,7 @@
 A logistic-regression prior that scores how much a structure looks like a known natural product, from the 10,226
 fingerprint bits that FPNet predicts. It is part of my solution to the
 [Enveda CASMI 2026 competition](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra)
-(molecule identification from MS/MS spectra; rank 744 of 7,424). The code is at
+(molecule identification from MS/MS spectra; bronze medal, rank 714 of 7,275). The code is at
 [github.com/4luqard/molecule-from-mass-spectra](https://github.com/4luqard/molecule-from-mass-spectra).
 
 ## How the pipeline uses it
